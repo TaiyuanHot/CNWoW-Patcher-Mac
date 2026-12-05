@@ -1,0 +1,157 @@
+#ifndef CNWOW_MACH_PATCHER_H
+#define CNWOW_MACH_PATCHER_H
+
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <sys/types.h>
+#include <mach/mach.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    CNWOW_FLAVOR_UNKNOWN = 0,
+    CNWOW_FLAVOR_RETAIL  = 1,
+    CNWOW_FLAVOR_FOREVER = 2,
+    CNWOW_FLAVOR_OTHER   = 3,
+} cnwow_flavor_t;
+
+typedef struct {
+    pid_t pid;
+    cnwow_flavor_t flavor;
+    char path[4096];
+} cnwow_proc_t;
+
+typedef struct {
+    bool valid;
+    char binary_path[4096];
+    char uuid_str[40];          /* 36-char RFC4122 UUID + NUL */
+    uint64_t text_vmaddr;       /* unslid __TEXT vmaddr (usually 0x100000000) */
+    uint64_t text_vmsize;
+    uint64_t text_sect_rva;     /* (__TEXT,__text) RVA relative to text_vmaddr */
+    uint64_t text_sect_size;
+    uint64_t data_rva_start;    /* __DATA RVA start relative to text_vmaddr */
+    uint64_t data_rva_end;      /* __DATA RVA end relative to text_vmaddr */
+    uint64_t data_const_start;  /* __DATA_CONST RVA start */
+    uint64_t data_const_end;    /* __DATA_CONST RVA end */
+    uint64_t override_str_rva;  /* RVA of "overrideArchive" in __TEXT,__cstring */
+    bool has_override_str;
+} cnwow_binary_info_t;
+
+typedef struct {
+    uint64_t ref_rva;           /* RVA of ADRP instruction referencing overrideArchive */
+    uint64_t add_rva;           /* RVA of matching ADD instruction */
+    int reg;                    /* destination register (0..30) */
+} cnwow_str_ref_t;
+
+typedef struct {
+    uint64_t insn_rva;          /* RVA of ADRP instruction */
+    uint64_t target_rva;        /* Resolved RVA inside __DATA */
+    char op_desc[32];           /* e.g. "adrp+strb", "adrp+add", "adrp+ldr" */
+    uint8_t cur_byte;
+    uint32_t cur_u32;
+    bool read_ok;
+} cnwow_data_candidate_t;
+
+/* SIP debugging status: returns 0 if CSR_ALLOW_TASK_FOR_PID is allowed, 1 if restricted, -1 on error */
+int cnwow_check_sip_debug_allowed(void);
+
+/* Process discovery */
+int cnwow_find_wow_procs(cnwow_proc_t *out, int max_count);
+bool cnwow_is_bnet_running(void);
+cnwow_flavor_t cnwow_flavor_from_path(const char *path);
+const char *cnwow_flavor_name(cnwow_flavor_t flavor);
+
+/* Static Mach-O arm64 slice inspection (read-only, works before SIP change) */
+bool cnwow_inspect_binary(const char *binary_path, cnwow_binary_info_t *out, char *errbuf, size_t errcap);
+
+/* Mach task attachment & ASLR __TEXT base address resolution */
+kern_return_t cnwow_attach_task(pid_t pid, mach_port_t *out_task);
+bool cnwow_get_main_base(mach_port_t task, uint64_t *out_base, char *method_buf, size_t method_cap);
+
+/* Safe Mach VM read/write wrappers */
+bool cnwow_vm_read(mach_port_t task, uint64_t addr, void *buf, size_t len);
+bool cnwow_vm_write_byte(mach_port_t task, uint64_t addr, uint8_t val, kern_return_t *out_kr);
+
+/* Runtime decrypted __text scanner for ARM64 ADRP+ADD references to overrideArchive */
+int cnwow_find_override_archive_refs(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    cnwow_str_ref_t *out_refs,
+    int max_refs,
+    uint32_t *out_ret_count
+);
+
+/* Inspect window around a code RVA and extract __DATA references + raw instruction dump */
+int cnwow_analyze_ref_window(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t center_rva,
+    int before_insns,
+    int after_insns,
+    cnwow_data_candidate_t *out_cands,
+    int max_cands,
+    uint32_t *out_raw_insns,
+    int max_raw_insns,
+    uint64_t *out_window_start_rva
+);
+
+/* Automatically resolve overrideArchive default-byte RVA from decrypted __TEXT,__text */
+typedef struct {
+    bool found;
+    uint64_t str_ref_rva;       /* RVA of ADRP referencing "overrideArchive" */
+    uint64_t guard_rva;         /* RVA of __cxa_guard in __DATA */
+    uint64_t obj_rva;           /* RVA of CVarBool object in __DATA */
+    uint64_t ctor_rva;          /* RVA of CVarBool::CVarBool in __TEXT */
+    uint32_t field_offset;      /* Byte offset inside CVarBool (e.g. 0xC8) */
+    uint64_t uncensor_rva;      /* Final RVA to pin to 0 (obj_rva + field_offset) */
+    uint64_t cvar_ptr_rva;      /* RVA of CVar* pointer (obj_rva + 0x10) for verification */
+    uint8_t cur_default_val;    /* Live byte at base + uncensor_rva */
+    int32_t cur_cvar_val;       /* Live CVar int value at [cvar_ptr + 0x14], or -1 if unreadable */
+    uint32_t ret_count;         /* Decrypted ARM64 RET count sanity metric */
+    char error[256];
+} cnwow_calibration_t;
+
+bool cnwow_auto_calibrate(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+);
+
+/* Anti-censorship pin loop: writes 0 to (base + rva) for duration_ms, ONLY if rva is inside __DATA */
+typedef struct {
+    bool ok;
+    uint64_t base;
+    uint64_t target_addr;
+    uint64_t writes_ok;
+    uint64_t writes_fail;
+    uint8_t first_seen_val;
+    uint8_t last_seen_val;
+    int32_t cvar_val_after;     /* [cvar_ptr + 0x14] after pin window, or -1 if unknown */
+    uint64_t elapsed_ms;
+    kern_return_t last_kr;
+    char error[256];
+} cnwow_pin_report_t;
+
+bool cnwow_pin_uncensor(
+    pid_t pid,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,      /* optional (0 to skip post-pin CVar* verification) */
+    uint32_t duration_ms,
+    cnwow_pin_report_t *report
+);
+
+/* Retail (_retail_) loading screen fix: ClientDisplayExpansion (6 -> target, default 11) */
+int cnwow_patch_retail_locale(pid_t pid, int target_expansion);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CNWOW_MACH_PATCHER_H */
