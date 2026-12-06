@@ -125,6 +125,7 @@ static void build_state_line_locked(char *buf, size_t cap) {
     bool has_game = (g_proc_count > 0);
     bool has_forever = false;
     bool has_retail = false;
+    bool has_classic = false;
     const char *uncensor_state = "idle";
 
     bool any_active = false;
@@ -137,6 +138,7 @@ static void build_state_line_locked(char *buf, size_t cap) {
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].flavor == CNWOW_FLAVOR_FOREVER) has_forever = true;
         if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL)  has_retail  = true;
+        if (g_procs[i].flavor == CNWOW_FLAVOR_CLASSIC) has_classic = true;
         if (g_procs[i].paused_launch) any_paused = true;
         else if (g_procs[i].calibrating) any_calibrating = true;
         else if (g_procs[i].need_restart) any_need_restart = true;
@@ -161,9 +163,9 @@ static void build_state_line_locked(char *buf, size_t cap) {
     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
 
     snprintf(buf, cap,
-             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\texp=%d\tchaos=%d\tfixed=%d\tenabled=%d\tgear=%s\n",
+             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tclassic=%d\tprocs=%d\tuncensor=%s\texp=%d\tchaos=%d\tfixed=%d\tenabled=%d\tgear=%s\n",
              sip_ok, g_bnet_running ? 1 : 0, has_game ? 1 : 0,
-             has_forever ? 1 : 0, has_retail ? 1 : 0, g_proc_count,
+             has_forever ? 1 : 0, has_retail ? 1 : 0, has_classic ? 1 : 0, g_proc_count,
              uncensor_state, g_last_exp, g_chaos_on ? 1 : 0, g_chaos_fixed,
              g_uncensor_enabled ? 1 : 0, g_fast_gear ? "fast" : "idle");
 }

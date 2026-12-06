@@ -64,6 +64,7 @@ static int cmd_status(void) {
     printf("\n本机已安装客户端静态分析 (arm64):\n");
     print_binary_info("_forever_", "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft");
     print_binary_info("_retail_",  "/Applications/World of Warcraft/_retail_/World of Warcraft.app/Contents/MacOS/World of Warcraft");
+    print_binary_info("_classic_", "/Applications/World of Warcraft/_classic_/World of Warcraft Classic.app/Contents/MacOS/World of Warcraft Classic");
     return 0;
 }
 

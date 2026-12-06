@@ -116,6 +116,7 @@ struct HelperState {
     var gameRunning = false
     var hasForever = false
     var hasRetail = false
+    var hasClassic = false
     var procCount = 0
     var uncensorState = "idle"
     var expValue = 11
@@ -287,6 +288,7 @@ final class HelperClient {
                 case "game":     state.gameRunning = (pair[1] == "1")
                 case "forever":  state.hasForever = (pair[1] == "1")
                 case "retail":   state.hasRetail = (pair[1] == "1")
+                case "classic":  state.hasClassic = (pair[1] == "1")
                 case "procs":    state.procCount = Int(pair[1]) ?? 0
                 case "uncensor": state.uncensorState = pair[1]
                 case "exp":      state.expValue = Int(pair[1]) ?? 11
@@ -742,6 +744,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return roots
     }
 
+    /// 可执行文件名与 .app 名一致：World of Warcraft.app → World of Warcraft，
+    /// 怀旧服 World of Warcraft Classic.app → World of Warcraft Classic
+    private func execPath(forBundle bundlePath: String) -> String {
+        let name = URL(fileURLWithPath: bundlePath).deletingPathExtension().lastPathComponent
+        return bundlePath + "/Contents/MacOS/" + name
+    }
+
     private func detectInstalledClients() {
         var bundlePaths: [String] = []
         var seen = Set<String>()
@@ -749,7 +758,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         func considerBundle(_ path: String) {
             let std = URL(fileURLWithPath: path).standardizedFileURL.path
             guard !seen.contains(std) else { return }
-            let exec = std + "/Contents/MacOS/World of Warcraft"
+            let exec = execPath(forBundle: std)
             if FileManager.default.isExecutableFile(atPath: exec) {
                 seen.insert(std)
                 bundlePaths.append(std)
@@ -764,10 +773,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // 2. Standard /Applications + Battle.net.config roots across all flavor subdirs
         var searchRoots = ["/Applications/World of Warcraft"]
         searchRoots.append(contentsOf: discoverWowRootsFromBattleNetConfig())
+        // 另外扫描 /Applications/<任意子目录>/World of Warcraft（例如 Forever 单独装在 /Applications/∞/World of Warcraft）
+        if let subs = try? FileManager.default.contentsOfDirectory(atPath: "/Applications") {
+            for sub in subs.sorted() where !sub.hasPrefix(".") && !sub.hasSuffix(".app") {
+                searchRoots.append("/Applications/\(sub)/World of Warcraft")
+            }
+        }
         let subdirs = ["_forever_", "_retail_", "_classic_", "_classic_era_", "_classic_titan_", "_anniversary_"]
         for root in searchRoots {
             for sub in subdirs {
                 considerBundle("\(root)/\(sub)/World of Warcraft.app")
+                considerBundle("\(root)/\(sub)/World of Warcraft Classic.app")
             }
             considerBundle("\(root)/World of Warcraft.app")
         }
@@ -788,7 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 label: formatFlavorLabel(bundlePath: bp),
                 uidArg: readFlavorUID(near: bp),
                 appBundlePath: bp,
-                execPath: bp + "/Contents/MacOS/World of Warcraft"
+                execPath: execPath(forBundle: bp)
             )
         }
     }
@@ -929,7 +945,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case "active":
                 trayMode = .active
                 color = .dotGreen
-                if st.hasRetail && st.hasForever {
+                var names: [String] = []
+                if st.hasForever { names.append("魔兽 Forever") }
+                if st.hasClassic { names.append("怀旧服") }
+                if st.hasRetail { names.append("正式服 (\(st.expValue + 1).0)") }
+                if names.count > 1 {
+                    statusText = "已生效 · " + names.joined(separator: " + ")
+                } else if st.hasClassic {
+                    statusText = "已生效 · 怀旧服反和谐 (overrideArchive = 0)"
+                } else if st.hasRetail && st.hasForever {
                     statusText = "已生效 · 魔兽 Forever + 正式服 (\(st.expValue + 1).0)"
                 } else if st.hasRetail {
                     statusText = st.chaosOn

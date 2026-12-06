@@ -70,7 +70,9 @@ const char *cnwow_flavor_name(cnwow_flavor_t flavor) {
 
 int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
     if (out_bnet_running) *out_bnet_running = false;
+    /* 正式服 / Forever 使用 World of Warcraft.app，怀旧服 (MoP Classic 5.5.x) 使用 World of Warcraft Classic.app */
     const char *wow_suffix  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
+    const char *wowc_suffix = "/World of Warcraft Classic.app/Contents/MacOS/World of Warcraft Classic";
     const char *bnet_suffix = "/Battle.net.app/Contents/MacOS/Battle.net";
 
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
@@ -120,7 +122,8 @@ int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_runnin
         int plen = proc_pidpath(pid, pathbuf, sizeof(pathbuf));
         if (plen <= 0) continue;
 
-        if (maybe_wow && out && found < max_count && ends_with(pathbuf, wow_suffix)) {
+        if (maybe_wow && out && found < max_count &&
+            (ends_with(pathbuf, wow_suffix) || ends_with(pathbuf, wowc_suffix))) {
             out[found].pid = pid;
             out[found].flavor = cnwow_flavor_from_path(pathbuf);
             snprintf(out[found].path, sizeof(out[found].path), "%s", pathbuf);
