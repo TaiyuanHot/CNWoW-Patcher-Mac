@@ -1111,6 +1111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             pkill -f com.cnwow.patcher.helper 2>/dev/null || true; \
             sleep 0.2; \
             mkdir -p \(qDstDir); \
+            rm -f \(qDstBin); \
             cp \(qSrcBin) \(qDstBin); \
             chown root:wheel \(qDstBin); \
             chmod 755 \(qDstBin); \
