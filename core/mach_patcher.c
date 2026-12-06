@@ -5,8 +5,11 @@
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
+#include <signal.h>
 #include <time.h>
 #include <pthread.h>
+#include <pthread/qos.h>
+#include <stdatomic.h>
 #include <libproc.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_vm.h>
@@ -742,6 +745,9 @@ bool cnwow_pin_uncensor(
     memset(report, 0, sizeof(*report));
     report->cvar_val_after = -1;
 
+    /* Elevate this worker thread to P-core interactive QoS so launchd daemon throttling never stalls us */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
     /* Hard safety guardrail: NEVER write outside __DATA */
     if (!bin || !bin->valid) {
         snprintf(report->error, sizeof(report->error), "无效的二进制段信息，拒绝写入");
@@ -780,6 +786,9 @@ bool cnwow_pin_uncensor(
     }
 
     uint64_t target_addr = base + rva;
+    uint64_t cvar_slot_addr = (cvar_ptr_rva >= bin->data_rva_start && cvar_ptr_rva + 8 <= bin->data_rva_end)
+                                  ? (base + cvar_ptr_rva)
+                                  : 0;
     report->base = base;
     report->target_addr = target_addr;
 
@@ -788,26 +797,144 @@ bool cnwow_pin_uncensor(
         report->first_seen_val = init_val;
     }
 
-    /* Zero-sleep tight write loop (matches Windows CNWoW_Patcher v1.11.0 to catch the microsecond window) */
+    /*
+     * Step 1: Fault in the target's private physical RAM page BEFORE remapping!
+     * __common (S_ZEROFILL) starts on the shared zero page; a single mach_vm_write
+     * materializes WoW's private writable physical page so mach_vm_remap(..., copy=FALSE)
+     * shares the exact same physical RAM page with zero COW split.
+     */
     uint8_t zero = 0;
+    kern_return_t fkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
+    if (fkr == KERN_SUCCESS) report->writes_ok++;
+
+    uint64_t page_mask = ~((uint64_t)vm_page_size - 1ULL);
+    uint64_t lo_addr = (cvar_slot_addr && cvar_slot_addr < target_addr) ? cvar_slot_addr : target_addr;
+    uint64_t hi_addr = (cvar_slot_addr && (cvar_slot_addr + 8) > (target_addr + 1)) ? (cvar_slot_addr + 8) : (target_addr + 1);
+    uint64_t map_start = lo_addr & page_mask;
+    uint64_t map_end   = (hi_addr + (uint64_t)vm_page_size - 1ULL) & page_mask;
+    uint64_t map_size  = map_end - map_start;
+
+    mach_vm_address_t local_addr = 0;
+    vm_prot_t cur_prot = 0, max_prot = 0;
+    bool remapped = false;
+    if (map_size > 0 && map_size <= 4 * (uint64_t)vm_page_size) {
+        kern_return_t rkr = mach_vm_remap(
+            mach_task_self(),
+            &local_addr,
+            (mach_vm_size_t)map_size,
+            0,
+            VM_FLAGS_ANYWHERE,
+            task,
+            (mach_vm_address_t)map_start,
+            FALSE, /* shared physical memory, NOT a copy */
+            &cur_prot,
+            &max_prot,
+            VM_INHERIT_NONE
+        );
+        if (rkr == KERN_SUCCESS &&
+            local_addr != 0 &&
+            (cur_prot & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE)) {
+            remapped = true;
+            report->used_remap = true;
+        } else if (local_addr != 0) {
+            mach_vm_deallocate(mach_task_self(), local_addr, (mach_vm_size_t)map_size);
+            local_addr = 0;
+        }
+    }
+
     uint64_t start_ms = monotonic_ms();
-    uint64_t end_ms = start_ms + (uint64_t)duration_ms;
-    uint64_t iters = 0;
+    uint64_t max_wait_ms = (duration_ms < 8000u) ? 8000ULL : (uint64_t)duration_ms;
+    uint64_t hard_end_ms = start_ms + max_wait_ms;
 
-    while (true) {
-        if ((iters & 63ULL) == 0 && monotonic_ms() >= end_ms) break;
-        iters++;
+    if (remapped) {
+        /*
+         * Layer 1 + Layer 2 shared-RAM nanosecond pin:
+         * - Polls WoW's physical __DATA page directly (~2 ns/iter, ~40 ns cross-core latency vs ~3000 ns syscall!)
+         * - Immediately zeroes default_ptr whenever WoW flips it to 1
+         * - Immediately detects when CVar* (cvar_slot_ptr) becomes non-NULL and also pins [CVar* + 0x14] = 0
+         *   for 350ms post-init to guarantee StartupService reads 0 even under extreme CPU contention.
+         */
+        _Atomic uint8_t *default_ptr = (_Atomic uint8_t *)(uintptr_t)(local_addr + (target_addr - map_start));
+        _Atomic uint64_t *cvar_slot_ptr = cvar_slot_addr
+            ? (_Atomic uint64_t *)(uintptr_t)(local_addr + (cvar_slot_addr - map_start))
+            : NULL;
 
-        kern_return_t wkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
-        if (wkr == KERN_SUCCESS) {
-            report->writes_ok++;
-        } else {
-            report->writes_fail++;
-            report->last_kr = wkr;
-            if (wkr == MACH_SEND_INVALID_DEST || wkr == KERN_INVALID_TASK || wkr == KERN_TERMINATED) {
-                break;
+        atomic_store_explicit(default_ptr, 0, memory_order_release);
+
+        bool saw_cvar = false;
+        uint64_t post_cvar_end_ms = hard_end_ms;
+        uint64_t iters = 0;
+        uint32_t zero32 = 0;
+        uint64_t last_cvar_write_iter = 0;
+
+        while (true) {
+            uint8_t v = atomic_load_explicit(default_ptr, memory_order_acquire);
+            if (v != 0) {
+                atomic_store_explicit(default_ptr, 0, memory_order_release);
+                report->saw_nonzero_cnt++;
+                report->writes_ok++;
             }
-            usleep(500);
+
+            if (cvar_slot_ptr) {
+                uint64_t cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
+                if (cptr >= 0x10000ULL && (cptr & 0x7ULL) == 0) {
+                    if (!saw_cvar) {
+                        saw_cvar = true;
+                        uint64_t now = monotonic_ms();
+                        report->cvar_init_ms = now - start_ms;
+                        /* Stay active 350ms past CVar creation so StartupService completes */
+                        post_cvar_end_ms = now + 350ULL;
+                        if (post_cvar_end_ms > hard_end_ms) post_cvar_end_ms = hard_end_ms;
+                    }
+                    /* Layer 2: ensure [CVar* + 0x14] == 0 before StartupService reads it at 0x2CB9D04 */
+                    if ((iters - last_cvar_write_iter) >= 64ULL || last_cvar_write_iter == 0) {
+                        last_cvar_write_iter = iters;
+                        if (mach_vm_write(task, (mach_vm_address_t)(cptr + 0x14ULL),
+                                          (vm_offset_t)(uintptr_t)&zero32, sizeof(zero32)) == KERN_SUCCESS) {
+                            report->writes_ok++;
+                        }
+                    }
+                }
+            }
+
+            iters++;
+            if ((iters & 4095ULL) == 0) {
+                /* Periodic unconditional store + time check */
+                atomic_store_explicit(default_ptr, 0, memory_order_release);
+                report->writes_ok++;
+                uint64_t now = monotonic_ms();
+                if (now >= post_cvar_end_ms || now >= hard_end_ms) break;
+                /* Check if target process died */
+                if ((iters & 65535ULL) == 0) {
+                    int dummy_val = 0;
+                    if (kill(pid, 0) != 0 && errno == ESRCH) {
+                        (void)dummy_val;
+                        break;
+                    }
+                }
+            }
+        }
+
+        mach_vm_deallocate(mach_task_self(), local_addr, (mach_vm_size_t)map_size);
+    } else {
+        /* Fallback: zero-sleep tight mach_vm_write loop */
+        uint64_t end_ms = start_ms + (uint64_t)duration_ms;
+        uint64_t iters = 0;
+        while (true) {
+            if ((iters & 63ULL) == 0 && monotonic_ms() >= end_ms) break;
+            iters++;
+
+            kern_return_t wkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
+            if (wkr == KERN_SUCCESS) {
+                report->writes_ok++;
+            } else {
+                report->writes_fail++;
+                report->last_kr = wkr;
+                if (wkr == MACH_SEND_INVALID_DEST || wkr == KERN_INVALID_TASK || wkr == KERN_TERMINATED) {
+                    break;
+                }
+                usleep(500);
+            }
         }
     }
 

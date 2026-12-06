@@ -126,6 +126,7 @@ bool cnwow_auto_calibrate(
 /* Anti-censorship pin loop: writes 0 to (base + rva) for duration_ms, ONLY if rva is inside __DATA */
 typedef struct {
     bool ok;
+    bool used_remap;            /* true = mach_vm_remap direct shared-RAM pin (~ns latency) */
     uint64_t base;
     uint64_t target_addr;
     uint64_t writes_ok;
@@ -133,6 +134,8 @@ typedef struct {
     uint8_t first_seen_val;
     uint8_t last_seen_val;
     int32_t cvar_val_after;     /* [cvar_ptr + 0x14] after pin window, or -1 if unknown */
+    uint64_t saw_nonzero_cnt;   /* how many times WoW flipped default byte to non-zero and we immediately zeroed it */
+    uint64_t cvar_init_ms;      /* ms when CVar* became non-NULL */
     uint64_t elapsed_ms;
     kern_return_t last_kr;
     char error[256];

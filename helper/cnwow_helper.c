@@ -10,12 +10,14 @@
 #include <fcntl.h>
 #include <time.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/types.h>
 
 #define SOCK_PATH       "/tmp/cnwow-patcher.sock"
+#define PID_PATH        "/tmp/cnwow-patcher.pid"
 #define CACHE_DIR       "/Users/Shared/CN-WoW Patcher"
 #define CACHE_FILE      "/Users/Shared/CN-WoW Patcher/offsets.tsv"
 #define MAX_CLIENTS     8
@@ -339,15 +341,23 @@ static void *uncensor_worker(void *arg) {
     pthread_mutex_unlock(&g_lock);
 
     if (ok) {
+        const char *mode_str = rep.used_remap ? "共享内存直写" : "内核直写";
         if (rep.cvar_val_after == 0) {
-            emit_log("反和谐已生效 [%s] (PID %d, 写入 %llu 次, RVA 0x%llX, overrideArchive=0 已验证)",
-                     cnwow_flavor_name(flavor), pid, (unsigned long long)rep.writes_ok, (unsigned long long)rva);
+            emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+                     cnwow_flavor_name(flavor), pid, mode_str,
+                     (unsigned long long)rep.saw_nonzero_cnt,
+                     (unsigned long long)rep.elapsed_ms,
+                     (unsigned long long)rva);
         } else if (rep.cvar_val_after > 0) {
-            emit_log("警告: 反和谐盲写已完成但游戏 CVar 值仍为 %d (PID %d)，若游戏刚启动过慢请重开一次",
-                     rep.cvar_val_after, pid);
+            emit_log("警告: 反和谐锁定后游戏 CVar 值仍为 %d (PID %d, %s, 拦截=%llu次, 耗时=%llums)，请重开一次",
+                     rep.cvar_val_after, pid, mode_str,
+                     (unsigned long long)rep.saw_nonzero_cnt,
+                     (unsigned long long)rep.elapsed_ms);
         } else {
-            emit_log("反和谐已锁定 [%s] (PID %d, 写入 %llu 次, RVA 0x%llX)",
-                     cnwow_flavor_name(flavor), pid, (unsigned long long)rep.writes_ok, (unsigned long long)rva);
+            emit_log("反和谐已锁定 [%s] (PID %d, %s, 耗时=%llums, RVA 0x%llX)",
+                     cnwow_flavor_name(flavor), pid, mode_str,
+                     (unsigned long long)rep.elapsed_ms,
+                     (unsigned long long)rva);
         }
     } else {
         emit_log("反和谐失败 (PID %d): %s", pid, rep.error);
@@ -360,6 +370,7 @@ static void *uncensor_worker(void *arg) {
 /* ---- Fast 10ms Process Watcher Thread (Anti-censorship) ---- */
 static void *watch_thread(void *arg) {
     (void)arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     /* Mark already-running WoW procs at helper startup so we track them without claiming startup pin */
     cnwow_proc_t boot_procs[MAX_PROCS];
     int nb = cnwow_find_wow_procs(boot_procs, MAX_PROCS);
@@ -450,12 +461,12 @@ static void *watch_thread(void *arg) {
 
         if (changed) {
             broadcast_state();
-        } else if ((++tick % 50) == 0) {
+        } else if ((++tick % 100) == 0) {
             /* Periodic ~500ms Battle.net + state heartbeat */
             broadcast_state();
         }
 
-        usleep(10000); /* 10ms fast watch */
+        usleep(5000); /* 5ms fast watch */
     }
     return NULL;
 }
@@ -549,6 +560,28 @@ int main(int argc, char **argv) {
     if (geteuid() != 0) {
         fprintf(stderr, "cnwow-helper must run as root\n");
         return 1;
+    }
+
+    /* Enforce single instance: cleanly stop any previous cnwow-helper */
+    {
+        FILE *pf = fopen(PID_PATH, "r");
+        if (pf) {
+            int old_pid = 0;
+            if (fscanf(pf, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
+                kill((pid_t)old_pid, SIGTERM);
+                for (int w = 0; w < 20; w++) {
+                    if (kill((pid_t)old_pid, 0) != 0 && errno == ESRCH) break;
+                    usleep(25000);
+                }
+            }
+            fclose(pf);
+        }
+        pf = fopen(PID_PATH, "w");
+        if (pf) {
+            fprintf(pf, "%d\n", (int)getpid());
+            fclose(pf);
+            chmod(PID_PATH, 0644);
+        }
     }
 
     load_offsets();
@@ -676,5 +709,6 @@ int main(int argc, char **argv) {
 
     close(srv);
     unlink(SOCK_PATH);
+    unlink(PID_PATH);
     return 0;
 }

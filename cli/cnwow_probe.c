@@ -203,12 +203,14 @@ static int cmd_pin(const char *rva_str, uint64_t cvar_ptr_rva, uint32_t duration
                 }
                 cnwow_pin_report_t rep;
                 if (cnwow_pin_uncensor(cur[i].pid, &bin, rva, cvar_ptr_rva, duration_ms, &rep)) {
-                    printf("  [成功] base=0x%llX target=0x%llX\n",
+                    printf("  [成功] mode=%s base=0x%llX target=0x%llX\n",
+                           rep.used_remap ? "mach_vm_remap共享直写" : "mach_vm_write回退",
                            (unsigned long long)rep.base, (unsigned long long)rep.target_addr);
-                    printf("         写入成功=%llu 次 (耗时 %llu ms), 失败=%llu 次\n",
-                           (unsigned long long)rep.writes_ok,
+                    printf("         拦截非零=%llu 次, CVar就绪=%llu ms, 总耗时=%llu ms, 写操作=%llu 次\n",
+                           (unsigned long long)rep.saw_nonzero_cnt,
+                           (unsigned long long)rep.cvar_init_ms,
                            (unsigned long long)rep.elapsed_ms,
-                           (unsigned long long)rep.writes_fail);
+                           (unsigned long long)rep.writes_ok);
                     printf("         初始值=%u, 结束默认值=%u, 结束后 CVar 运行值=%d\n",
                            (unsigned)rep.first_seen_val,
                            (unsigned)rep.last_seen_val,

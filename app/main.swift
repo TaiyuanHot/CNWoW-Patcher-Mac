@@ -18,7 +18,7 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion = "v1.11.0"
+private let kAppVersion = "v1.11.1"
 private let kSockPath = "/tmp/cnwow-patcher.sock"
 private let kLaunchDaemonLabel = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
@@ -828,6 +828,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 <true/>
                 <key>KeepAlive</key>
                 <true/>
+                <key>ProcessType</key>
+                <string>Interactive</string>
             </dict>
             </plist>
             """
