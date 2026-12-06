@@ -8,10 +8,14 @@
 
 ## 核心功能
 
-* **反和谐（魔兽 Forever `_forever_` & 正式服 `_retail_`）**
+* **反和谐（魔兽 Forever `_forever_` & 正式服 `_retail_` & 怀旧服 `_classic_`）**
   * 新版国服客户端启动约 759ms 时会把 `overrideArchive` 默认值字节强制写为 `1`（导致传统改 `Config.wtf` / `/console` 失效）。
   * 本工具在游戏进程启动瞬间（自适应 500ms 省电 / 15ms 高速轮询捕获）通过 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，以纳秒级响应拦截游戏写入 `1` 的瞬间并立刻压回 `0`，同时实时读取 `CVar` 运行值验证生效（连续压测 100% 命中，单次锁定仅耗时 ~0.6～0.8 秒，冷启动最长支持 8 秒动态等待）。
 * **更新日志**
+  * **怀旧服 MoP 支持（fork 新增）**：
+    * 识别 `World of Warcraft Classic.app`（怀旧服 `_classic_`，熊猫人之谜 5.5.x 使用不同的 App / 可执行文件名）。
+    * 修复新版 `CVarBool` 构造函数的自动校准：5.5.x 先把 `this`/默认值挪到 `x20`/`x19` 再 `strb w19, [x20, #0xC8]`，现改为跟踪寄存器拷贝（旧规则保留为回退）；运行时解密等待由 8 秒放宽到 30 秒。
+    * 新增 `cnwow-probe refdump`，导出 `overrideArchive` 引用附近指令，方便适配新版本。
   * **v1.12.0（macOS 原生化大升级）**：
     * **极低功耗进程监控**：用单次 `sysctl(KERN_PROC_ALL)` 过滤取代全量 `proc_pidpath` 遍历（系统调用减少 99%+），并支持两档自适应频率（战网未运行时 500ms 省电待机，战网运行或点击启动时自动切 15ms 高速档）。
     * **全盘/全版本自动发现**：通过 macOS LaunchServices + `Battle.net.config` 自动识别装在任意目录或外置 SSD 上的魔兽客户端（`_forever_` / `_retail_` / `_classic_` / `_classic_era_` / `_classic_titan_` / `_anniversary_`），自动读取 `.flavor.info`。
@@ -21,10 +25,10 @@
   * **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级，解决后台服务偶发未命中问题（实测命中率 10/10 = 100%）；修复切换免密服务时可能出现双 `cnwow-helper` 实例的问题。
   * **v1.11.0**：首个 macOS Apple Silicon 原生版本，完整对齐上游 `v1.11.0`。
 * **自动偏移校准 + UUID 缓存（兼容未来小更新）**
-  * 已内置魔兽 Forever `1.60.1.71309`（`arm64`）实测偏移（`RVA 0x6326BD8`），零延迟生效。
+  * 已内置魔兽 Forever `1.60.1.71309`（`arm64`）实测偏移（`RVA 0x6326BD8`）与怀旧服 MoP `5.5.4.71317`（`arm64`，`LC_UUID 863CD6B9-…`）实测偏移（`RVA 0x57DF1B8`），零延迟生效。
   * 遇到新版本（新 Mach-O `LC_UUID`）时，自动扫描运行时解密后的 ARM64 `__TEXT,__text`，通过 `"overrideArchive"` 字符串的 `ADRP + ADD` 引用与 `CVarBool` 构造函数自动推导新版本偏移并缓存到 `/Library/Application Support/CN-WoW Patcher/offsets.tsv`。
   * **安全护栏**：写入前严格校验目标 RVA 必须位于 `__DATA` 可写段内，绝不触碰 `__TEXT` 代码段。
-* **载入界面修复（仅正式服 `_retail_`，魔兽 Forever 自动跳过）**
+* **载入界面修复（仅正式服 `_retail_`，魔兽 Forever 与怀旧服自动跳过）**
   * 扫描私有可写堆内存修改 DB2 `Locale` 的 `ClientDisplayExpansion`（`6 → 11`，解除国服 7.0 军团载入界面锁定）。
   * 支持**混乱模式**（每次启动随机 1.0–12.0 历代登录界面；右键复选框可固定任意版本）。
 * **原生 macOS 体验**
@@ -76,6 +80,7 @@
 git clone https://github.com/vecelli12/CNWoW-Patcher-Mac.git
 cd CNWoW-Patcher-Mac
 make app
+rm -rf "/Applications/CN-WoW Patcher.app"   # 先删旧版：原地覆盖会导致签名缓存失效，核心服务启动即被系统杀掉
 cp -R "build/CN-WoW Patcher.app" "/Applications/CN-WoW Patcher.app"
 ```
 
