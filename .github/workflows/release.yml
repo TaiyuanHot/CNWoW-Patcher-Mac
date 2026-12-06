@@ -46,7 +46,7 @@ jobs:
         with:
           name: CN-WoW Patcher (macOS) ${{ github.ref_name }}
           body: |
-            ### Apple Silicon (M1 / M2 / M3 / M4) 原生版本
+            ### Apple Silicon (M1 / M2 / M3 / M4 / M5 及后续全系) 原生版本
 
             - **ZIP SHA256**: `${{ steps.pkg.outputs.zip_sha }}`
             - **cnwow-helper SHA256**: `${{ steps.pkg.outputs.helper_sha }}`

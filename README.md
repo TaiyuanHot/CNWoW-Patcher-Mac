@@ -26,7 +26,7 @@
 
 ## 系统前提（必读）
 
-* **硬件与系统**：Apple Silicon Mac（M1 / M2 / M3 / M4，macOS 14.0+）。
+* **硬件与系统**：Apple Silicon Mac（M1 / M2 / M3 / M4 / M5 及后续全系 `arm64` 芯片，macOS 14.0+）。
 * **SIP 调试限制**：暴雪官方 `World of Warcraft.app` 启用了 Hardened Runtime（无 `get-task-allow`），macOS 默认会阻止任何外部程序（包括 `root`）对其调用 `task_for_pid()`。因此使用前需在恢复模式**仅放开调试限制**（保留文件系统、内核扩展等其余全部 SIP 保护）：
 
 ### 恢复模式操作步骤（约 2 分钟）
