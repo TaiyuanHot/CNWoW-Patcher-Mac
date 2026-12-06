@@ -12,10 +12,14 @@ extern "C" {
 #endif
 
 typedef enum {
-    CNWOW_FLAVOR_UNKNOWN = 0,
-    CNWOW_FLAVOR_RETAIL  = 1,
-    CNWOW_FLAVOR_FOREVER = 2,
-    CNWOW_FLAVOR_OTHER   = 3,
+    CNWOW_FLAVOR_UNKNOWN      = 0,
+    CNWOW_FLAVOR_RETAIL       = 1,
+    CNWOW_FLAVOR_FOREVER      = 2,
+    CNWOW_FLAVOR_CLASSIC      = 3,
+    CNWOW_FLAVOR_CLASSIC_ERA  = 4,
+    CNWOW_FLAVOR_CLASSIC_TITAN = 5,
+    CNWOW_FLAVOR_ANNIVERSARY  = 6,
+    CNWOW_FLAVOR_OTHER        = 7,
 } cnwow_flavor_t;
 
 typedef struct {
@@ -58,7 +62,8 @@ typedef struct {
 /* SIP debugging status: returns 0 if CSR_ALLOW_TASK_FOR_PID is allowed, 1 if restricted, -1 on error */
 int cnwow_check_sip_debug_allowed(void);
 
-/* Process discovery */
+/* Process discovery (single-sysctl fast path) */
+int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running);
 int cnwow_find_wow_procs(cnwow_proc_t *out, int max_count);
 bool cnwow_is_bnet_running(void);
 cnwow_flavor_t cnwow_flavor_from_path(const char *path);

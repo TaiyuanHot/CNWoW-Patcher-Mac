@@ -10,14 +10,19 @@
 
 * **反和谐（魔兽 Forever `_forever_` & 正式服 `_retail_`）**
   * 新版国服客户端启动约 759ms 时会把 `overrideArchive` 默认值字节强制写为 `1`（导致传统改 `Config.wtf` / `/console` 失效）。
-  * 本工具在游戏进程启动瞬间（5ms 轮询捕获）通过 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，以纳秒级响应拦截游戏写入 `1` 的瞬间并立刻压回 `0`，同时实时读取 `CVar` 运行值验证生效（连续 10 次启动压测 10/10 命中，单次仅耗时 ~1.1 秒，冷启动最长支持 8 秒动态等待）。
+  * 本工具在游戏进程启动瞬间（自适应 500ms 省电 / 15ms 高速轮询捕获）通过 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，以纳秒级响应拦截游戏写入 `1` 的瞬间并立刻压回 `0`，同时实时读取 `CVar` 运行值验证生效（连续压测 100% 命中，单次锁定仅耗时 ~0.6～0.8 秒，冷启动最长支持 8 秒动态等待）。
 * **更新日志**
+  * **v1.12.0（macOS 原生化大升级）**：
+    * **极低功耗进程监控**：用单次 `sysctl(KERN_PROC_ALL)` 过滤取代全量 `proc_pidpath` 遍历（系统调用减少 99%+），并支持两档自适应频率（战网未运行时 500ms 省电待机，战网运行或点击启动时自动切 15ms 高速档）。
+    * **全盘/全版本自动发现**：通过 macOS LaunchServices + `Battle.net.config` 自动识别装在任意目录或外置 SSD 上的魔兽客户端（`_forever_` / `_retail_` / `_classic_` / `_classic_era_` / `_classic_titan_` / `_anniversary_`），自动读取 `.flavor.info`。
+    * **更安全的系统规范**：偏移缓存迁至 `root:wheel (0644)` 的 `/Library/Application Support/CN-WoW Patcher/offsets.tsv`；免密后台服务固定安装至 `/Library/PrivilegedHelperTools/com.cnwow.patcher.helper`，移动 `.app` 位置不再失效，且支持版本不一致检测与一键更新。
+    * **Mac 原生交互**：新增主界面与菜单栏同步的**反和谐一键暂停/启用开关**（无需卸载后台服务），支持菜单栏直接「进入游戏」及**「隐藏 Dock 图标（仅菜单栏运行）」**模式。
   * **v1.11.2**：修复点击 App 内「进入游戏」按钮启动魔兽约 11 秒后触发 macOS 隐私框架（TCC 麦克风权限责任进程）崩溃 `SIGABRT` 的问题——改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份拉起 `World of Warcraft.app`，与战网启动行为完全一致。
   * **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级，解决后台服务偶发未命中问题（实测命中率 10/10 = 100%）；修复切换免密服务时可能出现双 `cnwow-helper` 实例的问题。
   * **v1.11.0**：首个 macOS Apple Silicon 原生版本，完整对齐上游 `v1.11.0`。
 * **自动偏移校准 + UUID 缓存（兼容未来小更新）**
   * 已内置魔兽 Forever `1.60.1.71309`（`arm64`）实测偏移（`RVA 0x6326BD8`），零延迟生效。
-  * 遇到新版本（新 Mach-O `LC_UUID`）时，自动扫描运行时解密后的 ARM64 `__TEXT,__text`，通过 `"overrideArchive"` 字符串的 `ADRP + ADD` 引用与 `CVarBool` 构造函数自动推导新版本偏移并缓存到 `/Users/Shared/CN-WoW Patcher/offsets.tsv`。
+  * 遇到新版本（新 Mach-O `LC_UUID`）时，自动扫描运行时解密后的 ARM64 `__TEXT,__text`，通过 `"overrideArchive"` 字符串的 `ADRP + ADD` 引用与 `CVarBool` 构造函数自动推导新版本偏移并缓存到 `/Library/Application Support/CN-WoW Patcher/offsets.tsv`。
   * **安全护栏**：写入前严格校验目标 RVA 必须位于 `__DATA` 可写段内，绝不触碰 `__TEXT` 代码段。
 * **载入界面修复（仅正式服 `_retail_`，魔兽 Forever 自动跳过）**
   * 扫描私有可写堆内存修改 DB2 `Locale` 的 `ClientDisplayExpansion`（`6 → 11`，解除国服 7.0 军团载入界面锁定）。

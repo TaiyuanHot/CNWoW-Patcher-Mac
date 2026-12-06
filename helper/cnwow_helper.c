@@ -16,15 +16,19 @@
 #include <sys/un.h>
 #include <sys/types.h>
 
-#define SOCK_PATH       "/tmp/cnwow-patcher.sock"
-#define PID_PATH        "/tmp/cnwow-patcher.pid"
-#define CACHE_DIR       "/Users/Shared/CN-WoW Patcher"
-#define CACHE_FILE      "/Users/Shared/CN-WoW Patcher/offsets.tsv"
-#define MAX_CLIENTS     8
-#define MAX_PROCS       16
-#define MAX_OFFSETS     64
-#define PIN_WINDOW_MS   3500
-#define RETAIL_SETTLE_S 15
+#define HELPER_VER       "1.12.0"
+#define SOCK_PATH        "/tmp/cnwow-patcher.sock"
+#define PID_PATH         "/tmp/cnwow-patcher.pid"
+#define CACHE_DIR        "/Library/Application Support/CN-WoW Patcher"
+#define CACHE_FILE       "/Library/Application Support/CN-WoW Patcher/offsets.tsv"
+#define LEGACY_CACHE_DIR "/Users/Shared/CN-WoW Patcher"
+#define LEGACY_CACHE     "/Users/Shared/CN-WoW Patcher/offsets.tsv"
+
+#define MAX_CLIENTS      8
+#define MAX_PROCS        16
+#define MAX_OFFSETS      64
+#define PIN_WINDOW_MS    3500
+#define RETAIL_SETTLE_S  15
 
 typedef struct {
     char uuid[40];
@@ -42,6 +46,7 @@ typedef struct {
     int32_t cvar_val_after;     /* 0 = verified active, >0 = missed, -1 = unknown */
     bool calibrating;
     bool need_restart;
+    bool paused_launch;         /* launched while anti-censorship was paused */
     /* Retail locale patching */
     int target_exp;
     time_t settle_until;
@@ -54,6 +59,8 @@ static pid_t g_parent_pid = 0;
 static uid_t g_allowed_uid = (uid_t)-1;
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_watch_cond = PTHREAD_COND_INITIALIZER;
+static uint64_t g_watch_wake_seq = 0;
 static int g_clients[MAX_CLIENTS];
 static int g_client_count = 0;
 
@@ -62,6 +69,11 @@ static int g_offset_count = 0;
 
 static tracked_proc_t g_procs[MAX_PROCS];
 static int g_proc_count = 0;
+
+static bool g_bnet_running = false;
+static bool g_uncensor_enabled = true;
+static bool g_fast_gear = false;
+static time_t g_wake_until = 0;
 
 static bool g_chaos_on = false;
 static int g_chaos_fixed = 0;   /* 0 = random, 1..12 = fixed version */
@@ -110,7 +122,6 @@ static void emit_log(const char *fmt, ...) {
 }
 
 static void build_state_line_locked(char *buf, size_t cap) {
-    bool bnet = cnwow_is_bnet_running();
     bool has_game = (g_proc_count > 0);
     bool has_forever = false;
     bool has_retail = false;
@@ -121,11 +132,13 @@ static void build_state_line_locked(char *buf, size_t cap) {
     bool any_calibrating = false;
     bool any_need_restart = false;
     bool any_failed = false;
+    bool any_paused = false;
 
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].flavor == CNWOW_FLAVOR_FOREVER) has_forever = true;
         if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL)  has_retail  = true;
-        if (g_procs[i].calibrating) any_calibrating = true;
+        if (g_procs[i].paused_launch) any_paused = true;
+        else if (g_procs[i].calibrating) any_calibrating = true;
         else if (g_procs[i].need_restart) any_need_restart = true;
         else if (g_procs[i].pin_done) {
             if (g_procs[i].pin_ok && (g_procs[i].cvar_val_after == 0 || g_procs[i].cvar_val_after < 0))
@@ -137,19 +150,22 @@ static void build_state_line_locked(char *buf, size_t cap) {
         }
     }
 
-    if (any_calibrating) uncensor_state = "calibrating";
+    if (!g_uncensor_enabled && !has_game) uncensor_state = "paused";
+    else if (any_calibrating) uncensor_state = "calibrating";
     else if (any_pinning) uncensor_state = "pinning";
     else if (any_active) uncensor_state = "active";
+    else if (any_paused) uncensor_state = "paused";
     else if (any_need_restart) uncensor_state = "need_restart";
     else if (any_failed) uncensor_state = "failed";
 
     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
 
     snprintf(buf, cap,
-             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\texp=%d\tchaos=%d\tfixed=%d\n",
-             sip_ok, bnet ? 1 : 0, has_game ? 1 : 0,
+             "STATE\tsip=%d\tbnet=%d\tgame=%d\tforever=%d\tretail=%d\tprocs=%d\tuncensor=%s\texp=%d\tchaos=%d\tfixed=%d\tenabled=%d\tgear=%s\n",
+             sip_ok, g_bnet_running ? 1 : 0, has_game ? 1 : 0,
              has_forever ? 1 : 0, has_retail ? 1 : 0, g_proc_count,
-             uncensor_state, g_last_exp, g_chaos_on ? 1 : 0, g_chaos_fixed);
+             uncensor_state, g_last_exp, g_chaos_on ? 1 : 0, g_chaos_fixed,
+             g_uncensor_enabled ? 1 : 0, g_fast_gear ? "fast" : "idle");
 }
 
 static void broadcast_state(void) {
@@ -160,7 +176,7 @@ static void broadcast_state(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
-/* ---- Offset cache (UUID -> uncensor_rva, cvar_ptr_rva) ---- */
+/* ---- Offset cache (UUID -> uncensor_rva, cvar_ptr_rva) in root-owned /Library/Application Support ---- */
 static void add_offset_locked(const char *uuid, uint64_t uncensor_rva, uint64_t cvar_ptr_rva) {
     for (int i = 0; i < g_offset_count; i++) {
         if (strcmp(g_offsets[i].uuid, uuid) == 0) {
@@ -189,8 +205,10 @@ static bool lookup_offset_locked(const char *uuid, uint64_t *out_rva, uint64_t *
 }
 
 static void save_offsets_locked(void) {
-    mkdir(CACHE_DIR, 0777);
-    chmod(CACHE_DIR, 0777);
+    mkdir(CACHE_DIR, 0755);
+    chown(CACHE_DIR, 0, 0);
+    chmod(CACHE_DIR, 0755);
+
     FILE *fp = fopen(CACHE_FILE, "w");
     if (!fp) return;
     for (int i = 0; i < g_offset_count; i++) {
@@ -200,7 +218,22 @@ static void save_offsets_locked(void) {
                 (unsigned long long)g_offsets[i].cvar_ptr_rva);
     }
     fclose(fp);
-    chmod(CACHE_FILE, 0666);
+    chown(CACHE_FILE, 0, 0);
+    chmod(CACHE_FILE, 0644);
+}
+
+static void load_offsets_from_file_locked(const char *path) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) return;
+    char line[256];
+    while (fgets(line, sizeof(line), fp)) {
+        char uuid[40] = {0};
+        unsigned long long rva = 0, cptr = 0;
+        if (sscanf(line, "%39s\t%llx\t%llx", uuid, &rva, &cptr) >= 2 && rva > 0) {
+            add_offset_locked(uuid, (uint64_t)rva, (uint64_t)cptr);
+        }
+    }
+    fclose(fp);
 }
 
 static void load_offsets(void) {
@@ -208,19 +241,16 @@ static void load_offsets(void) {
     /* Built-in verified entry: WoW Forever 1.60.1.71309 (arm64) */
     add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL);
 
-    FILE *fp = fopen(CACHE_FILE, "r");
-    if (fp) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp)) {
-            char uuid[40] = {0};
-            unsigned long long rva = 0, cptr = 0;
-            if (sscanf(line, "%39s\t%llx\t%llx", uuid, &rva, &cptr) >= 2 && rva > 0) {
-                add_offset_locked(uuid, (uint64_t)rva, (uint64_t)cptr);
-            }
-        }
-        fclose(fp);
-    } else {
-        save_offsets_locked();
+    /* Migrate legacy world-writable /Users/Shared cache into root-owned /Library/Application Support */
+    bool had_legacy = (access(LEGACY_CACHE, R_OK) == 0);
+    if (had_legacy) {
+        load_offsets_from_file_locked(LEGACY_CACHE);
+    }
+    load_offsets_from_file_locked(CACHE_FILE);
+    save_offsets_locked();
+    if (had_legacy) {
+        unlink(LEGACY_CACHE);
+        rmdir(LEGACY_CACHE_DIR);
     }
     pthread_mutex_unlock(&g_lock);
 }
@@ -265,7 +295,6 @@ static void *uncensor_worker(void *arg) {
     pthread_mutex_unlock(&g_lock);
 
     if (!cached) {
-        /* Unknown WoW build UUID -> auto-calibrate once after __text decrypts! */
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_proc_count; i++) {
             if (g_procs[i].pid == pid) g_procs[i].calibrating = true;
@@ -275,7 +304,6 @@ static void *uncensor_worker(void *arg) {
         emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
                  cnwow_flavor_name(flavor), bin.uuid_str);
 
-        /* Wait for runtime __text decryption (~1.5s) and retry up to 8s */
         bool cal_ok = false;
         cnwow_calibration_t cal;
         memset(&cal, 0, sizeof(cal));
@@ -326,7 +354,6 @@ static void *uncensor_worker(void *arg) {
         return NULL;
     }
 
-    /* Cached UUID -> immediate zero-delay tight pin! */
     cnwow_pin_report_t rep;
     bool ok = cnwow_pin_uncensor(pid, &bin, rva, cvar_ptr_rva, PIN_WINDOW_MS, &rep);
 
@@ -367,35 +394,36 @@ static void *uncensor_worker(void *arg) {
     return NULL;
 }
 
-/* ---- Fast 10ms Process Watcher Thread (Anti-censorship) ---- */
+/* ---- Adaptive Low-Power Process Watcher (1 sysctl per tick; 15ms active / 500ms standby) ---- */
 static void *watch_thread(void *arg) {
     (void)arg;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-    /* Mark already-running WoW procs at helper startup so we track them without claiming startup pin */
+
     cnwow_proc_t boot_procs[MAX_PROCS];
-    int nb = cnwow_find_wow_procs(boot_procs, MAX_PROCS);
+    bool boot_bnet = false;
+    int nb = cnwow_scan_processes(boot_procs, MAX_PROCS, &boot_bnet);
+    pthread_mutex_lock(&g_lock);
+    g_bnet_running = boot_bnet;
+    for (int i = 0; i < nb && g_proc_count < MAX_PROCS; i++) {
+        tracked_proc_t *tp = &g_procs[g_proc_count++];
+        memset(tp, 0, sizeof(*tp));
+        tp->pid = boot_procs[i].pid;
+        tp->flavor = boot_procs[i].flavor;
+        snprintf(tp->path, sizeof(tp->path), "%s", boot_procs[i].path);
+        tp->pin_started = true;
+        tp->pin_done = false;
+        tp->need_restart = true;
+        tp->cvar_val_after = -1;
+        tp->target_exp = pick_target_expansion_locked();
+        tp->settle_until = time(NULL) + RETAIL_SETTLE_S;
+    }
+    pthread_mutex_unlock(&g_lock);
     if (nb > 0) {
-        pthread_mutex_lock(&g_lock);
-        for (int i = 0; i < nb && g_proc_count < MAX_PROCS; i++) {
-            tracked_proc_t *tp = &g_procs[g_proc_count++];
-            memset(tp, 0, sizeof(*tp));
-            tp->pid = boot_procs[i].pid;
-            tp->flavor = boot_procs[i].flavor;
-            snprintf(tp->path, sizeof(tp->path), "%s", boot_procs[i].path);
-            tp->pin_started = true;
-            tp->pin_done = false;
-            tp->need_restart = true;
-            tp->cvar_val_after = -1;
-            tp->target_exp = pick_target_expansion_locked();
-            tp->settle_until = time(NULL) + RETAIL_SETTLE_S;
-        }
-        pthread_mutex_unlock(&g_lock);
         emit_log("检测到已有 %d 个运行中的游戏进程（反和谐需在游戏启动前开启本工具，请重启游戏）", nb);
     }
 
-    int tick = 0;
+    uint64_t ms_since_heartbeat = 0;
     while (g_running) {
-        /* If not daemon mode, exit automatically when parent GUI quits */
         if (!g_daemon_mode && g_parent_pid > 1) {
             if (kill(g_parent_pid, 0) != 0 && errno == ESRCH) {
                 g_running = 0;
@@ -404,10 +432,22 @@ static void *watch_thread(void *arg) {
         }
 
         cnwow_proc_t cur[MAX_PROCS];
-        int n = cnwow_find_wow_procs(cur, MAX_PROCS);
+        bool bnet_now = false;
+        int n = cnwow_scan_processes(cur, MAX_PROCS, &bnet_now);
+        time_t now_s = time(NULL);
         bool changed = false;
 
         pthread_mutex_lock(&g_lock);
+        if (bnet_now != g_bnet_running) {
+            g_bnet_running = bnet_now;
+            changed = true;
+        }
+        bool fast = g_uncensor_enabled && (g_bnet_running || now_s < g_wake_until);
+        if (fast != g_fast_gear) {
+            g_fast_gear = fast;
+            changed = true;
+        }
+
         /* Prune exited PIDs */
         int w = 0;
         for (int i = 0; i < g_proc_count; i++) {
@@ -436,37 +476,56 @@ static void *watch_thread(void *arg) {
                 tp->pid = cur[i].pid;
                 tp->flavor = cur[i].flavor;
                 snprintf(tp->path, sizeof(tp->path), "%s", cur[i].path);
-                tp->pin_started = true;
                 tp->cvar_val_after = -1;
                 tp->target_exp = pick_target_expansion_locked();
-                tp->settle_until = time(NULL) + RETAIL_SETTLE_S;
+                tp->settle_until = now_s + RETAIL_SETTLE_S;
                 if (tp->flavor == CNWOW_FLAVOR_RETAIL) g_last_exp = tp->target_exp;
                 changed = true;
 
-                worker_arg_t *wa = (worker_arg_t *)malloc(sizeof(worker_arg_t));
-                if (wa) {
-                    wa->pid = cur[i].pid;
-                    wa->flavor = cur[i].flavor;
-                    snprintf(wa->path, sizeof(wa->path), "%s", cur[i].path);
-                    pthread_t th;
-                    if (pthread_create(&th, NULL, uncensor_worker, wa) == 0) {
-                        pthread_detach(th);
-                    } else {
-                        free(wa);
+                if (!g_uncensor_enabled) {
+                    tp->paused_launch = true;
+                } else {
+                    tp->pin_started = true;
+                    worker_arg_t *wa = (worker_arg_t *)malloc(sizeof(worker_arg_t));
+                    if (wa) {
+                        wa->pid = cur[i].pid;
+                        wa->flavor = cur[i].flavor;
+                        snprintf(wa->path, sizeof(wa->path), "%s", cur[i].path);
+                        pthread_t th;
+                        if (pthread_create(&th, NULL, uncensor_worker, wa) == 0) {
+                            pthread_detach(th);
+                        } else {
+                            free(wa);
+                        }
                     }
                 }
             }
         }
+        bool is_fast = g_fast_gear;
+        uint64_t seq_before_sleep = g_watch_wake_seq;
         pthread_mutex_unlock(&g_lock);
 
+        uint32_t sleep_ms = is_fast ? 15u : 500u;
         if (changed) {
             broadcast_state();
-        } else if ((++tick % 100) == 0) {
-            /* Periodic ~500ms Battle.net + state heartbeat */
-            broadcast_state();
+            ms_since_heartbeat = 0;
+        } else {
+            ms_since_heartbeat += sleep_ms;
+            if (ms_since_heartbeat >= 1000ULL) {
+                broadcast_state();
+                ms_since_heartbeat = 0;
+            }
         }
 
-        usleep(5000); /* 5ms fast watch */
+        /* Condition-variable sleep: wakes in <0.1ms on WAKE / ENABLED / QUIT instead of waiting out 500ms */
+        struct timespec rel;
+        rel.tv_sec  = (time_t)(sleep_ms / 1000u);
+        rel.tv_nsec = (long)(sleep_ms % 1000u) * 1000000L;
+        pthread_mutex_lock(&g_lock);
+        if (g_running && g_watch_wake_seq == seq_before_sleep) {
+            pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
+        }
+        pthread_mutex_unlock(&g_lock);
     }
     return NULL;
 }
@@ -481,12 +540,14 @@ static void *retail_thread(void *arg) {
         time_t now = time(NULL);
 
         pthread_mutex_lock(&g_lock);
-        for (int i = 0; i < g_proc_count; i++) {
-            if (g_procs[i].flavor != CNWOW_FLAVOR_RETAIL) continue;
-            if (!g_procs[i].retail_patched || now < g_procs[i].settle_until) {
-                todo_pid[ntodo] = g_procs[i].pid;
-                todo_target[ntodo] = g_procs[i].target_exp;
-                ntodo++;
+        if (g_uncensor_enabled) {
+            for (int i = 0; i < g_proc_count; i++) {
+                if (g_procs[i].flavor != CNWOW_FLAVOR_RETAIL || g_procs[i].paused_launch) continue;
+                if (!g_procs[i].retail_patched || now < g_procs[i].settle_until) {
+                    todo_pid[ntodo] = g_procs[i].pid;
+                    todo_target[ntodo] = g_procs[i].target_exp;
+                    ntodo++;
+                }
             }
         }
         pthread_mutex_unlock(&g_lock);
@@ -529,6 +590,33 @@ static void handle_client_cmd(int fd, const char *line) {
             pthread_mutex_unlock(&g_lock);
             broadcast_state();
         }
+    } else if (strncmp(line, "ENABLED\t", 8) == 0) {
+        int en = 1;
+        if (sscanf(line + 8, "%d", &en) == 1) {
+            bool next = (en != 0);
+            bool changed = false;
+            pthread_mutex_lock(&g_lock);
+            if (g_uncensor_enabled != next) {
+                g_uncensor_enabled = next;
+                changed = true;
+                g_watch_wake_seq++;
+                pthread_cond_broadcast(&g_watch_cond);
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (changed) {
+                emit_log(next ? "反和谐已启用（后续新启动的游戏将自动生效）"
+                              : "反和谐已暂停（后续新启动的游戏将保持原版，不会介入）");
+                broadcast_state();
+            }
+        }
+    } else if (strncmp(line, "WAKE", 4) == 0) {
+        pthread_mutex_lock(&g_lock);
+        g_wake_until = time(NULL) + 15;
+        g_fast_gear = g_uncensor_enabled;
+        g_watch_wake_seq++;
+        pthread_cond_broadcast(&g_watch_cond);
+        pthread_mutex_unlock(&g_lock);
+        broadcast_state();
     } else if (strncmp(line, "PING", 4) == 0) {
         char st[512];
         pthread_mutex_lock(&g_lock);
@@ -538,6 +626,10 @@ static void handle_client_cmd(int fd, const char *line) {
     } else if (strncmp(line, "QUIT", 4) == 0) {
         if (!g_daemon_mode) {
             g_running = 0;
+            pthread_mutex_lock(&g_lock);
+            g_watch_wake_seq++;
+            pthread_cond_broadcast(&g_watch_cond);
+            pthread_mutex_unlock(&g_lock);
         }
     }
 }
@@ -635,24 +727,27 @@ int main(int argc, char **argv) {
         if (FD_ISSET(srv, &rfds)) {
             int cfd = accept(srv, NULL, NULL);
             if (cfd >= 0) {
-                /* Verify peer UID if restricted */
-                bool permit = true;
-                if (g_allowed_uid != (uid_t)-1) {
-                    uid_t euid = (uid_t)-1;
-                    gid_t egid = (gid_t)-1;
-                    if (getpeereid(cfd, &euid, &egid) != 0 || (euid != g_allowed_uid && euid != 0)) {
-                        permit = false;
+                bool permit = false;
+                uid_t euid = (uid_t)-1;
+                gid_t egid = (gid_t)-1;
+                if (getpeereid(cfd, &euid, &egid) == 0) {
+                    if (g_allowed_uid != (uid_t)-1) {
+                        permit = (euid == g_allowed_uid || euid == 0);
+                    } else {
+                        /* Daemon mode: allow root or standard macOS interactive user accounts (UID >= 500) */
+                        permit = (euid == 0 || euid >= 500);
                     }
                 }
                 if (!permit) {
                     close(cfd);
                 } else {
                     fcntl(cfd, F_SETFL, O_NONBLOCK);
-                    char ready[128], st[512];
+                    char ready[160], st[512];
                     int sip_ok = (cnwow_check_sip_debug_allowed() == 0) ? 1 : 0;
-                    snprintf(ready, sizeof(ready), "READY\t%d\t%d\t%d\n",
-                             (int)getpid(), sip_ok, g_daemon_mode ? 1 : 0);
                     pthread_mutex_lock(&g_lock);
+                    snprintf(ready, sizeof(ready), "READY\t%d\t%d\t%d\t%s\t%d\n",
+                             (int)getpid(), sip_ok, g_daemon_mode ? 1 : 0, HELPER_VER,
+                             g_uncensor_enabled ? 1 : 0);
                     if (g_client_count < MAX_CLIENTS) {
                         int nosig = 1;
                         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
@@ -668,7 +763,6 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Read incoming commands from connected GUI clients */
         int cur_fds[MAX_CLIENTS];
         int ncur = 0;
         pthread_mutex_lock(&g_lock);
@@ -698,6 +792,11 @@ int main(int argc, char **argv) {
             }
         }
     }
+
+    pthread_mutex_lock(&g_lock);
+    g_watch_wake_seq++;
+    pthread_cond_broadcast(&g_watch_cond);
+    pthread_mutex_unlock(&g_lock);
 
     pthread_join(th_watch, NULL);
     pthread_join(th_retail, NULL);

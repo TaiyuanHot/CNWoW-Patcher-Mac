@@ -10,6 +10,7 @@
 #include <pthread.h>
 #include <pthread/qos.h>
 #include <stdatomic.h>
+#include <sys/sysctl.h>
 #include <libproc.h>
 #include <libkern/OSByteOrder.h>
 #include <mach/mach_vm.h>
@@ -45,67 +46,102 @@ static bool ends_with(const char *str, const char *suffix) {
 
 cnwow_flavor_t cnwow_flavor_from_path(const char *path) {
     if (!path) return CNWOW_FLAVOR_UNKNOWN;
-    if (strstr(path, "/_forever_/")) return CNWOW_FLAVOR_FOREVER;
-    if (strstr(path, "/_retail_/"))  return CNWOW_FLAVOR_RETAIL;
+    if (strstr(path, "/_forever_/"))       return CNWOW_FLAVOR_FOREVER;
+    if (strstr(path, "/_retail_/"))        return CNWOW_FLAVOR_RETAIL;
+    if (strstr(path, "/_classic_era_/"))   return CNWOW_FLAVOR_CLASSIC_ERA;
+    if (strstr(path, "/_classic_titan_/")) return CNWOW_FLAVOR_CLASSIC_TITAN;
+    if (strstr(path, "/_anniversary_/"))   return CNWOW_FLAVOR_ANNIVERSARY;
+    if (strstr(path, "/_classic_/"))       return CNWOW_FLAVOR_CLASSIC;
     return CNWOW_FLAVOR_OTHER;
 }
 
 const char *cnwow_flavor_name(cnwow_flavor_t flavor) {
     switch (flavor) {
-        case CNWOW_FLAVOR_RETAIL:  return "正式服 (_retail_)";
-        case CNWOW_FLAVOR_FOREVER: return "魔兽 Forever (_forever_)";
-        case CNWOW_FLAVOR_OTHER:   return "其他版本";
-        default:                   return "未知";
+        case CNWOW_FLAVOR_RETAIL:        return "正式服 (_retail_)";
+        case CNWOW_FLAVOR_FOREVER:       return "魔兽 Forever (_forever_)";
+        case CNWOW_FLAVOR_CLASSIC:       return "怀旧服 (_classic_)";
+        case CNWOW_FLAVOR_CLASSIC_ERA:   return "经典旧世 (_classic_era_)";
+        case CNWOW_FLAVOR_CLASSIC_TITAN: return "泰坦重铸 (_classic_titan_)";
+        case CNWOW_FLAVOR_ANNIVERSARY:   return "周年服 (_anniversary_)";
+        case CNWOW_FLAVOR_OTHER:         return "其他版本";
+        default:                         return "未知";
     }
 }
 
-int cnwow_find_wow_procs(cnwow_proc_t *out, int max_count) {
-    int needed = proc_listallpids(NULL, 0);
-    if (needed <= 0) return 0;
-    int cap = needed + 64;
-    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * (size_t)cap);
-    if (!pids) return 0;
-    int count = proc_listallpids(pids, (int)(sizeof(pid_t) * (size_t)cap));
+int cnwow_scan_processes(cnwow_proc_t *out, int max_count, bool *out_bnet_running) {
+    if (out_bnet_running) *out_bnet_running = false;
+    const char *wow_suffix  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
+    const char *bnet_suffix = "/Battle.net.app/Contents/MacOS/Battle.net";
+
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t buf_sz = 0;
+    struct kinfo_proc *procs = NULL;
+    bool sysctl_ok = false;
+
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (sysctl(mib, 4, NULL, &buf_sz, NULL, 0) != 0 || buf_sz == 0) {
+            free(procs);
+            return 0;
+        }
+        buf_sz += sizeof(struct kinfo_proc) * 32;
+        struct kinfo_proc *nbuf = (struct kinfo_proc *)realloc(procs, buf_sz);
+        if (!nbuf) {
+            free(procs);
+            return 0;
+        }
+        procs = nbuf;
+        if (sysctl(mib, 4, procs, &buf_sz, NULL, 0) == 0) {
+            sysctl_ok = true;
+            break;
+        }
+        if (errno != ENOMEM) {
+            free(procs);
+            return 0;
+        }
+    }
+    if (!sysctl_ok) {
+        free(procs);
+        return 0;
+    }
+
+    int count = (int)(buf_sz / sizeof(struct kinfo_proc));
     int found = 0;
-    const char *wow_suffix = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
-    for (int i = 0; i < count && found < max_count; i++) {
-        pid_t pid = pids[i];
+
+    for (int i = 0; i < count; i++) {
+        pid_t pid = procs[i].kp_proc.p_pid;
         if (pid <= 0) continue;
+        const char *comm = procs[i].kp_proc.p_comm;
+
+        bool maybe_wow  = (strncmp(comm, "World of War", 12) == 0 || strcmp(comm, "Wow") == 0);
+        bool maybe_bnet = (out_bnet_running && !(*out_bnet_running) && strcmp(comm, "Battle.net") == 0);
+        if (!maybe_wow && !maybe_bnet) continue;
+
         char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
         int plen = proc_pidpath(pid, pathbuf, sizeof(pathbuf));
         if (plen <= 0) continue;
-        if (ends_with(pathbuf, wow_suffix)) {
+
+        if (maybe_wow && out && found < max_count && ends_with(pathbuf, wow_suffix)) {
             out[found].pid = pid;
             out[found].flavor = cnwow_flavor_from_path(pathbuf);
             snprintf(out[found].path, sizeof(out[found].path), "%s", pathbuf);
             found++;
+        } else if (maybe_bnet && ends_with(pathbuf, bnet_suffix)) {
+            *out_bnet_running = true;
         }
     }
-    free(pids);
+
+    free(procs);
     return found;
 }
 
+int cnwow_find_wow_procs(cnwow_proc_t *out, int max_count) {
+    return cnwow_scan_processes(out, max_count, NULL);
+}
+
 bool cnwow_is_bnet_running(void) {
-    int needed = proc_listallpids(NULL, 0);
-    if (needed <= 0) return false;
-    int cap = needed + 64;
-    pid_t *pids = (pid_t *)malloc(sizeof(pid_t) * (size_t)cap);
-    if (!pids) return false;
-    int count = proc_listallpids(pids, (int)(sizeof(pid_t) * (size_t)cap));
-    bool running = false;
-    const char *bnet_suffix = "/Battle.net.app/Contents/MacOS/Battle.net";
-    for (int i = 0; i < count; i++) {
-        pid_t pid = pids[i];
-        if (pid <= 0) continue;
-        char pathbuf[PROC_PIDPATHINFO_MAXSIZE];
-        int plen = proc_pidpath(pid, pathbuf, sizeof(pathbuf));
-        if (plen > 0 && ends_with(pathbuf, bnet_suffix)) {
-            running = true;
-            break;
-        }
-    }
-    free(pids);
-    return running;
+    bool bnet = false;
+    cnwow_scan_processes(NULL, 0, &bnet);
+    return bnet;
 }
 
 static bool find_bytes(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t needle_len, size_t *out_off) {
@@ -808,6 +844,12 @@ bool cnwow_pin_uncensor(
     if (fkr == KERN_SUCCESS) report->writes_ok++;
 
     uint64_t page_mask = ~((uint64_t)vm_page_size - 1ULL);
+    if (cvar_slot_addr && ((cvar_slot_addr & page_mask) != (target_addr & page_mask))) {
+        uint64_t cvar_init_q = 0;
+        if (cnwow_vm_read(task, cvar_slot_addr, &cvar_init_q, sizeof(cvar_init_q)) && cvar_init_q == 0) {
+            mach_vm_write(task, (mach_vm_address_t)cvar_slot_addr, (vm_offset_t)(uintptr_t)&cvar_init_q, sizeof(cvar_init_q));
+        }
+    }
     uint64_t lo_addr = (cvar_slot_addr && cvar_slot_addr < target_addr) ? cvar_slot_addr : target_addr;
     uint64_t hi_addr = (cvar_slot_addr && (cvar_slot_addr + 8) > (target_addr + 1)) ? (cvar_slot_addr + 8) : (target_addr + 1);
     uint64_t map_start = lo_addr & page_mask;
@@ -906,9 +948,7 @@ bool cnwow_pin_uncensor(
                 if (now >= post_cvar_end_ms || now >= hard_end_ms) break;
                 /* Check if target process died */
                 if ((iters & 65535ULL) == 0) {
-                    int dummy_val = 0;
                     if (kill(pid, 0) != 0 && errno == ESRCH) {
-                        (void)dummy_val;
                         break;
                     }
                 }
