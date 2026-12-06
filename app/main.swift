@@ -18,7 +18,7 @@ private extension NSColor {
     static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
 }
 
-private let kAppVersion = "v1.11.1"
+private let kAppVersion = "v1.11.2"
 private let kSockPath = "/tmp/cnwow-patcher.sock"
 private let kLaunchDaemonLabel = "com.cnwow.patcher.helper"
 private let kLaunchDaemonPlist = "/Library/LaunchDaemons/com.cnwow.patcher.helper.plist"
@@ -281,6 +281,7 @@ final class HelperClient {
 struct WowInstall {
     let label: String
     let uidArg: String
+    let appBundlePath: String
     let execPath: String
 }
 
@@ -590,12 +591,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func detectInstalledClients() {
         wowInstalls.removeAll()
         let candidates: [(String, String, String)] = [
-            ("魔兽 Forever (_forever_)", "wowf", "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft"),
-            ("正式服 (_retail_)", "wow", "/Applications/World of Warcraft/_retail_/World of Warcraft.app/Contents/MacOS/World of Warcraft")
+            ("魔兽 Forever (_forever_)", "wowf", "/Applications/World of Warcraft/_forever_/World of Warcraft.app"),
+            ("正式服 (_retail_)", "wow", "/Applications/World of Warcraft/_retail_/World of Warcraft.app")
         ]
-        for (label, uid, path) in candidates {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                wowInstalls.append(WowInstall(label: label, uidArg: uid, execPath: path))
+        for (label, uid, bundlePath) in candidates {
+            let execPath = bundlePath + "/Contents/MacOS/World of Warcraft"
+            if FileManager.default.isExecutableFile(atPath: execPath) {
+                wowInstalls.append(WowInstall(label: label, uidArg: uid, appBundlePath: bundlePath, execPath: execPath))
             }
         }
     }
@@ -901,18 +903,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: chosen.execPath)
+        let appURL = URL(fileURLWithPath: chosen.appBundlePath)
+        let config = NSWorkspace.OpenConfiguration()
+        config.createsNewApplicationInstance = true
+        config.activates = true
         let bnet = client.state.bnetRunning || isBattleNetRunningLocally()
         if bnet {
-            proc.arguments = ["-launcherlogin", "-uid", chosen.uidArg]
+            config.arguments = ["-launcherlogin", "-uid", chosen.uidArg]
         }
-        proc.currentDirectoryURL = URL(fileURLWithPath: chosen.execPath).deletingLastPathComponent()
-        do {
-            try proc.run()
-            appendLog("[启动] 已启动 \(chosen.label) (PID \(proc.processIdentifier))")
-        } catch {
-            appendLog("[错误] 启动游戏失败: \(error.localizedDescription)")
+        NSWorkspace.shared.openApplication(at: appURL, configuration: config) { [weak self] runningApp, error in
+            DispatchQueue.main.async {
+                if let error = error {
+                    self?.appendLog("[错误] 启动游戏失败: \(error.localizedDescription)")
+                } else if let app = runningApp {
+                    self?.appendLog("[启动] 已启动 \(chosen.label) (PID \(app.processIdentifier))")
+                }
+            }
         }
     }
 

@@ -12,6 +12,7 @@
   * 新版国服客户端启动约 759ms 时会把 `overrideArchive` 默认值字节强制写为 `1`（导致传统改 `Config.wtf` / `/console` 失效）。
   * 本工具在游戏进程启动瞬间（5ms 轮询捕获）通过 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，以纳秒级响应拦截游戏写入 `1` 的瞬间并立刻压回 `0`，同时实时读取 `CVar` 运行值验证生效（连续 10 次启动压测 10/10 命中，单次仅耗时 ~1.1 秒，冷启动最长支持 8 秒动态等待）。
 * **更新日志**
+  * **v1.11.2**：修复点击 App 内「进入游戏」按钮启动魔兽约 11 秒后触发 macOS 隐私框架（TCC 麦克风权限责任进程）崩溃 `SIGABRT` 的问题——改用 `NSWorkspace.shared.openApplication`（LaunchServices）以独立应用身份拉起 `World of Warcraft.app`，与战网启动行为完全一致。
   * **v1.11.1**：核心引擎升级为 `mach_vm_remap` 共享物理内存直写 + `CVar*` 双重拦截 + `Interactive` 调度优先级，解决后台服务偶发未命中问题（实测命中率 10/10 = 100%）；修复切换免密服务时可能出现双 `cnwow-helper` 实例的问题。
   * **v1.11.0**：首个 macOS Apple Silicon 原生版本，完整对齐上游 `v1.11.0`。
 * **自动偏移校准 + UUID 缓存（兼容未来小更新）**
