@@ -242,6 +242,8 @@ static void load_offsets(void) {
     pthread_mutex_lock(&g_lock);
     /* Built-in verified entry: WoW Forever 1.60.1.71309 (arm64) */
     add_offset_locked("E95BF3DF-2B77-32EF-A9BB-E6FE867B8D70", 0x6326BD8ULL, 0x6326B20ULL);
+    /* 怀旧服 MoP Classic 5.5.4.71317 (arm64)：由运行时 refdump 推导，obj=0x57DF0F0 + 0xC8 */
+    add_offset_locked("863CD6B9-BFFF-3B08-B3AC-7621CD2620C8", 0x57DF1B8ULL, 0x57DF100ULL);
 
     /* Migrate legacy world-writable /Users/Shared cache into root-owned /Library/Application Support */
     bool had_legacy = (access(LEGACY_CACHE, R_OK) == 0);
@@ -306,10 +308,12 @@ static void *uncensor_worker(void *arg) {
         emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
                  cnwow_flavor_name(flavor), bin.uuid_str);
 
+        /* Wait for runtime __text decryption and retry up to 30s */
         bool cal_ok = false;
         cnwow_calibration_t cal;
         memset(&cal, 0, sizeof(cal));
-        for (int attempt = 0; attempt < 16 && g_running; attempt++) {
+        /* 怀旧服代码段解密较慢（8 秒时可能只解密了一部分），最多等 30 秒 */
+        for (int attempt = 0; attempt < 60 && g_running; attempt++) {
             usleep(500000);
             mach_port_t task = MACH_PORT_NULL;
             if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) continue;
