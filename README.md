@@ -12,7 +12,7 @@
   * 新版国服客户端启动约 759ms 时会把 `overrideArchive` 默认值字节强制写为 `1`（导致传统改 `Config.wtf` / `/console` 失效）。
   * 本工具在游戏进程启动瞬间（自适应 500ms 省电 / 15ms 高速轮询捕获）通过 **`mach_vm_remap` 共享物理内存直写 + `QOS_CLASS_USER_INTERACTIVE` P 核调度 + `CVar*` 双重拦截**，以纳秒级响应拦截游戏写入 `1` 的瞬间并立刻压回 `0`，同时实时读取 `CVar` 运行值验证生效（连续压测 100% 命中，单次锁定仅耗时 ~0.6～0.8 秒，冷启动最长支持 8 秒动态等待）。
 * **更新日志**
-  * **怀旧服 MoP 支持（fork 新增）**：
+  * **怀旧服 MoP Classic 5.5.x 支持**：
     * 识别 `World of Warcraft Classic.app`（怀旧服 `_classic_`，熊猫人之谜 5.5.x 使用不同的 App / 可执行文件名）。
     * 修复新版 `CVarBool` 构造函数的自动校准：5.5.x 先把 `this`/默认值挪到 `x20`/`x19` 再 `strb w19, [x20, #0xC8]`，现改为跟踪寄存器拷贝（旧规则保留为回退）；运行时解密等待由 8 秒放宽到 30 秒。
     * 新增 `cnwow-probe refdump`，导出 `overrideArchive` 引用附近指令，方便适配新版本。
