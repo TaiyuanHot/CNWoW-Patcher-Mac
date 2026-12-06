@@ -1109,6 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
             [ -f /tmp/cnwow-patcher.pid ] && kill $(cat /tmp/cnwow-patcher.pid) 2>/dev/null; \
             pkill -x cnwow-helper 2>/dev/null || true; \
+            for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do pgrep -x cnwow-helper >/dev/null || break; sleep 0.1; done; \
             sleep 0.2; \
             mkdir -p \(qDstDir); \
             rm -f \(qDstBin); \

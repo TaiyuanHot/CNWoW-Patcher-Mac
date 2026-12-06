@@ -813,7 +813,19 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_lock);
 
     close(srv);
-    unlink(SOCK_PATH);
-    unlink(PID_PATH);
+    /* 只在 PID 文件仍是自己时才清理 socket / PID 文件：
+     * 被新实例（如刚安装的免密后台服务）SIGTERM 时，旧实例退出得比新实例 bind 晚，
+     * 无条件 unlink 会删掉新实例的 socket，导致 App 永远连不上、每次都要输密码。 */
+    bool still_owner = false;
+    FILE *pf = fopen(PID_PATH, "r");
+    if (pf) {
+        int cur = 0;
+        if (fscanf(pf, "%d", &cur) == 1 && cur == (int)getpid()) still_owner = true;
+        fclose(pf);
+    }
+    if (still_owner) {
+        unlink(SOCK_PATH);
+        unlink(PID_PATH);
+    }
     return 0;
 }
