@@ -1107,8 +1107,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let qPlist  = shellSingleQuote(kLaunchDaemonPlist)
             let cmd = """
             launchctl bootout system/\(kLaunchDaemonLabel) 2>/dev/null || true; \
-            pkill -f cnwow-helper 2>/dev/null || true; \
-            pkill -f com.cnwow.patcher.helper 2>/dev/null || true; \
+            [ -f /tmp/cnwow-patcher.pid ] && kill $(cat /tmp/cnwow-patcher.pid) 2>/dev/null; \
+            pkill -x cnwow-helper 2>/dev/null || true; \
             sleep 0.2; \
             mkdir -p \(qDstDir); \
             rm -f \(qDstBin); \
@@ -1131,9 +1131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                 } else {
                     try? FileManager.default.removeItem(atPath: tmp)
-                    if !err.isEmpty {
-                        self?.appendLog("[错误] 安装免密服务失败: \(err)")
-                    }
+                    self?.appendLog("[错误] 安装免密服务失败: \(err.isEmpty ? "安装脚本异常退出（无错误输出）" : err)")
                 }
             }
         }
