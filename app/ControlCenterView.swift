@@ -1,0 +1,838 @@
+import Cocoa
+import QuartzCore
+import SwiftUI
+
+// MARK: - View Model Bridging AppDelegate State to Scheme C SwiftUI Views
+struct InstanceCardItem: Identifiable, Equatable {
+    let id: UInt64
+    let ordinal: Int
+    let flavor: String
+    let flavorLabel: String
+    let launchTime: String
+    let stateBadge: String
+    let stateTone: StatusTone
+    let extraBadge: String?
+    let extraTone: StatusTone
+    let detail: String
+    let isStale: Bool
+}
+
+final class PatcherViewModel: ObservableObject {
+    @Published var state = HelperState()
+    @Published var controls = DaemonControlsState(
+        primaryAction: .install,
+        buttonTitle: "安装后台服务",
+        buttonEnabled: true,
+        menuDaemonTitle: "安装后台服务（一次授权，后续免密）",
+        menuDaemonEnabled: true,
+        menuUninstallHidden: true,
+        menuUninstallEnabled: true
+    )
+    @Published var isSocketOpen = false
+    @Published var sipText = "SIP：检测中…"
+    @Published var sipTone: StatusTone = .gray
+    @Published var helperText = "后台服务：未连接"
+    @Published var helperTone: StatusTone = .orange
+    @Published var bnetRunning = false
+    @Published var statusText = "等待后台服务启动…"
+    @Published var statusTone: StatusTone = .orange
+    @Published var statusPulse = false
+    @Published var hintText = "安装后台服务后点击上方「打开战网」，从战网正常进入游戏"
+    @Published var hintTone: HintTone = .muted
+    @Published var showPermActions = false
+    @Published var externalWoWVolumes: [String] = []
+    @Published var instanceCards: [InstanceCardItem] = []
+    @Published var showSIPGuide = false
+    @Published var toggleFeedback: String? = nil
+    @Published var copiedCmd: String? = nil
+    @Published var logQuery = ""
+    @Published var copiedDiag = false
+    @Published var logLines: [String] = []
+
+    // Action closures wired by AppDelegate
+    var onToggleEnable: ((Bool) -> Void)?
+    var onOpenBattleNet: (() -> Void)?
+    var onToggleDaemon: (() -> Void)?
+    var onOpenLogWindow: (() -> Void)?
+    var onOpenFullDiskAccess: (() -> Void)?
+    var onRevealHelperInFinder: (() -> Void)?
+    var onCopyDiagnostics: (() -> String)?
+    var onClearLogs: (() -> Void)?
+    var onLayoutSizeChanged: (() -> Void)?
+
+    var canToggleEnable: Bool {
+        state.isControlsEnabled
+    }
+
+    static func buildInstanceCards(from st: HelperState, timeZone: TimeZone = .current) -> [InstanceCardItem] {
+        guard st.phase == .ready && st.hasInstanceSnapshots && st.negotiationState != .negotiatingV2 else {
+            return []
+        }
+        var minuteCounts: [Int64: Int] = [:]
+        for inst in st.instances where inst.launchEpoch > 0 {
+            minuteCounts[inst.launchEpoch / 60, default: 0] += 1
+        }
+        let showSeconds = minuteCounts.values.contains(where: { $0 >= 2 })
+
+        var cards: [InstanceCardItem] = []
+        var fallbackOrd: [String: Int] = [:]
+        for inst in st.instances {
+            let ord: Int
+            if let s = st.instanceOrdinals[inst.id] {
+                ord = s
+            } else {
+                let n = (fallbackOrd[inst.flavor] ?? 0) + 1
+                fallbackOrd[inst.flavor] = n
+                ord = n
+            }
+            let flavorLabel: String
+            switch inst.flavor {
+            case "forever": flavorLabel = "无限服"
+            case "retail":  flavorLabel = "正式服"
+            default:        flavorLabel = "未知端"
+            }
+            let launchStr = StatusFormatter.formatShortClockTime(
+                epochSeconds: inst.launchEpoch,
+                includeSeconds: showSeconds,
+                timeZone: timeZone
+            )
+
+            let badge: String
+            let tone: StatusTone
+            var detailParts: [String] = []
+            var extraBadge: String? = nil
+            var extraTone: StatusTone = .green
+
+            switch inst.state {
+            case "active":
+                badge = "反和谐已验证"
+                tone = .green
+                if inst.confirmEpoch > 0 {
+                    let cStr = StatusFormatter.formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
+                    detailParts.append("确认于 \(cStr)")
+                } else {
+                    detailParts.append("overrideArchive = 0")
+                }
+                if inst.flavor == "retail", let rp = inst.retailPatch {
+                    let rd = StatusFormatter.retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
+                    extraBadge = rd.label
+                    if rd.isProblem || rd.isUnknown {
+                        extraTone = (rp == 3) ? .red : .orange
+                    } else if rd.isFinalConfirmed {
+                        extraTone = .green
+                    } else {
+                        extraTone = .gray // blue progress badge rendered specially
+                    }
+                }
+            case "locked":
+                badge = "已锁定(未读回)"
+                tone = .orange
+                detailParts.append("默认值已写入，未读回 CVar 验证")
+            case "need_restart":
+                badge = "需重启"
+                tone = .orange
+                detailParts.append(StatusFormatter.restartDetailText(reason: inst.restartReason, persisted: inst.persisted))
+                if inst.restartReason == "new_build_calibrated" {
+                    extraBadge = inst.persisted ? "已缓存" : "未落盘"
+                    extraTone = inst.persisted ? .green : .orange
+                }
+            case "calibrating":
+                badge = "校准中"
+                tone = .orange
+                detailParts.append("发现新版本，正在自动校准偏移…")
+            case "pinning":
+                badge = "锁定中"
+                tone = .orange
+                detailParts.append("共享内存直写锁定中…")
+            case "failed":
+                badge = "未命中"
+                tone = .red
+                detailParts.append("本次未能验证生效，请查看日志后重启游戏")
+            case "perm_denied":
+                badge = "权限受限"
+                tone = .orange
+                detailParts.append("读取 Config.wtf 被 macOS 拦截（外置盘/受保护目录）")
+            case "region_unknown":
+                badge = "区服未知"
+                tone = .orange
+                detailParts.append("未检测到区服配置，已安全跳过")
+            case "paused":
+                badge = "已暂停"
+                tone = .orange
+                detailParts.append("启动时反和谐处于暂停，保持原版")
+            case "non_cn":
+                badge = "外服跳过"
+                tone = .green
+                detailParts.append("非国服客户端，无需处理")
+            case "partial":
+                badge = "部分生效"
+                tone = .orange
+                detailParts.append("同端存在暂停进程")
+            default:
+                badge = "状态未知"
+                tone = .orange
+                detailParts.append("收到未识别的运行状态枚举")
+            }
+
+            cards.append(InstanceCardItem(
+                id: inst.id,
+                ordinal: ord,
+                flavor: inst.flavor,
+                flavorLabel: flavorLabel,
+                launchTime: launchStr,
+                stateBadge: badge,
+                stateTone: tone,
+                extraBadge: extraBadge,
+                extraTone: extraTone,
+                detail: detailParts.joined(separator: " · "),
+                isStale: st.isStateStale
+            ))
+        }
+        return cards
+    }
+}
+
+// MARK: - Color Helpers Matching macOS Dark Control Center Palette
+private extension Color {
+    static let cGreen  = Color(red: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0)
+    static let cOrange = Color(red: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0)
+    static let cRed    = Color(red: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0)
+    static let cGray   = Color(red: 0x6B/255.0, green: 0x72/255.0, blue: 0x80/255.0)
+    static let cBlue   = Color(red: 0x38/255.0, green: 0xA3/255.0, blue: 0xFF/255.0)
+    static let cGold   = Color(red: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0)
+
+    static func tone(_ t: StatusTone) -> Color {
+        switch t {
+        case .green:  return .cGreen
+        case .orange: return .cOrange
+        case .red:    return .cRed
+        case .gray:   return .cGray
+        }
+    }
+
+    static func hint(_ t: HintTone) -> Color {
+        switch t {
+        case .orange: return Color(red: 0xF5/255.0, green: 0xA7/255.0, blue: 0x56/255.0)
+        case .gold:   return .cGold
+        case .muted:  return Color.white.opacity(0.58)
+        }
+    }
+}
+
+// MARK: - Pulsing Status Dot (Zero-Macro CoreAnimation Layer for Standalone CLT Compatibility)
+private final class PulseDotNSView: NSView {
+    private let haloLayer = CAShapeLayer()
+    private let coreLayer = CAShapeLayer()
+    private var currentPulse = false
+    private var currentNSColor: NSColor = .systemGray
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        haloLayer.isHidden = true
+        layer?.addSublayer(haloLayer)
+        layer?.addSublayer(coreLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override func layout() {
+        super.layout()
+        let cx = bounds.midX
+        let cy = bounds.midY
+        let coreR: CGFloat = 4.5
+        let haloR: CGFloat = 4.8
+        haloLayer.frame = CGRect(x: cx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2)
+        haloLayer.path = CGPath(ellipseIn: haloLayer.bounds, transform: nil)
+        coreLayer.frame = CGRect(x: cx - coreR, y: cy - coreR, width: coreR * 2, height: coreR * 2)
+        coreLayer.path = CGPath(ellipseIn: coreLayer.bounds, transform: nil)
+    }
+
+    func configure(color: NSColor, pulse: Bool) {
+        currentNSColor = color
+        coreLayer.fillColor = color.cgColor
+        haloLayer.fillColor = color.withAlphaComponent(0.45).cgColor
+        if pulse != currentPulse {
+            currentPulse = pulse
+            haloLayer.removeAnimation(forKey: "pulse")
+            if pulse {
+                haloLayer.isHidden = false
+                let scale = CABasicAnimation(keyPath: "transform.scale")
+                scale.fromValue = 1.0
+                scale.toValue = 2.0
+                let opacity = CABasicAnimation(keyPath: "opacity")
+                opacity.fromValue = 0.72
+                opacity.toValue = 0.0
+                let group = CAAnimationGroup()
+                group.animations = [scale, opacity]
+                group.duration = 1.6
+                group.repeatCount = .infinity
+                group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                group.isRemovedOnCompletion = false
+                haloLayer.add(group, forKey: "pulse")
+            } else {
+                haloLayer.isHidden = true
+            }
+        }
+    }
+}
+
+private struct PulsingDotView: NSViewRepresentable {
+    let tone: StatusTone
+    let pulse: Bool
+
+    private static func nsColor(for tone: StatusTone) -> NSColor {
+        switch tone {
+        case .green:  return NSColor(red: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0, alpha: 1.0)
+        case .orange: return NSColor(red: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0, alpha: 1.0)
+        case .red:    return NSColor(red: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0, alpha: 1.0)
+        case .gray:   return NSColor(red: 0x6B/255.0, green: 0x72/255.0, blue: 0x80/255.0, alpha: 1.0)
+        }
+    }
+
+    func makeNSView(context: Context) -> PulseDotNSView {
+        let v = PulseDotNSView(frame: NSRect(x: 0, y: 0, width: 14, height: 14))
+        v.configure(color: Self.nsColor(for: tone), pulse: pulse)
+        return v
+    }
+
+    func updateNSView(_ nsView: PulseDotNSView, context: Context) {
+        nsView.configure(color: Self.nsColor(for: tone), pulse: pulse)
+    }
+}
+
+// MARK: - Scheme C Compact Control Center Main View (444pt Native macOS 14 Vibrancy)
+struct ControlCenterView: View {
+    @ObservedObject var model: PatcherViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Compact Top Header (below transparent macOS traffic lights)
+            HStack(spacing: 6) {
+                Spacer()
+                Text("CN-WoW Patcher")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.90))
+                Text(kAppVersion)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.65))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Capsule())
+                Spacer()
+            }
+            .padding(.top, 2)
+
+            // 1. Master Control Hero Card (Status + Master Switch + Dynamic Per-Instance Cards)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    PulsingDotView(tone: model.statusTone, pulse: model.statusPulse)
+                        .frame(width: 14, height: 14)
+                    Text("反和谐守护状态")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.62))
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text(model.state.enabled ? "反和谐" : "已暂停")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(model.state.enabled ? .cGreen : .cOrange)
+                        Toggle("", isOn: Binding(
+                            get: { model.state.enabled },
+                            set: { newVal in model.onToggleEnable?(newVal) }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .disabled(!model.canToggleEnable)
+                        .help("一键暂停或启用反和谐（无需卸载后台服务）")
+                    }
+                }
+
+                Text(model.statusText)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.96))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if let fb = model.toggleFeedback {
+                    Text(fb)
+                        .font(.system(size: 11))
+                        .foregroundColor(.cGold.opacity(0.92))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                // Dynamic Per-Instance Cards (Protocol v2)
+                if !model.instanceCards.isEmpty {
+                    Divider().background(Color.white.opacity(0.08))
+                    VStack(spacing: 6) {
+                        ForEach(model.instanceCards) { card in
+                            instanceCardRow(card)
+                        }
+                    }
+                } else if model.state.isLegacySummaryOnly && model.state.gameRunning {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.cOrange)
+                        Text("当前连接旧版后台，仅有总体状态（更新后台后可查看逐窗口明细）")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.cOrange.opacity(0.10))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cOrange.opacity(0.25), lineWidth: 1))
+                    .cornerRadius(8)
+                }
+
+                if model.state.capTruncated {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(.cOrange)
+                        Text("注意：已达追踪上限，部分运行窗口可能未完整列出")
+                            .font(.system(size: 11))
+                            .foregroundColor(Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0))
+                    }
+                }
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.055))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(statusBorderColor.opacity(0.26), lineWidth: 1)
+            )
+            .cornerRadius(12)
+
+            // 2. Quick Telemetry Strip (All 4 Core Environment Facts Preserved)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(action: {
+                        model.showSIPGuide.toggle()
+                        model.onLayoutSizeChanged?()
+                    }) {
+                        HStack(spacing: 6) {
+                            Circle().fill(Color.tone(model.sipTone)).frame(width: 7.5, height: 7.5)
+                            Text(model.sipText)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.white.opacity(0.88))
+                                .lineLimit(1)
+                            if model.sipTone != .green {
+                                Image(systemName: model.showSIPGuide ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击展开或收起 Apple Silicon SIP 恢复模式引导")
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        Circle().fill(Color.tone(model.helperTone)).frame(width: 7.5, height: 7.5)
+                        Text(model.helperText)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.88))
+                            .lineLimit(1)
+                    }
+                }
+
+                Divider().background(Color.white.opacity(0.07))
+
+                HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        Circle().fill(model.bnetRunning ? Color.cGreen : Color.cGray).frame(width: 7.5, height: 7.5)
+                        Text(model.bnetRunning ? "战网：运行中" : "战网：未运行")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.88))
+                    }
+                    Spacer()
+                    Text("支持：国服正式服 / 无限服")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.52))
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color.white.opacity(0.038))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .cornerRadius(11)
+
+            // 3. Collapsible Apple Silicon 4-Step SIP Guide (Zero-Friction Onboarding)
+            if model.showSIPGuide {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("SIP 调试放行引导（Apple Silicon）", systemImage: "shield.lefthalf.filled")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.92))
+                        Spacer()
+                        Button("收起") {
+                            model.showSIPGuide = false
+                            model.onLayoutSizeChanged?()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.55))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(SIPGuide.appleSiliconSteps, id: \.self) { step in
+                            Text(step)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.white.opacity(0.78))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Text(SIPGuide.securityNote)
+                        .font(.system(size: 11))
+                        .foregroundColor(.white.opacity(0.52))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        copyCmdButton(title: "复制放行命令", cmd: SIPGuide.enableDebugCommand, primary: true)
+                        copyCmdButton(title: "复制还原命令", cmd: SIPGuide.restoreDefaultCommand, primary: false)
+                    }
+                }
+                .padding(12)
+                .background(Color.cRed.opacity(0.08))
+                .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.cRed.opacity(0.28), lineWidth: 1))
+                .cornerRadius(11)
+            }
+
+            // 4. Primary Action Row (Battle.net CTA + Log Button)
+            HStack(spacing: 8) {
+                Button(action: { model.onOpenBattleNet?() }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: model.bnetRunning ? "arrow.up.forward.app.fill" : "play.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(model.bnetRunning ? "切换到战网" : "打开战网")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(red: 0x16/255.0, green: 0x86/255.0, blue: 0xEE/255.0),
+                                     Color(red: 0x00/255.0, green: 0x67/255.0, blue: 0xCE/255.0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.22), lineWidth: 0.75))
+                    .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { model.onOpenLogWindow?() }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 12))
+                        Text("日志")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(.white.opacity(0.88))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Color.white.opacity(0.08))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                    .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+            }
+
+            // 5. Dynamic Bottom Hint + External-Drive / TCC Action Buttons
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.hintText)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.hint(model.hintTone))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if model.showPermActions || !model.externalWoWVolumes.isEmpty {
+                    VStack(alignment: .leading, spacing: 5) {
+                        if !model.showPermActions && !model.externalWoWVolumes.isEmpty {
+                            Text("检测到外置盘游戏，如遇权限拦截可按需放行：")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.55))
+                        }
+                        HStack(spacing: 8) {
+                            Button(action: { model.onOpenFullDiskAccess?() }) {
+                                Label("打开权限设置", systemImage: "lock.open.display")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.cOrange.opacity(0.16))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.cOrange.opacity(0.35), lineWidth: 1))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: { model.onRevealHelperInFinder?() }) {
+                                Label("在 Finder 定位后台", systemImage: "folder")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.84))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(Color.white.opacity(0.08))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.14), lineWidth: 1))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                            .help("在 Finder 中高亮后台程序，可直接拖入「完全磁盘访问权限」列表")
+                        }
+                    }
+                }
+            }
+
+            // 6. Compact Footer (Trust Anchor + Daemon Maintenance Button)
+            Divider().background(Color.white.opacity(0.08))
+            HStack(alignment: .center, spacing: 8) {
+                Text("纯内存生效 · 不改暴雪文件 · 开机静默待命")
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.46))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button(action: { model.onToggleDaemon?() }) {
+                    Text(model.controls.buttonTitle)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.88) : .white.opacity(0.40))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(model.controls.buttonEnabled ? 0.08 : 0.04))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .disabled(!model.controls.buttonEnabled)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
+        .frame(width: 444)
+    }
+
+    private var statusBorderColor: Color {
+        switch model.statusTone {
+        case .green:  return .cGreen
+        case .orange: return .cOrange
+        case .red:    return .cRed
+        case .gray:   return .white
+        }
+    }
+
+    private func instanceCardRow(_ card: InstanceCardItem) -> some View {
+        let isRetail = (card.flavor == "retail")
+        let flavorBg = isRetail ? Color.cBlue.opacity(0.16) : Color.cOrange.opacity(0.16)
+        let flavorFg = isRetail ? Color(red: 0x7C/255.0, green: 0xC4/255.0, blue: 0xFF/255.0)
+                                : Color(red: 0xF5/255.0, green: 0xCB/255.0, blue: 0x74/255.0)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if card.isStale {
+                    Text("上次状态")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.cOrange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.cOrange.opacity(0.15))
+                        .cornerRadius(4)
+                }
+                Text("\(card.flavorLabel) #\(card.ordinal)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(flavorFg)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(flavorBg)
+                    .cornerRadius(5)
+                Text("\(card.launchTime) 启动")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.45))
+                Spacer(minLength: 4)
+                pillBadge(card.stateBadge, color: .tone(card.stateTone))
+            }
+            if let extra = card.extraBadge {
+                let eColor: Color = (card.extraTone == .gray) ? .cBlue : .tone(card.extraTone)
+                HStack(alignment: .center, spacing: 6) {
+                    pillBadge(extra, color: eColor)
+                    if !card.detail.isEmpty {
+                        Text(card.detail)
+                            .font(.system(size: 11))
+                            .foregroundColor(.white.opacity(0.66))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else if !card.detail.isEmpty {
+                Text(card.detail)
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.68))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color.black.opacity(0.22))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.07), lineWidth: 1))
+        .cornerRadius(8)
+    }
+
+    private func pillBadge(_ title: String, color: Color) -> some View {
+        Text(title)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundColor(color)
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.15))
+            .overlay(Capsule().stroke(color.opacity(0.32), lineWidth: 0.75))
+            .clipShape(Capsule())
+    }
+
+    private func copyCmdButton(title: String, cmd: String, primary: Bool) -> some View {
+        let isCopied = (model.copiedCmd == cmd)
+        return Button(action: {
+            let vm = model
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(cmd, forType: .string)
+            vm.copiedCmd = cmd
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak vm] in
+                if vm?.copiedCmd == cmd { vm?.copiedCmd = nil }
+            }
+        }) {
+            Label(isCopied ? "已复制" : title, systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(primary ? .white : .white.opacity(0.82))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(primary ? Color.cBlue.opacity(0.32) : Color.white.opacity(0.08))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(primary ? Color.cBlue.opacity(0.50) : Color.white.opacity(0.14), lineWidth: 1))
+                .cornerRadius(7)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+// MARK: - Color-Coded Searchable Log & Anonymized Diagnostics Window View
+struct LogWindowView: View {
+    @ObservedObject var model: PatcherViewModel
+
+    private var filteredLines: [(Int, String)] {
+        let indexed = Array(model.logLines.enumerated())
+        let q = model.logQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return indexed }
+        return indexed.filter { $0.1.localizedCaseInsensitiveContains(q) }
+    }
+
+    private func colorForLine(_ line: String) -> Color {
+        if line.contains("[错误]") || line.contains("失败") || line.contains("拒绝") {
+            return Color(red: 0xF8/255.0, green: 0x8B/255.0, blue: 0x8B/255.0)
+        }
+        if line.contains("[警告]") || line.contains("权限") || line.contains("需重启") || line.contains("未落盘") {
+            return Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0)
+        }
+        if line.contains("已验证") || line.contains("已生效") || line.contains("握手校验通过") || line.contains("锁定成功") {
+            return Color(red: 0x58/255.0, green: 0xDF/255.0, blue: 0x98/255.0)
+        }
+        if line.contains("[战网]") {
+            return Color(red: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0)
+        }
+        if line.contains("[系统]") || line.contains("[界面]") || line.contains("[更新]") {
+            return Color(red: 0x7C/255.0, green: 0xC4/255.0, blue: 0xFF/255.0)
+        }
+        return Color.white.opacity(0.86)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.5))
+                    TextField("筛选日志关键字…", text: $model.logQuery)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundColor(.white)
+                    if !model.logQuery.isEmpty {
+                        Button(action: { model.logQuery = "" }) {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.5))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(Color.white.opacity(0.07))
+                .cornerRadius(7)
+
+                Button(action: {
+                    let vm = model
+                    if let report = vm.onCopyDiagnostics?() {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report, forType: .string)
+                        vm.copiedDiag = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak vm] in
+                            vm?.copiedDiag = false
+                        }
+                    }
+                }) {
+                    Label(model.copiedDiag ? "已复制脱敏报告" : "复制脱敏诊断", systemImage: model.copiedDiag ? "checkmark" : "doc.on.clipboard")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(model.copiedDiag ? .cGreen : .white.opacity(0.9))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(model.copiedDiag ? Color.cGreen.opacity(0.16) : Color.cBlue.opacity(0.24))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(model.copiedDiag ? Color.cGreen.opacity(0.4) : Color.cBlue.opacity(0.45), lineWidth: 1))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .help("自动移除用户名、外置盘名、PID 与绝对内存地址后复制到剪贴板")
+
+                Button(action: { model.onClearLogs?() }) {
+                    Text("清空")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(.white.opacity(0.75))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.07))
+                        .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .background(Color(red: 0x1D/255.0, green: 0x20/255.0, blue: 0x28/255.0))
+
+            Divider().background(Color.white.opacity(0.1))
+
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(filteredLines, id: \.0) { idx, line in
+                            Text(line)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundColor(colorForLine(line))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .id(idx)
+                        }
+                    }
+                    .padding(12)
+                }
+                .background(Color(red: 0x15/255.0, green: 0x17/255.0, blue: 0x1E/255.0))
+                .onChange(of: model.logLines.count) {
+                    if model.logQuery.isEmpty, let lastIdx = filteredLines.last?.0 {
+                        proxy.scrollTo(lastIdx, anchor: .bottom)
+                    }
+                }
+            }
+        }
+        .frame(minWidth: 560, minHeight: 340)
+    }
+}

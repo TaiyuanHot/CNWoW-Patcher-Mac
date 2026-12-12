@@ -73,13 +73,14 @@ clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-f
 "$TMP/test_helper_tsan" "$TMP" "$TMP/cnwow-helper"
 
 echo ""
-echo "=== [4/5] Swift unit tests (StatusFormatter, HelperClient, BattleNetLauncher, DaemonManager, DiagnosticsAndUpdates) ==="
-swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -framework Cocoa \
+echo "=== [4/5] Swift unit tests (StatusFormatter, HelperClient, BattleNetLauncher, DaemonManager, DiagnosticsAndUpdates, ControlCenterView) ==="
+swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -framework Cocoa -framework SwiftUI \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \
     "$ROOT/app/BattleNetLauncher.swift" \
     "$ROOT/app/DaemonManager.swift" \
     "$ROOT/app/DiagnosticsAndUpdates.swift" \
+    "$ROOT/app/ControlCenterView.swift" \
     "$ROOT/tests/test_swift.swift" \
     -o "$TMP/test_swift"
 "$TMP/test_swift"

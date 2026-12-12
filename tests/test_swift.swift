@@ -4173,6 +4173,39 @@ func testDiagnosticsUpdateCheckerAndExternalDrivePrecheck() {
     print("  [OK] Diagnostics privacy sanitization, manual SemVer UpdateChecker, ExternalDrivePrecheck & SIPGuide passed")
 }
 
+func testControlCenterViewModel() {
+    let tz = TimeZone(secondsFromGMT: 0)!
+    var st = HelperState()
+    st.phase = .ready
+    st.negotiationState = .negotiatingV2
+    st.hasInstanceSnapshots = true
+    st.instances = [
+        HelperInstanceState(id: 2, flavor: "retail", state: "active", needRestart: false, restartReason: "none", persisted: true, firstEffect: "verified", retailPatch: 1, retailCoverage: "conflict", retailStability: "confirmed", launchEpoch: 1700000105, confirmEpoch: 1700000110)
+    ]
+    st.instanceOrdinals = [2: 2]
+    check(PatcherViewModel.buildInstanceCards(from: st, timeZone: tz).isEmpty,
+          "ControlCenterViewModel must suppress instance cards while negotiatingV2")
+
+    st.negotiationState = .v2Ready
+    st.isStateStale = true
+    st.instances.append(
+        HelperInstanceState(id: 3, flavor: "forever", state: "need_restart", needRestart: true, restartReason: "new_build_calibrated", persisted: false, firstEffect: "need_restart", retailPatch: nil, retailCoverage: "na", retailStability: "na", launchEpoch: 1700000115, confirmEpoch: 0)
+    )
+    st.instanceOrdinals[3] = 1
+    let cards = PatcherViewModel.buildInstanceCards(from: st, timeZone: tz)
+    check(cards.count == 2, "builds 2 instance cards")
+    check(cards[0].ordinal == 2 && cards[0].flavorLabel == "正式服" && cards[0].isStale,
+          "preserves stable ordinal #2 and stale flag")
+    check(cards[0].launchTime.split(separator: ":").count == 3 && cards[1].launchTime.split(separator: ":").count == 3,
+          "same-minute launches render HH:MM:SS: \(cards[0].launchTime), \(cards[1].launchTime)")
+    check(cards[0].extraTone == .orange && cards[0].extraBadge == "12.0 复核异常",
+          "retail coverage conflict renders orange warning badge, not green active: \(cards[0].extraBadge ?? "nil")")
+    check(cards[1].extraBadge == "未落盘" && cards[1].extraTone == .orange,
+          "new_build_calibrated unpersisted renders orange 未落盘 badge")
+
+    print("  [OK] Scheme C ControlCenterViewModel card mapping passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -4181,6 +4214,7 @@ struct SwiftTestRunner {
         testStatusFormatterMatrix()
         testProtocolV2SnapshotsFreshnessAndR10R11R16()
         testDiagnosticsUpdateCheckerAndExternalDrivePrecheck()
+        testControlCenterViewModel()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()

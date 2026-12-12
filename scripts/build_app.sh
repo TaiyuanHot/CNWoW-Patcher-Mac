@@ -64,14 +64,16 @@ cat > "$BUILD/HelperDigest.swift" << EOF
 let kExpectedHelperSHA256 = "${HELPER_SHA256}"
 EOF
 
-echo "[2/5] Compiling CN-WoW Patcher GUI (arm64 Swift/AppKit, min macOS ${MIN_MACOS})..."
+echo "[2/5] Compiling CN-WoW Patcher GUI (arm64 Swift/AppKit+SwiftUI, min macOS ${MIN_MACOS})..."
 swiftc -O -swift-version 5 -target "arm64-apple-macosx${MIN_MACOS}" \
-    -framework Cocoa \
+    -framework Cocoa -framework SwiftUI \
     "$BUILD/HelperDigest.swift" \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \
     "$ROOT/app/BattleNetLauncher.swift" \
     "$ROOT/app/DaemonManager.swift" \
+    "$ROOT/app/DiagnosticsAndUpdates.swift" \
+    "$ROOT/app/ControlCenterView.swift" \
     "$ROOT/app/main.swift" \
     -o "$BUILD/cnwow-gui"
 
