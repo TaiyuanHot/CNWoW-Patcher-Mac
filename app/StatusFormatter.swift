@@ -345,7 +345,7 @@ enum StatusFormatter {
         return fmt.string(from: Date(timeIntervalSince1970: TimeInterval(epochSeconds)))
     }
 
-    /// Evaluates Retail 12.0 patch status while enforcing R19 C09 consistency with coverage/stability flags.
+    /// Evaluates Retail 12.0 patch status while enforcing R19 C09 & C25 consistency with coverage/stability flags.
     static func retailPatchDetailV2(
         _ code: Int?,
         coverage: String = "na",
@@ -357,7 +357,14 @@ enum StatusFormatter {
         }
         switch code {
         case 0: return ("12.0 扫描中", false, false, false)
-        case 1: return ("12.0 已确认", true, false, false)
+        case 1:
+            // R19 C25: Final confirmation whitelist — partial coverage or pending stability MUST NOT emit final confirmed!
+            let covOK = (coverage == "complete" || coverage == "na")
+            let stabOK = (stability == "confirmed" || stability == "na")
+            if !covOK || !stabOK {
+                return ("12.0 复核中", false, false, false)
+            }
+            return ("12.0 已确认", true, false, false)
         case 2: return ("12.0 未匹配", false, true, false)
         case 3: return ("12.0 写入失败", false, true, false)
         case 4: return ("12.0 部分生效", false, true, false)
@@ -534,11 +541,11 @@ enum StatusFormatter {
                     // R19 C09: conflict/undecided/invalidated overrides code 1/6
                     text = "已生效 · 正式服反和谐 + \(rd.label)\(truncSuffix)"
                     tone = .orange; tray = .ready
-                } else if only.retailPatch == 1 {
+                } else if only.retailPatch == 1 && rd.isFinalConfirmed {
                     text = "已生效 · 正式服反和谐 + 12.0 载入界面已确认\(truncSuffix)"
                     tone = st.capTruncated ? .orange : .green
                     tray = st.capTruncated ? .ready : .active
-                } else if only.retailPatch == 6 {
+                } else if only.retailPatch == 6 || (only.retailPatch == 1 && !rd.isFinalConfirmed) {
                     text = "已生效 · 正式服反和谐 + 12.0 载入界面复核中…\(truncSuffix)"
                     tone = st.capTruncated ? .orange : .green
                     tray = .ready
@@ -656,6 +663,11 @@ enum StatusFormatter {
             }
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         }
+        // R18 C22: Before first valid scan completes (wseq=0), never misreport unknown state as "等待游戏启动"
+        if st.negotiationState == .v2Ready && !st.hasCompletedInitialScan {
+            let text = "后台首次扫描中…"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        }
         switch st.sipStatus {
         case .restricted:
             let text = "SIP 调试限制未放行，无法读写游戏内存"
@@ -673,15 +685,9 @@ enum StatusFormatter {
             return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: "CN-WoW Patcher · \(text)")
         }
 
-        // Protocol v2 per-instance path (R10/R11/R12/R19)
+        // Protocol v2 per-instance path (R10/R11/R12/R19 C25): always format directly from instances, never mix summary & detail
         if st.hasInstanceSnapshots && !st.instances.isEmpty {
-            if st.instances.count > 1 ||
-               st.capTruncated ||
-               st.instances[0].state == "need_restart" ||
-               (st.instances[0].flavor == "retail" && st.instances[0].state == "active") ||
-               !knownStates.contains(st.instances[0].state) {
-                return formatV2Instances(st)
-            }
+            return formatV2Instances(st)
         }
 
         let retailSuffix: String

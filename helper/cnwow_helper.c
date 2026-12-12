@@ -57,7 +57,16 @@ uint64_t wall_now_us(void) {
     return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
 }
 
+#ifdef CNWOW_HELPER_TEST
+uint64_t (*g_test_monotonic_ms_fn)(void) = NULL;
+#endif
+
 uint64_t helper_monotonic_ms(void) {
+#ifdef CNWOW_HELPER_TEST
+    if (g_test_monotonic_ms_fn) {
+        return g_test_monotonic_ms_fn();
+    }
+#endif
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;

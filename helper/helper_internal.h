@@ -78,6 +78,7 @@ typedef struct {
     uint64_t bound_cvar_ptr_rva;
     uint64_t cxa_guard_rva;
     uint64_t locale_db_rva;
+    bool dirty_in_mem; /* R22: accepted in memory during degraded EIO load; wins over stale disk on recovery merge */
 } sidecar_offset_entry_t;
 
 typedef enum {
@@ -356,6 +357,9 @@ void helper_request_stop(void);
 uint64_t wall_now_us(void);
 uint64_t helper_monotonic_ms(void);
 uint64_t alloc_instance_id_locked(void);
+#ifdef CNWOW_HELPER_TEST
+extern uint64_t (*g_test_monotonic_ms_fn)(void);
+#endif
 
 /* ---- Shared State & API Owned by helper/ipc_server.c ---- */
 extern client_slot_t g_clients[MAX_CLIENTS];

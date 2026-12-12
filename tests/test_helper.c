@@ -4291,7 +4291,7 @@ static void test_sidecar_r5(const char *tmpdir) {
     {
         sidecar_offset_entry_t orphan = {
             SIDECAR_SCHEMA_VER, "99999999-9999-9999-9999-999999999999",
-            0x6999999ULL, 0x6999900ULL, 0x69998D0ULL, 0x3999000ULL
+            0x6999999ULL, 0x6999900ULL, 0x69998D0ULL, 0x3999000ULL, false
         };
         bool acc = true, ev = false;
         assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &orphan, &acc, &ev));
@@ -4299,7 +4299,7 @@ static void test_sidecar_r5(const char *tmpdir) {
 
         sidecar_offset_entry_t good = {
             SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333",
-            0x6333333ULL, 0x6333300ULL, 0x63332D0ULL, 0x3D70000ULL
+            0x6333333ULL, 0x6333300ULL, 0x63332D0ULL, 0x3D70000ULL, false
         };
         /* Main-updated-then-interrupted (sidecar write error): main entry stays intact! */
         assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, fail_sidecar_write_stub, &good, &acc, &ev));
@@ -4381,8 +4381,8 @@ static void test_sidecar_r5(const char *tmpdir) {
     {
         pthread_mutex_lock(&g_lock);
         g_sidecar_count = 0;
-        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL };
-        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL };
+        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false };
+        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false };
         assert(add_sidecar_offset_locked(&b0, NULL));
         assert(add_sidecar_offset_locked(&b1, NULL));
         bool saw_evict = false;
@@ -4414,11 +4414,14 @@ static void test_sidecar_r5(const char *tmpdir) {
         g_sidecar_load_degraded = false;
         add_offset_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, NULL);
         add_offset_locked("22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, NULL);
+        add_offset_locked("33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, NULL);
         pthread_mutex_unlock(&g_lock);
 
-        sidecar_offset_entry_t scA = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D68668ULL };
+        sidecar_offset_entry_t scA = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D68668ULL, false };
+        sidecar_offset_entry_t scB = { SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, 0x6332F00ULL, 0x3D6BBBBULL, false };
         bool acc = false, ev = false;
         assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scA, &acc, &ev) && acc);
+        assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scB, &acc, &ev) && acc);
 
         /* Simulate EIO on load -> g_sidecar_load_degraded = true */
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read) == CACHE_LOAD_FAILED);
@@ -4427,20 +4430,26 @@ static void test_sidecar_r5(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
 
         /* Adding C while EIO persists: accepted in memory, MUST NOT overwrite disk (wrote == false)! */
-        sidecar_offset_entry_t scC = { SIDECAR_SCHEMA_VER, "22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, 0x6221F00ULL, 0x3D69999ULL };
+        sidecar_offset_entry_t scC = { SIDECAR_SCHEMA_VER, "22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, 0x6221F00ULL, 0x3D69999ULL, false };
         bool wrote_degraded = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scC, &acc, &ev);
         assert(acc && !wrote_degraded);
 
-        /* Once disk read recovers, persist recovers A from disk, merges C, clears degraded & persists BOTH A and C! */
+        /* R22 same-key conflict: updating A in memory during EIO MUST NOT be clobbered by older disk A on recovery! */
+        sidecar_offset_entry_t scA_new = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D6AAAAULL, false };
+        bool wrote_a_deg = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scA_new, &acc, &ev);
+        assert(acc && !wrote_a_deg);
+
+        /* Once disk read recovers, saving C recovers untouched disk B while keeping newer in-memory A & C! */
         bool wrote_recovered = persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scC, &acc, &ev);
         assert(acc && wrote_recovered);
 
-        /* Fresh reload from disk confirms BOTH A and C survived intact */
+        /* Fresh reload from disk confirms newer A (0x3D6AAAA), untouched disk B (0x3D6BBBB), AND new C (0x3D69999) all survived */
         assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
         pthread_mutex_lock(&g_lock);
         assert(!g_sidecar_load_degraded);
-        sidecar_offset_entry_t gotA, gotC;
-        assert(lookup_sidecar_for_main_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, &gotA) == SIDECAR_MATCH_VALID && gotA.locale_db_rva == 0x3D68668ULL);
+        sidecar_offset_entry_t gotA, gotB, gotC;
+        assert(lookup_sidecar_for_main_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, &gotA) == SIDECAR_MATCH_VALID && gotA.locale_db_rva == 0x3D6AAAAULL);
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, &gotB) == SIDECAR_MATCH_VALID && gotB.locale_db_rva == 0x3D6BBBBULL);
         assert(lookup_sidecar_for_main_locked("22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, &gotC) == SIDECAR_MATCH_VALID && gotC.locale_db_rva == 0x3D69999ULL);
         pthread_mutex_unlock(&g_lock);
     }
@@ -4628,6 +4637,51 @@ static bool stub_r4_inspect_running_ok(pid_t pid, uint64_t st, const char *path,
     return stub_r4_inspect_ok(path, scan, out, err, cap);
 }
 
+static int g_c37_cal_mode = 0; /* 0=normal, 1=revoke mid-cal, 2=remove mid-cal */
+static int g_c37_cache_writes = 0;
+static bool stub_c37_inspect_uncached(const char *path, bool find_str, cnwow_binary_info_t *out, char *err, size_t err_cap) {
+    (void)path; (void)err; (void)err_cap;
+    memset(out, 0, sizeof(*out));
+    out->valid = true;
+    snprintf(out->uuid_str, sizeof(out->uuid_str), "C3700000-0000-0000-0000-000000000001");
+    out->data_rva_start = 0x3B00000ULL;
+    out->data_rva_end   = 0x6D00000ULL;
+    out->override_str_rva = find_str ? 0x3500000ULL : 0ULL;
+    return true;
+}
+static bool stub_c37_inspect_running(pid_t pid, uint64_t start_us, const char *path, bool find_str, cnwow_binary_info_t *out, char *err, size_t err_cap) {
+    (void)pid; (void)start_us;
+    return stub_c37_inspect_uncached(path, find_str, out, err, err_cap);
+}
+static bool stub_c37_calibrate(pid_t pid, uint64_t start_us, const cnwow_binary_info_t *bin, cnwow_calibration_t *out) {
+    (void)pid; (void)start_us; (void)bin;
+    memset(out, 0, sizeof(*out));
+    out->uncensor_rva = 0x6C37000ULL;
+    out->cvar_ptr_rva = 0x6C37010ULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_c37_cal_mode == 1 && g_proc_count > 0) {
+        revoke_tracked_session_locked(&g_procs[0]);
+    } else if (g_c37_cal_mode == 2) {
+        g_proc_count = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return true;
+}
+static bool stub_c37_cache_write(const char *dir, const char *path, const char *content, size_t len, uid_t uid) {
+    g_c37_cache_writes++;
+    return atomic_write_file_in_dir(dir, path, content, len, uid);
+}
+
+static bool log_ring_contains(const char *needle) {
+    bool found = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_log_ring_count; i++) {
+        if (strstr(g_log_ring[i], needle) != NULL) { found = true; break; }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return found;
+}
+
 static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
     char cdir[512], mfile[600], cmd[700];
     uid_t my_uid = geteuid();
@@ -4727,9 +4781,86 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
     pthread_mutex_unlock(&g_lock);
     assert(!is_tracked_bin_id_verified(7001, 1700000001000000ULL));
 
+    /* R20 (C37): Calibration returning after revocation or removal MUST NOT write shared cache or log success */
+    for (int mode = 0; mode <= 2; mode++) {
+        g_c37_cal_mode = mode;
+        g_c37_cache_writes = 0;
+        char c37dir[512], c37file[600], c37cmd[700];
+        snprintf(c37dir, sizeof(c37dir), "%s/cache_c37_%d", tmpdir, mode);
+        snprintf(c37file, sizeof(c37file), "%s/offsets.tsv", c37dir);
+        snprintf(c37cmd, sizeof(c37cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", c37dir, c37dir, c37dir);
+        assert(system(c37cmd) == 0);
+        bool c37_save_ok = false;
+        assert(load_offsets_at_ex(c37dir, c37file, my_uid, NULL, &c37_save_ok) == CACHE_LOAD_MISSING);
+
+        pthread_mutex_lock(&g_lock);
+        g_log_ring_head = 0; g_log_ring_count = 0;
+        g_proc_count = 1;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_procs[0].pid = 7200 + mode;
+        g_procs[0].start_time_us = 1700000200000000ULL + (uint64_t)mode;
+        g_procs[0].instance_id = alloc_instance_id_locked();
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[0].pin_started = true;
+        pthread_mutex_unlock(&g_lock);
+
+        uncensor_target_ops_t c37ops;
+        memset(&c37ops, 0, sizeof(c37ops));
+        c37ops.verify_instance   = stub_r4_verify_true;
+        c37ops.inspect_disk      = stub_c37_inspect_uncached;
+        c37ops.inspect_running   = stub_c37_inspect_running;
+        c37ops.calibrate_running = stub_c37_calibrate;
+        c37ops.cache_write       = stub_c37_cache_write;
+
+        run_uncensor_target_with_ops(7200 + mode, 1700000200000000ULL + (uint64_t)mode, CNWOW_FLAVOR_FOREVER,
+                                     "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft",
+                                     &c37ops, c37dir, c37file, my_uid);
+
+        uint64_t got_u = 0, got_c = 0;
+        pthread_mutex_lock(&g_lock);
+        bool in_cache = lookup_offset_locked("C3700000-0000-0000-0000-000000000001", &got_u, &got_c);
+        if (mode == 0) {
+            assert(g_c37_cache_writes == 1 && in_cache && got_u == 0x6C37000ULL);
+            assert(g_procs[0].need_restart && g_procs[0].restart_reason == RESTART_REASON_NEW_BUILD_CALIBRATED);
+        } else if (mode == 1) {
+            assert(g_c37_cache_writes == 0 && !in_cache);
+            assert(g_procs[0].session_revoked && !g_procs[0].need_restart && g_procs[0].first_effect == FIRST_EFFECT_FAILED);
+        } else {
+            assert(g_c37_cache_writes == 0 && !in_cache && g_proc_count == 0);
+        }
+        pthread_mutex_unlock(&g_lock);
+        bool saw_success_log = log_ring_contains("新版本校准成功");
+        assert(mode == 0 ? saw_success_log : !saw_success_log);
+        snprintf(c37cmd, sizeof(c37cmd), "rm -rf '%s'", c37dir);
+        assert(system(c37cmd) == 0);
+    }
+
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
     assert(system(cmd) == 0);
-    printf("  [OK] R4/R12/R20 per-instance revocation, wire failed precedence, stale-callback discard & Forever isolation\n");
+    printf("  [OK] R4/R12/R20/C37 per-instance revocation, cache-write gate, wire failed precedence & Forever isolation\n");
+}
+
+static uint64_t g_c21_fake_mono_ms = 50000ULL;
+static uint64_t stub_c21_mono_ms(void) { return g_c21_fake_mono_ms; }
+static int stub_c21_scan(cnwow_proc_t *out, int max_count, bool *out_bnet) {
+    if (out_bnet) *out_bnet = false;
+    if (max_count < 1) return 0;
+    memset(&out[0], 0, sizeof(out[0]));
+    out[0].pid = 8121;
+    out[0].start_time_us = 1700000812000000ULL;
+    out[0].flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(out[0].path, sizeof(out[0].path), "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft");
+    return 1;
+}
+static cnwow_region_t stub_c21_slow_classify(const char *path, char *out_portal, size_t cap) {
+    (void)path; (void)out_portal; (void)cap;
+    g_c21_fake_mono_ms += 6001ULL; /* Simulate 6,001ms classification delay (R18 C21) */
+    return REGION_CN;
+}
+static bool stub_c21_spawn(pid_t pid, uint64_t start_us, cnwow_flavor_t flavor, const char *path) {
+    (void)pid; (void)start_us; (void)flavor; (void)path;
+    return true;
 }
 
 static void test_protocol_v2_snapshots_and_slow_reader(void) {
@@ -4914,7 +5045,38 @@ static void test_protocol_v2_snapshots_and_slow_reader(void) {
     close(sp_v1[0]); close(sp_v1[1]);
     close(sp_v2[0]); close(sp_v2[1]);
     close(sp_slow[0]); close(sp_slow[1]);
-    printf("  [OK] R10/R11 C helper Protocol v2: HELLO opt-in, wseq/wage_ms, 16-inst cap, privacy & slow-reader isolation\n");
+
+    /* R18 (C21): Slow 6,001ms classify_region_fn in watch_step MUST stamp commit-time tick -> wage_ms == 0 */
+    {
+        g_c21_fake_mono_ms = 50000ULL;
+        g_test_monotonic_ms_fn = stub_c21_mono_ms;
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        g_worker_tick_seq = 0;
+        g_watcher_last_tick_ms = 0;
+        g_server_epoch = 424243;
+        pthread_mutex_unlock(&g_lock);
+
+        watch_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        watch_ops_t wops = { stub_c21_scan, stub_c21_slow_classify, stub_c21_spawn };
+        uint64_t seq_before = 0;
+        (void)watch_step(&wctx, &wops, 0, &seq_before);
+
+        char snap_c21[SNAP_FRAME_MAX_BYTES];
+        pthread_mutex_lock(&g_lock);
+        size_t n21 = build_snapshot_frames_locked(1, snap_c21, sizeof(snap_c21));
+        assert(n21 > 0);
+        assert(g_worker_tick_seq == 1 && g_watcher_last_tick_ms == 56001ULL);
+        assert(strstr(snap_c21, "\twseq=1\twage_ms=0\t") != NULL);
+        g_proc_count = 0;
+        g_worker_tick_seq = 0;
+        g_watcher_last_tick_ms = 0;
+        pthread_mutex_unlock(&g_lock);
+        g_test_monotonic_ms_fn = NULL;
+    }
+
+    printf("  [OK] R10/R11/R18(C21) C helper Protocol v2: HELLO opt-in, commit-time wseq/wage_ms, 16-inst cap, privacy & slow-reader isolation\n");
 }
 
 int main(int argc, char **argv) {

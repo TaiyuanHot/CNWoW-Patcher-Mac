@@ -52,6 +52,7 @@ struct HelperProtocolSession {
     private var committedSeq: UInt64 = 0
     private var committedPayloadFingerprint: String = ""
     private var lastCommittedWorkerSeq: UInt64 = 0
+    private var highWaterWorkerSeq: UInt64 = 0 // R18 C24: highest observed wseq in epoch (even if stale)
     private var lastFreshMonoSec: TimeInterval? = nil
     private var readyMonoSec: TimeInterval? = nil
     private var missedFreshCycles: Int = 0
@@ -59,6 +60,7 @@ struct HelperProtocolSession {
     private var triedV1Fallback: Bool = false
     private var resyncRequestedEpoch: UInt64 = 0
     private var resyncRequestedSeq: UInt64 = 0
+    private var lastOrdinalEpoch: UInt64 = 0   // R21 C26: preserve stable ordinals across same-epoch reconnects
     private var flavorOrdinalMap: [String: [UInt64: Int]] = [:]
     private var flavorNextOrdinal: [String: Int] = [:]
 
@@ -73,6 +75,7 @@ struct HelperProtocolSession {
         committedSeq = 0
         committedPayloadFingerprint = ""
         lastCommittedWorkerSeq = 0
+        highWaterWorkerSeq = 0
         lastFreshMonoSec = nil
         readyMonoSec = nil
         missedFreshCycles = 0
@@ -80,8 +83,7 @@ struct HelperProtocolSession {
         triedV1Fallback = false
         resyncRequestedEpoch = 0
         resyncRequestedSeq = 0
-        flavorOrdinalMap = [:]
-        flavorNextOrdinal = [:]
+        // R21 C26: keep flavorOrdinalMap until READY confirms whether serverEpoch changed
     }
 
     mutating func discardPendingSnapshot() {
@@ -96,6 +98,7 @@ struct HelperProtocolSession {
         committedSeq = 0
         committedPayloadFingerprint = ""
         lastCommittedWorkerSeq = 0
+        highWaterWorkerSeq = 0
         lastFreshMonoSec = nil
         readyMonoSec = nil
         missedFreshCycles = 0
@@ -164,13 +167,32 @@ struct HelperProtocolSession {
         return parts.joined(separator: ";")
     }
 
-    /// Validates internal summary <-> instances consistency before atomic commit (R19 C08).
+    /// Validates internal summary <-> instances consistency before atomic commit (R19 C08 & C25).
     private static func isSnapshotConsistent(_ snap: PendingSnapshot) -> Bool {
         if snap.expectedCount != snap.procCount { return false }
         if snap.gameRunning != (snap.expectedCount > 0) { return false }
         let hasF = snap.instances.contains(where: { $0.flavor == "forever" })
         let hasR = snap.instances.contains(where: { $0.flavor == "retail" })
         if snap.hasForever != hasF || snap.hasRetail != hasR { return false }
+        if !snap.capTruncated {
+            if snap.expectedCount == 0 {
+                if snap.uncensorState != "idle" && snap.uncensorState != "paused" { return false }
+            } else {
+                let states = Set(snap.instances.map { $0.state })
+                switch snap.uncensorState {
+                case "active":
+                    if states.contains("failed") || (!states.contains("active") && !states.contains("non_cn")) {
+                        return false
+                    }
+                case "failed":
+                    if !states.contains("failed") { return false }
+                case "idle":
+                    return false
+                default:
+                    break
+                }
+            }
+        }
         return true
     }
 
@@ -228,6 +250,7 @@ struct HelperProtocolSession {
             committedSeq = 0
             committedPayloadFingerprint = ""
             lastCommittedWorkerSeq = 0
+            highWaterWorkerSeq = 0
             lastFreshMonoSec = nil
             readyMonoSec = mono
             missedFreshCycles = 0
@@ -235,8 +258,14 @@ struct HelperProtocolSession {
             triedV1Fallback = false
             resyncRequestedEpoch = 0
             resyncRequestedSeq = 0
-            flavorOrdinalMap = [:]
-            flavorNextOrdinal = [:]
+
+            let ep = kv["epoch"].flatMap(UInt64.init) ?? 0
+            // R21 C26: Preserve stable ordinals when reconnecting to the exact same daemon serverEpoch; clear on epoch change.
+            if ep == 0 || ep != lastOrdinalEpoch {
+                flavorOrdinalMap = [:]
+                flavorNextOrdinal = [:]
+                lastOrdinalEpoch = ep
+            }
 
             state.phase = .ready
             state.hasInstanceSnapshots = false
@@ -258,7 +287,6 @@ struct HelperProtocolSession {
             if let v = kv["enabled"] { state.enabled = (v == "1") }
             let advProto = kv["proto"].flatMap(Int.init) ?? 1
             state.serverAdvertisedProto = advProto
-            let ep = kv["epoch"].flatMap(UInt64.init) ?? 0
             state.serverEpoch = ep
             negotiatedEpoch = ep
             let caps = Self.parseCaps(kv["caps"])
@@ -275,12 +303,18 @@ struct HelperProtocolSession {
             return HelperIngestResult(event: .state(state), outgoingCommands: outgoing)
 
         case "HELLO_OK":
+            pendingSnapshot = nil // R19 C27: never carry a partial snapshot across negotiation transitions
             guard state.negotiationState == .negotiatingV2 else { return HelperIngestResult() }
             state.lastPeerResponseAt = now
             guard let proto = kv["proto"].flatMap(Int.init) else {
                 return HelperIngestResult()
             }
             if let ep = kv["epoch"].flatMap(UInt64.init), ep > 0 {
+                if ep != lastOrdinalEpoch {
+                    flavorOrdinalMap = [:]
+                    flavorNextOrdinal = [:]
+                    lastOrdinalEpoch = ep
+                }
                 state.serverEpoch = ep
                 negotiatedEpoch = ep
             }
@@ -302,6 +336,7 @@ struct HelperProtocolSession {
             }
 
         case "HELLO_ERR":
+            pendingSnapshot = nil // R19 C27: invalidate any buffered partial snapshot immediately
             guard state.negotiationState == .negotiatingV2 else { return HelperIngestResult() }
             state.lastPeerResponseAt = now
             let minProto = kv["min_proto"].flatMap(Int.init) ?? 0
@@ -466,6 +501,11 @@ struct HelperProtocolSession {
         case "SNAP_END":
             guard let snap = pendingSnapshot else { return HelperIngestResult() }
             pendingSnapshot = nil
+            // R19 C27: Re-verify active v2 negotiation & compatibility at commit time
+            guard ((state.negotiationState == .negotiatingV2 && state.hasInstanceSnapshots) ||
+                   state.negotiationState == .v2Ready) && !state.protocolIncompatible else {
+                return HelperIngestResult()
+            }
             if snap.totalBytes + byteLen + 1 > Self.maxSnapshotBytes {
                 return HelperIngestResult()
             }
@@ -503,8 +543,9 @@ struct HelperProtocolSession {
                     state.staleReason = "resync"
                     return HelperIngestResult(event: .state(state), outgoingCommands: outgoing)
                 }
-                // R18 C14 & R19 C10: reject backward wseq regression within the same server epoch
-                if lastCommittedWorkerSeq > 0 && snap.workerTickSeq < lastCommittedWorkerSeq {
+                // R18 C14/C24 & R19 C10: reject backward wseq regression against highest observed wseq in same epoch (even if prior was stale!)
+                let wFloor = max(lastCommittedWorkerSeq, highWaterWorkerSeq)
+                if wFloor > 0 && snap.workerTickSeq < wFloor {
                     return HelperIngestResult()
                 }
             }
@@ -513,11 +554,15 @@ struct HelperProtocolSession {
                 negotiatedEpoch = snap.epoch
             }
 
-            // R18 C01: wseq == 0 or negative wage_ms NEVER counts as fresh business progress!
+            // R18 C01/C23/C24: wseq == 0, negative wage_ms, or non-advancing wseq NEVER counts as fresh business progress!
             let workerTooOld = (snap.workerAgeMs >= Self.workerStallThresholdMs)
             let workerValidAge = (snap.workerAgeMs >= 0 && !workerTooOld)
-            let workerAdvanced = (snap.workerTickSeq > 0 && snap.workerTickSeq > lastCommittedWorkerSeq)
+            let prevFloor = max(lastCommittedWorkerSeq, highWaterWorkerSeq)
+            let workerAdvanced = (snap.workerTickSeq > 0 && snap.workerTickSeq > prevFloor)
             let isFresh = workerAdvanced && workerValidAge
+            if snap.workerTickSeq > highWaterWorkerSeq {
+                highWaterWorkerSeq = snap.workerTickSeq
+            }
 
             let ordinals = assignStableOrdinals(snap.instances)
 
@@ -1001,7 +1046,7 @@ final class HelperClient {
         }
     }
 
-    /// Parses legacy v1 STATE key-value map into a fresh summary baseline (fixes §2.2 omitted rpatch sticky bug & R19 C12 minimal core keys).
+    /// Parses legacy v1 STATE key-value map into a fresh summary baseline (fixes §2.2 omitted rpatch sticky bug, R19 C12 core keys & C36 strict typing).
     static func applyLegacyStateKV(_ kv: [String: String], into state: inout HelperState, requireCoreKeys: Bool = true) -> Bool {
         if requireCoreKeys {
             for req in HelperProtocolSession.minimalLegacyStateKeys {
@@ -1021,23 +1066,57 @@ final class HelperClient {
         next.retailPatchState = 0
         next.anyPermDenied = false
 
+        func parseBit(_ v: String) -> Bool? {
+            if v == "1" { return true }
+            if v == "0" { return false }
+            return nil
+        }
+
         for (k, v) in kv {
             switch k {
-            case "sip":      next.sipStatus = HelperClient.parseSIPStatusValue(v)
-            case "bnet":     next.bnetRunning = (v == "1")
-            case "game":     next.gameRunning = (v == "1")
-            case "forever":  next.hasForever = (v == "1")
-            case "retail":   next.hasRetail = (v == "1")
-            case "procs":    next.procCount = Int(v) ?? 0
-            case "uncensor": next.uncensorState = v
-            case "fstate":   next.foreverState = v
-            case "rstate":   next.retailState = v
-            case "enabled":  next.enabled = (v == "1")
-            case "gear":     next.fastGear = (v == "fast")
-            case "rpatch":   next.retailPatchState = Int(v) ?? 0
-            case "perm":     next.anyPermDenied = (v == "1")
-            default: break
+            case "sip":
+                guard v == "0" || v == "1" || v == "2" else { return false }
+                next.sipStatus = HelperClient.parseSIPStatusValue(v)
+            case "bnet":
+                guard let b = parseBit(v) else { return false }
+                next.bnetRunning = b
+            case "game":
+                guard let b = parseBit(v) else { return false }
+                next.gameRunning = b
+            case "forever":
+                guard let b = parseBit(v) else { return false }
+                next.hasForever = b
+            case "retail":
+                guard let b = parseBit(v) else { return false }
+                next.hasRetail = b
+            case "procs":
+                guard let p = Int(v), p >= 0 else { return false }
+                next.procCount = p
+            case "uncensor":
+                guard !v.isEmpty else { return false }
+                next.uncensorState = v
+            case "fstate":
+                next.foreverState = v
+            case "rstate":
+                next.retailState = v
+            case "enabled":
+                guard let b = parseBit(v) else { return false }
+                next.enabled = b
+            case "gear":
+                next.fastGear = (v == "fast")
+            case "rpatch":
+                guard let rp = Int(v), rp >= 0 else { return false }
+                next.retailPatchState = rp
+            case "perm":
+                guard let b = parseBit(v) else { return false }
+                next.anyPermDenied = b
+            default:
+                break // Unknown extension keys tolerated cleanly
             }
+        }
+        // R19 C36: Consistency between game flag and procCount
+        if kv["game"] != nil && kv["procs"] != nil && next.gameRunning != (next.procCount > 0) {
+            return false
         }
         state = next
         return true

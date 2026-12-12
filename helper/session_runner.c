@@ -476,8 +476,25 @@ void run_uncensor_target_with_ops(
 
         bool cache_saved = false;
         bool evicted_old = false;
+        bool session_still_eligible = true;
 
         if (cal_ok) {
+            /* R20 C37: Re-verify instance/session eligibility BEFORE writing shared cache or logging success. */
+            session_still_eligible = false;
+            pthread_mutex_lock(&g_lock);
+            for (int i = 0; i < g_proc_count; i++) {
+                if (proc_matches_session_locked(&g_procs[i], pid, start_time_us, cal_inst_id, cal_gen) &&
+                    !g_procs[i].session_revoked) {
+                    session_still_eligible = true;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_lock);
+            if (!session_still_eligible) {
+                broadcast_state();
+                return;
+            }
+
             cache_sync_result_t sres;
             cache_saved = sync_and_persist_offsets_detailed(
                 cache_dir, cache_file, cache_uid,
@@ -495,6 +512,7 @@ void run_uncensor_target_with_ops(
             }
         }
 
+        bool committed_to_session = false;
         if (cal_ok) {
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
@@ -505,6 +523,7 @@ void run_uncensor_target_with_ops(
                     g_procs[i].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
                     g_procs[i].first_effect = FIRST_EFFECT_UNKNOWN;
                     g_procs[i].cal_persisted = cache_saved;
+                    committed_to_session = true;
                 }
             }
             pthread_mutex_unlock(&g_lock);
@@ -535,7 +554,7 @@ void run_uncensor_target_with_ops(
             pthread_mutex_unlock(&g_lock);
         }
 
-        if (cal_ok) {
+        if (cal_ok && committed_to_session) {
             if (evicted_old) {
                 emit_log("提示: 偏移缓存已满 (%d 条)，已自动淘汰最早的旧版本记录", MAX_OFFSETS);
             }
@@ -546,7 +565,7 @@ void run_uncensor_target_with_ops(
                 emit_log("新版本校准成功! RVA=0x%llX（警告: 缓存写盘失败，请重启游戏生效；重开后台后可能需重新校准）",
                          (unsigned long long)cal.uncensor_rva);
             }
-        } else {
+        } else if (!cal_ok) {
             emit_log("新版本自动校准失败: %s", cal.error[0] ? cal.error : "未知错误");
         }
         broadcast_state();

@@ -1075,14 +1075,26 @@ static void load_builtin_sidecar_locked(void) {
     g_sidecar_count = 0;
     sidecar_offset_entry_t b_forever = {
         SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
-        0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL
+        0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false
     };
     sidecar_offset_entry_t b_retail = {
         SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
-        0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL
+        0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false
     };
     (void)add_sidecar_offset_locked(&b_forever, NULL);
     (void)add_sidecar_offset_locked(&b_retail, NULL);
+}
+
+static bool has_dirty_in_mem_sidecar_locked(const char *uuid) {
+    for (int i = BUILTIN_SIDECAR_OFFSETS; i < g_sidecar_count; i++) {
+        if (strcmp(g_sidecar_offsets[i].uuid, uuid) == 0) {
+            return g_sidecar_offsets[i].dirty_in_mem &&
+                   main_has_exact_binding_locked(g_sidecar_offsets[i].uuid,
+                                                 g_sidecar_offsets[i].bound_uncensor_rva,
+                                                 g_sidecar_offsets[i].bound_cvar_ptr_rva);
+        }
+    }
+    return false;
 }
 
 cache_load_status_t load_sidecar_at_ex(
@@ -1159,7 +1171,11 @@ bool sync_and_persist_sidecar_at_ex(
                                                rec_staged[i].bound_cvar_ptr_rva)) {
                 continue;
             }
-            (void)add_sidecar_offset_locked(&rec_staged[i], NULL);
+            /* R22: Never let an older disk entry clobber a newer value accepted in memory during EIO! */
+            if (has_dirty_in_mem_sidecar_locked(rec_staged[i].uuid)) continue;
+            sidecar_offset_entry_t clean_disk = rec_staged[i];
+            clean_disk.dirty_in_mem = false;
+            (void)add_sidecar_offset_locked(&clean_disk, NULL);
         }
         g_sidecar_load_degraded = false;
     }
@@ -1169,7 +1185,9 @@ bool sync_and_persist_sidecar_at_ex(
             !main_has_exact_binding_locked(opt_add->uuid, opt_add->bound_uncensor_rva, opt_add->bound_cvar_ptr_rva)) {
             accepted = false;
         } else {
-            accepted = add_sidecar_offset_locked(opt_add, &evicted);
+            sidecar_offset_entry_t to_store = *opt_add;
+            to_store.dirty_in_mem = disk_still_degraded;
+            accepted = add_sidecar_offset_locked(&to_store, &evicted);
         }
     }
     if (accepted && !disk_still_degraded) {
@@ -1182,6 +1200,13 @@ bool sync_and_persist_sidecar_at_ex(
         wrote = write_fn
             ? write_fn(dir, path, out_buf, out_len, required_uid)
             : atomic_write_file_in_dir(dir, path, out_buf, out_len, required_uid);
+        if (wrote) {
+            pthread_mutex_lock(&g_lock);
+            for (int i = 0; i < g_sidecar_count; i++) {
+                g_sidecar_offsets[i].dirty_in_mem = false;
+            }
+            pthread_mutex_unlock(&g_lock);
+        }
     }
 
     cache_io_release();

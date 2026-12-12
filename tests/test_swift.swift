@@ -4365,6 +4365,151 @@ func testR25R26R27LifecycleAndBuildIdentity() {
     print("  [OK] R25/R26/R27 (C28, C29, C30, C38) disconnect recovery, post-install gating & build identity passed")
 }
 
+func testR18R19R21HardeningC22ToC36() {
+    let t0 = Date(timeIntervalSince1970: 1_700_200_000)
+    let utc = TimeZone(secondsFromGMT: 0)!
+
+    // C22: wseq=0, wage_ms=-1 MUST display "后台首次扫描中…" (NOT "等待游戏启动") and disable controls
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=701\tcaps=inst_v1", now: t0, monoNow: 10)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=701\tcaps=inst_v1", now: t0, monoNow: 10.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=701\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 10.2)
+        _ = s.ingestLine("SNAP_END\tepoch=701\tseq=1\tcount=0", now: t0, monoNow: 10.2)
+        let d = StatusFormatter.format(s.state, timeZone: utc)
+        check(d.text.contains("首次扫描") && !d.text.contains("等待游戏启动") && d.tone == .orange && !s.state.isControlsEnabled,
+              "C22 wseq=0 displays initial scan pending & disables controls: \(d.text)")
+    }
+
+    // C23: Positive wseq with negative wage_ms (-1) MUST NOT produce green first success; 5999ms valid, 6000ms stale
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=702\tcaps=inst_v1", now: t0, monoNow: 20)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=702\tcaps=inst_v1", now: t0, monoNow: 20.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=702\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=-1\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 20.2)
+        _ = s.ingestLine("INST\tepoch=702\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=1700200001", now: t0, monoNow: 20.2)
+        _ = s.ingestLine("SNAP_END\tepoch=702\tseq=1\tcount=1", now: t0, monoNow: 20.2)
+        let dNeg = StatusFormatter.format(s.state, timeZone: utc)
+        check(s.state.isStateStale && dNeg.tone == .orange && dNeg.trayMode != .active && s.state.lastValidSnapshotAt == nil,
+              "C23 negative wage_ms MUST NOT yield green active: \(dNeg)")
+
+        // 5999ms valid -> recovers to green active
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=702\tseq=2\tcount=1\tcap_trunc=0\twseq=2\twage_ms=5999\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 21)
+        _ = s.ingestLine("INST\tepoch=702\tseq=2\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=1700200001", now: t0.addingTimeInterval(1), monoNow: 21)
+        _ = s.ingestLine("SNAP_END\tepoch=702\tseq=2\tcount=1", now: t0.addingTimeInterval(1), monoNow: 21)
+        check(!s.state.isStateStale && StatusFormatter.format(s.state, timeZone: utc).trayMode == .active, "C23 5999ms valid")
+
+        // 6000ms stale -> orange
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=702\tseq=3\tcount=1\tcap_trunc=0\twseq=3\twage_ms=6000\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(2), monoNow: 22)
+        _ = s.ingestLine("INST\tepoch=702\tseq=3\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=1700200001", now: t0.addingTimeInterval(2), monoNow: 22)
+        _ = s.ingestLine("SNAP_END\tepoch=702\tseq=3\tcount=1", now: t0.addingTimeInterval(2), monoNow: 22)
+        check(s.state.isStateStale && StatusFormatter.format(s.state, timeZone: utc).tone == .orange, "C23 6000ms stale")
+    }
+
+    // C24: High-water wseq regression after stale (wseq=1 valid -> wseq=7 stale -> wseq=4 MUST be rejected and NOT clear stale!)
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=703\tcaps=inst_v1", now: t0, monoNow: 30)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=703\tcaps=inst_v1", now: t0, monoNow: 30.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=703\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 30.2)
+        _ = s.ingestLine("SNAP_END\tepoch=703\tseq=1\tcount=0", now: t0, monoNow: 30.2)
+        check(!s.state.isStateStale, "C24 baseline wseq=1 fresh")
+
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=703\tseq=2\tcount=0\tcap_trunc=0\twseq=7\twage_ms=6500\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 31)
+        _ = s.ingestLine("SNAP_END\tepoch=703\tseq=2\tcount=0", now: t0.addingTimeInterval(1), monoNow: 31)
+        check(s.state.isStateStale, "C24 wseq=7 stale")
+
+        let rBack = s.ingestLine("SNAP_BEGIN\tepoch=703\tseq=3\tcount=0\tcap_trunc=0\twseq=4\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(2), monoNow: 32)
+        _ = rBack
+        let rBackEnd = s.ingestLine("SNAP_END\tepoch=703\tseq=3\tcount=0", now: t0.addingTimeInterval(2), monoNow: 32)
+        check(rBackEnd.event == nil && s.state.isStateStale && s.state.workerTickSeq == 7,
+              "C24 backward wseq=4 after stale wseq=7 MUST be rejected and MUST NOT clear stale")
+    }
+
+    // C25: Contradictory summary(active) + instance(failed) rejected; Retail rpatch=1 + partial/pending MUST NOT be final confirmed
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=704\tcaps=inst_v1", now: t0, monoNow: 40)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=704\tcaps=inst_v1", now: t0, monoNow: 40.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=704\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 40.2)
+        _ = s.ingestLine("INST\tepoch=704\tseq=1\tid=1\tflavor=forever\tstate=failed\trestart=0\treason=none\tpersisted=0\tfirst=failed\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=0", now: t0, monoNow: 40.2)
+        let badEnd = s.ingestLine("SNAP_END\tepoch=704\tseq=1\tcount=1", now: t0, monoNow: 40.2)
+        check(badEnd.event == nil && s.state.instances.isEmpty, "C25 contradictory summary=active + inst=failed rejected")
+
+        let rdPart = StatusFormatter.retailPatchDetailV2(1, coverage: "partial", stability: "pending")
+        check(!rdPart.isFinalConfirmed && rdPart.label == "12.0 复核中", "C25 rpatch=1 + partial/pending MUST NOT be final confirmed")
+    }
+
+    // C26: Same-epoch reconnect preserves stable #2 ordinal; new-epoch reconnect resets cleanly
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=81\tcaps=inst_v1", now: t0, monoNow: 50)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=81\tcaps=inst_v1", now: t0, monoNow: 50.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=81\tseq=1\tcount=2\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=2\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 50.2)
+        _ = s.ingestLine("INST\tepoch=81\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=1700200001", now: t0, monoNow: 50.2)
+        _ = s.ingestLine("INST\tepoch=81\tseq=1\tid=2\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200010\tconfirm_ts=0", now: t0, monoNow: 50.2)
+        _ = s.ingestLine("SNAP_END\tepoch=81\tseq=1\tcount=2", now: t0, monoNow: 50.2)
+        check(s.state.instanceOrdinals[2] == 2, "C26 initial ordinal #2")
+
+        // Disconnect & reconnect to SAME epoch=81 with only id=2 still running -> MUST keep #2!
+        s.resetForDisconnect()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=81\tcaps=inst_v1", now: t0.addingTimeInterval(2), monoNow: 52)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=81\tcaps=inst_v1", now: t0.addingTimeInterval(2), monoNow: 52.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=81\tseq=2\tcount=1\tcap_trunc=0\twseq=2\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(2), monoNow: 52.2)
+        _ = s.ingestLine("INST\tepoch=81\tseq=2\tid=2\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200010\tconfirm_ts=0", now: t0.addingTimeInterval(2), monoNow: 52.2)
+        _ = s.ingestLine("SNAP_END\tepoch=81\tseq=2\tcount=1", now: t0.addingTimeInterval(2), monoNow: 52.2)
+        check(s.state.instanceOrdinals[2] == 2, "C26 same-epoch reconnect MUST keep #2 (got \(s.state.instanceOrdinals))")
+
+        // Reconnect to NEW epoch=82 (daemon restarted) -> resets cleanly so id=2 gets #1
+        s.resetForDisconnect()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=2\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=82\tcaps=inst_v1", now: t0.addingTimeInterval(4), monoNow: 54)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=82\tcaps=inst_v1", now: t0.addingTimeInterval(4), monoNow: 54.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=82\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(4), monoNow: 54.2)
+        _ = s.ingestLine("INST\tepoch=82\tseq=1\tid=2\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200010\tconfirm_ts=0", now: t0.addingTimeInterval(4), monoNow: 54.2)
+        _ = s.ingestLine("SNAP_END\tepoch=82\tseq=1\tcount=1", now: t0.addingTimeInterval(4), monoNow: 54.2)
+        check(s.state.instanceOrdinals[2] == 1, "C26 new-epoch reconnect resets ordinal cleanly")
+    }
+
+    // C27: HELLO_ERR arriving mid-snapshot MUST discard pendingSnapshot so trailing SNAP_END cannot flip .incompatible -> .v2Ready!
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=705\tcaps=inst_v1", now: t0, monoNow: 60)
+        _ = s.ingestLine("HELLO_OK\tproto=2\tepoch=705\tcaps=inst_v1", now: t0, monoNow: 60.1)
+        _ = s.ingestLine("SNAP_BEGIN\tepoch=705\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 60.2)
+        _ = s.ingestLine("INST\tepoch=705\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=1700200001", now: t0, monoNow: 60.2)
+        _ = s.ingestLine("HELLO_ERR\tmin_proto=3\tmax_proto=3", now: t0, monoNow: 60.3)
+        check(s.state.protocolIncompatible && !s.hasPendingSnapshot, "C27 HELLO_ERR clears pendingSnapshot")
+        let endRes = s.ingestLine("SNAP_END\tepoch=705\tseq=1\tcount=1", now: t0, monoNow: 60.4)
+        check(endRes.event == nil && s.state.protocolIncompatible && !s.state.isControlsEnabled,
+              "C27 trailing SNAP_END after HELLO_ERR MUST NOT restore .v2Ready or controls")
+    }
+
+    // C36: Legacy STATE with malformed procs=bad or game=1/procs=0 MUST be rejected without mutating state or renewing freshness
+    do {
+        var s = HelperProtocolSession()
+        s.resetForHandshake()
+        _ = s.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=2.4.7\tenabled=1", now: t0, monoNow: 70)
+        _ = s.ingestLine("STATE\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tenabled=1", now: t0, monoNow: 70.1)
+        let savedAt = s.state.lastValidSnapshotAt
+        let badRes = s.ingestLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=bad\tuncensor=active\tenabled=1", now: t0.addingTimeInterval(5), monoNow: 75)
+        check(badRes.event == nil && !s.state.gameRunning && s.state.lastValidSnapshotAt == savedAt,
+              "C36 procs=bad rejected cleanly without touching state or renewing freshness")
+        let mismatchRes = s.ingestLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=0\tuncensor=active\tenabled=1", now: t0.addingTimeInterval(6), monoNow: 76)
+        check(mismatchRes.event == nil && !s.state.gameRunning && s.state.lastValidSnapshotAt == savedAt,
+              "C36 game=1 with procs=0 rejected cleanly")
+    }
+
+    print("  [OK] R18/R19/R21 hardening (C22-C27, C36) passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -4375,6 +4520,7 @@ struct SwiftTestRunner {
         testDiagnosticsUpdateCheckerAndExternalDrivePrecheck()
         testControlCenterViewModel()
         testR25R26R27LifecycleAndBuildIdentity()
+        testR18R19R21HardeningC22ToC36()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()
