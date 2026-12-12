@@ -988,433 +988,201 @@ static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) 
 }
 
 static void test_retail_state_machine(void) {
-    /* 1. Cold start replay (PID 19131 scenario): raw at 3.0s, parsed #1 at 3.2s, parsed #2 late at 8.0s */
+    /* 1. Missing sidecar anchor -> one-time RESOLVE_ANCHOR self-heal; failure -> GIVE_UP */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
 
+        bool urgent = false;
+        assert(retail_plan_next(&p, 1000, &urgent) == RETAIL_PLAN_RESOLVE_ANCHOR && urgent);
+
+        p.retail_anchor_attempted = true;
+        p.retail_anchor_failed = true;
+        urgent = false;
+        assert(retail_plan_next(&p, 1020, &urgent) == RETAIL_PLAN_GIVE_UP);
+
+        /* If self-heal populated retail_locale_db_rva, switches straight into PATCH */
+        p.retail_anchor_failed = false;
+        p.retail_locale_db_rva = 0x3D68668ULL;
+        urgent = false;
+        assert(retail_plan_next(&p, 1020, &urgent) == RETAIL_PLAN_PATCH && urgent);
+    }
+
+    /* 2. Full pure g_LocaleDB lifecycle: 40ms fast cadence -> 250ms slow cadence -> direct patch
+     *    (rpatch=6 verifying) -> +1.5s clean confirm (rpatch=1 confirmed, retail_done=true) */
+    {
+        tracked_proc_t p;
+        memset(&p, 0, sizeof(p));
+        p.pid = 7700;
+        p.start_time_us = 100000ULL;
+        p.flavor = CNWOW_FLAVOR_RETAIL;
+        p.launch_ms = 1000;
+        p.retail_locale_db_rva = 0x3D68668ULL;
+        p.pin_started = true; p.pin_done = true; p.pin_ok = true; p.cvar_val_after = 0;
+
         bool urgent = false, bcast = false;
-        assert(retail_plan_next(&p, 1000, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
+        assert(retail_plan_next(&p, 1000, &urgent) == RETAIL_PLAN_PATCH && urgent);
         p.last_retail_scan_ms = 1000;
 
-        /* Within 150ms fast window: wait */
+        /* Within 40ms fast cadence: WAIT (still urgent) */
         urgent = false;
-        assert(retail_plan_next(&p, 1100, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
-
-        /* Raw copy only at t=4000 (age=3.0s) */
-        cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast) == RETAIL_EVT_RAW_ONLY);
-        assert(!p.retail_patched && !p.retail_done && p.retail_raw_seen && !bcast);
-
-        /* 1st parsed copy at t=4200 (age=3.2s): MUST NOT stop or jump straight to 1.2s blind sleep */
-        st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4200, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_patched && !p.retail_done && p.retail_parsed_peak == 1 && bcast);
-
-        /* Post-scan 250ms breather respected */
+        assert(retail_plan_next(&p, 1030, &urgent) == RETAIL_PLAN_WAIT && urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 4350, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
+        assert(retail_plan_next(&p, 1040, &urgent) == RETAIL_PLAN_PATCH && urgent);
+
+        /* Past 15s fast window: drops to 250ms slow cadence (!urgent) */
+        p.last_retail_scan_ms = 16000;
         urgent = false;
-        assert(retail_plan_next(&p, 4450, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
-
-        /* No new copy yet -> silent (no log spam), keeps listening */
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4650, &bcast) == RETAIL_EVT_NONE);
-        assert(!p.retail_done && !bcast);
-
-        /* Late cold-boot 2nd parsed copy arrives at t=9000 (4.8s after 1st parsed) */
+        assert(retail_plan_next(&p, 16200, &urgent) == RETAIL_PLAN_WAIT && !urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 8800, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
-        st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 9000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
-        assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 9000 + RETAIL_CONFIRM_DELAY_MS);
+        assert(retail_plan_next(&p, 16250, &urgent) == RETAIL_PLAN_PATCH && !urgent);
 
-        /* Confirm wait -> confirm run -> clean completion */
-        urgent = false;
-        assert(retail_plan_next(&p, 10000, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
-        urgent = false;
-        assert(retail_plan_next(&p, 10500, &urgent, NULL) == RETAIL_PLAN_SCAN_CONFIRM && urgent);
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 10700, &bcast) == RETAIL_EVT_CONFIRM_DONE);
-        assert(p.retail_done);
+        /* Pre-population empty g_LocaleDB walk -> silent NONE */
+        cnwow_retail_direct_t empty = { .matched = 0, .nodes_visited = 1, .bytes_read = 1024 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &empty, 16251, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_patched && !p.retail_done && !bcast);
 
-        urgent = false;
-        assert(retail_plan_next(&p, 11000, &urgent, NULL) == RETAIL_PLAN_WAIT && !urgent);
-    }
-
-    /* 2. Warm start with confirm re-arm when memory is still changing */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
-
-        bool bcast = false;
-        cnwow_retail_scan_t st = { .patched = 3, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 5000);
-
-        /* Confirm catches 1 extra change -> re-arms another confirm pass instead of stopping */
-        st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 5200, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
-        assert(!p.retail_done && p.parsed_confirm_at_ms == 6700);
-
-        /* 2nd confirm sees 0 hits (e.g. read failure) -> MUST NOT report CONFIRM_DONE (#07) */
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 6900, &bcast) == RETAIL_EVT_NONE);
-        assert(!p.retail_done && p.parsed_confirm_at_ms == 8400);
-
-        /* Valid 3rd confirm sees parsed=2, patched=0 -> cleanly finishes with CONFIRM_DONE */
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 8600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
-        assert(p.retail_done);
-
-        /* Zero-hit confirm past completion deadline -> stops with CONFIRM_UNVERIFIED, broadcasts & emits rpatch=5 (R6 P2 #7) */
-        tracked_proc_t p_unv;
-        memset(&p_unv, 0, sizeof(p_unv));
-        p_unv.pid = 7701;
-        p_unv.start_time_us = 100000ULL;
-        p_unv.flavor = CNWOW_FLAVOR_RETAIL;
-        p_unv.launch_ms = 1000;
-        p_unv.pin_started = true;
-        p_unv.pin_done = true;
-        p_unv.pin_ok = true;
-        p_unv.cvar_val_after = 0;
-        st = (cnwow_retail_scan_t){ .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(bcast && p_unv.retail_patched && !p_unv.retail_unverified);
-        bcast = false;
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_CONFIRM, &st,
-                                        3500 + RETAIL_COMPLETION_LIMIT_MS + 100, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-        assert(p_unv.retail_done && p_unv.retail_patched && p_unv.retail_unverified && bcast);
-        {
-            char sline[512];
-            pthread_mutex_lock(&g_lock);
-            g_uncensor_enabled = true;
-            g_proc_count = 1;
-            g_procs[0] = p_unv;
-            build_state_line_locked(sline, sizeof(sline));
-            assert(strstr(sline, "uncensor=active") != NULL);
-            assert(strstr(sline, "rstate=active") != NULL);
-            assert(strstr(sline, "rpatch=5") != NULL);
-
-            /* Dual-box Retail (1 confirmed + 1 unverified) MUST also surface rpatch=5 rather than claiming rpatch=1 */
-            tracked_proc_t p_ok = p_unv;
-            p_ok.pid = 7702;
-            p_ok.retail_unverified = false;
-            p_ok.retail_confirmed = true;
-            g_proc_count = 2;
-            g_procs[0] = p_ok;
-            g_procs[1] = p_unv;
-            build_state_line_locked(sline, sizeof(sline));
-            assert(strstr(sline, "rpatch=5") != NULL);
-            g_proc_count = 0;
-            pthread_mutex_unlock(&g_lock);
-        }
-
-        /* R6 P2 #6: Written/verifying vs confirmed vs unverified, peak drop 2->1, deadline rewrite, raw vs parsed split */
-        {
-            tracked_proc_t p6;
-            memset(&p6, 0, sizeof(p6));
-            p6.pid = 7710;
-            p6.start_time_us = 200000ULL;
-            p6.flavor = CNWOW_FLAVOR_RETAIL;
-            p6.launch_ms = 1000;
-            p6.pin_started = true; p6.pin_done = true; p6.pin_ok = true; p6.cvar_val_after = 0;
-
-            /* First match of 2 parsed tables MUST report rpatch=6 (verifying), NOT rpatch=1 */
-            cnwow_retail_scan_t s2 = { .patched = 2, .raw_patched = 0, .parsed_patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_INITIAL, &s2, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
-            assert(p6.retail_patched && !p6.retail_confirmed && !p6.retail_unverified && !p6.retail_done && bcast);
-            pthread_mutex_lock(&g_lock);
-            g_uncensor_enabled = true;
-            g_proc_count = 1;
-            g_procs[0] = p6;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "6", "retail first parsed match -> rpatch=6 verifying");
-
-            /* Confirm sees only 1 of 2 previously seen parsed tables (peak=2 -> matched=1) before deadline -> re-arm, NOT CONFIRM_DONE */
-            cnwow_retail_scan_t drop1 = { .patched = 0, .raw_patched = 0, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_CONFIRM, &drop1, 4600, &bcast) == RETAIL_EVT_NONE);
-            assert(!p6.retail_done && !p6.retail_confirmed && !p6.retail_unverified);
-            assert(p6.parsed_confirm_at_ms == 4600 + RETAIL_CONFIRM_DELAY_MS);
-
-            /* Confirm still sees only 1 of 2 tables at deadline -> CONFIRM_UNVERIFIED (rpatch=5), NOT CONFIRM_DONE */
-            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_CONFIRM, &drop1,
-                                            3000 + RETAIL_COMPLETION_LIMIT_MS + 50, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-            assert(p6.retail_done && !p6.retail_confirmed && p6.retail_unverified && bcast);
-            pthread_mutex_lock(&g_lock);
-            g_procs[0] = p6;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "5", "retail peak drop 2->1 at deadline -> rpatch=5");
-
-            /* Confirm still rewriting parsed tables at deadline -> CONFIRM_UNVERIFIED (rpatch=5), NOT CONFIRM_DONE */
-            tracked_proc_t p_rw = p6;
-            p_rw.retail_done = false; p_rw.retail_confirmed = false; p_rw.retail_unverified = false;
-            cnwow_retail_scan_t still_p = { .patched = 1, .raw_patched = 0, .parsed_patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-            assert(retail_apply_scan_result(&p_rw, RETAIL_PLAN_SCAN_CONFIRM, &still_p,
-                                            3000 + RETAIL_COMPLETION_LIMIT_MS + 50, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-            assert(p_rw.retail_done && !p_rw.retail_confirmed && p_rw.retail_unverified && bcast);
-
-            /* Separated raw vs parsed counts: raw_patched=1, parsed_patched=0 with parsed_matched==peak -> CONFIRM_DONE (rpatch=1)! */
-            tracked_proc_t p_raw_only_write = p6;
-            p_raw_only_write.retail_done = false; p_raw_only_write.retail_confirmed = false; p_raw_only_write.retail_unverified = false;
-            cnwow_retail_scan_t raw_wr = { .patched = 1, .raw_patched = 1, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-            assert(retail_apply_scan_result(&p_raw_only_write, RETAIL_PLAN_SCAN_CONFIRM, &raw_wr, 6200, &bcast) == RETAIL_EVT_CONFIRM_DONE);
-            assert(p_raw_only_write.retail_done && p_raw_only_write.retail_confirmed && !p_raw_only_write.retail_unverified && bcast);
-            pthread_mutex_lock(&g_lock);
-            g_procs[0] = p_raw_only_write;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "1", "retail confirm clean parsed + raw write -> rpatch=1");
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 0;
-            pthread_mutex_unlock(&g_lock);
-        }
-
-        /* Read-only raw beacon + runtime table write failure -> timeout log MUST blame runtime write failure, NOT raw copy! */
-        tracked_proc_t p_rawf;
-        memset(&p_rawf, 0, sizeof(p_rawf));
-        p_rawf.flavor = CNWOW_FLAVOR_RETAIL;
-        p_rawf.launch_ms = 1000;
-        st = (cnwow_retail_scan_t){
-            .patched = 0, .raw_patched = 0, .parsed_patched = 0,
-            .raw_matched = 1, .parsed_matched = 1, .write_failed = 1, .parsed_write_failed = 1
+        /* First direct hit patches 1 entry -> RETAIL_EVT_PATCHED, rpatch=6 verifying */
+        cnwow_retail_direct_t hit = {
+            .matched = 1, .patched = 1, .already_target = 0, .nodes_visited = 10, .bytes_read = 10240
         };
-        assert(retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 5000, &bcast) == RETAIL_EVT_NONE);
-        assert(p_rawf.retail_raw_seen && p_rawf.retail_write_failed);
-        {
-            char gmsg[256] = {0};
-            retail_format_give_up_log(1234, p_rawf.retail_raw_seen, p_rawf.retail_write_failed, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "原始信标") != NULL && strstr(gmsg, "运行时表写入失败") != NULL &&
-                   strstr(gmsg, "原始副本但写入失败") == NULL);
-            retail_format_give_up_log(1234, false, true, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "运行时解析表写入失败") != NULL);
-            retail_format_give_up_log(1234, true, false, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "曾检测到原始信标") != NULL && strstr(gmsg, "写入失败") == NULL);
-            retail_format_give_up_log(1234, false, false, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "未匹配到 DB2 特征") != NULL);
-        }
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &hit, 16500, &bcast) == RETAIL_EVT_PATCHED);
+        assert(p.retail_patched && !p.retail_confirmed && !p.retail_done && bcast);
+        assert(p.retail_first_match_ms == 16500 && p.retail_confirm_at_ms == 16500 + RETAIL_CONFIRM_DELAY_MS);
+        assert(p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_PENDING);
+
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        g_proc_count = 1;
+        g_procs[0] = p;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("active", "idle", "active", "6", "direct g_LocaleDB first patch -> rpatch=6 verifying");
+
+        /* Wait until +1.5s confirm window, then clean confirm -> rpatch=1 confirmed */
+        urgent = false;
+        assert(retail_plan_next(&p, 17999, &urgent) == RETAIL_PLAN_WAIT && urgent);
+        urgent = false;
+        assert(retail_plan_next(&p, 18000, &urgent) == RETAIL_PLAN_CONFIRM && urgent);
+
+        cnwow_retail_direct_t clean = {
+            .matched = 1, .patched = 0, .already_target = 1, .nodes_visited = 18, .bytes_read = 18432
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean, 18001, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_done && p.retail_confirmed && !p.retail_unverified && bcast);
+        assert(p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+
+        pthread_mutex_lock(&g_lock);
+        g_procs[0] = p;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("active", "idle", "active", "1", "direct g_LocaleDB clean confirm -> rpatch=1");
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
+
+        urgent = false;
+        assert(retail_plan_next(&p, 19000, &urgent) == RETAIL_PLAN_WAIT && !urgent);
     }
 
-    /* 3. Single-copy build fallback: drops to low-power 1s cadence after 12s, stops cleanly at 25s */
+    /* 3. Confirm re-arm, R13 capture_gap/truncated guard, 15s stability cap -> rpatch=5 & dual-box aggregation */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
+        p.pid = 7701;
+        p.start_time_us = 200000ULL;
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
-
-        bool urgent = false, bcast = false;
-        cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 0, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_first_parsed_ms == 3000 && p.retail_parsed_peak == 1);
-
-        /* At since_first=12.5s (15500ms), last_end=15000 -> idle=500ms < 1000ms -> low-power wait */
-        p.last_retail_scan_end_ms = 15000;
-        urgent = false;
-        assert(retail_plan_next(&p, 15500, &urgent, NULL) == RETAIL_PLAN_WAIT && !urgent);
-        urgent = false;
-        assert(retail_plan_next(&p, 16000, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && !urgent);
-
-        /* At since_first=25s (28000ms) -> clean single-copy completion */
-        assert(retail_plan_next(&p, 28000, &urgent, NULL) == RETAIL_PLAN_DONE_SINGLE);
-
-        /* Without a clean rescan after the initial write, single-copy completion MUST mark unverified (rpatch=5) */
-        {
-            tracked_proc_t p_no_rescan = p;
-            p_no_rescan.pin_done = true; p_no_rescan.pin_ok = true; p_no_rescan.cvar_val_after = 0;
-            bool sb = false;
-            assert(!retail_finish_single_copy(&p_no_rescan, &sb) && sb);
-            assert(p_no_rescan.retail_done && !p_no_rescan.retail_confirmed && p_no_rescan.retail_unverified);
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 1; g_procs[0] = p_no_rescan;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "5", "1-copy without clean rescan -> rpatch=5");
-        }
-
-        /* Legitimate 1-table build: subsequent clean rescan verifies stability -> RETAIL_PLAN_DONE_SINGLE reaches rpatch=1 */
-        {
-            tracked_proc_t p_single = p;
-            p_single.pin_done = true; p_single.pin_ok = true; p_single.cvar_val_after = 0;
-            cnwow_retail_scan_t clean1 = { .patched = 0, .raw_patched = 0, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-            assert(retail_apply_scan_result(&p_single, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_single.retail_single_verified && !p_single.retail_confirmed);
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 1; g_procs[0] = p_single;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "6", "1-copy verifying before 25s -> rpatch=6");
-            bool sb = false;
-            assert(retail_finish_single_copy(&p_single, &sb) && sb);
-            assert(p_single.retail_done && p_single.retail_confirmed && !p_single.retail_unverified);
-            pthread_mutex_lock(&g_lock);
-            g_procs[0] = p_single;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "1", "1-copy verified clean -> rpatch=1");
-
-            /* Clean rescan too early (< RETAIL_CONFIRM_DELAY_MS = 1500ms) then table vanishes MUST still mark unverified (rpatch=5) */
-            tracked_proc_t p_early = p;
-            p_early.pin_done = true; p_early.pin_ok = true; p_early.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_early, RETAIL_PLAN_SCAN_INITIAL, &clean1, 3500, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_early.retail_single_verified);
-            cnwow_retail_scan_t gone = { .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-            assert(retail_apply_scan_result(&p_early, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_early.retail_single_verified);
-            sb = false;
-            assert(!retail_finish_single_copy(&p_early, &sb) && sb);
-            assert(p_early.retail_done && !p_early.retail_confirmed && p_early.retail_unverified);
-
-            /* Once verified clean >= 1500ms after write, unloading the login table on entering world keeps verified (rpatch=1) */
-            tracked_proc_t p_unload = p;
-            p_unload.pin_done = true; p_unload.pin_ok = true; p_unload.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_unload, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_unload.retail_single_verified);
-            assert(retail_apply_scan_result(&p_unload, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_unload.retail_single_verified);
-            sb = false;
-            assert(retail_finish_single_copy(&p_unload, &sb) && sb);
-            assert(p_unload.retail_done && p_unload.retail_confirmed && !p_unload.retail_unverified);
-
-            /* If the client later overwrites the copy (parsed_writes > 0) and it then vanishes before re-verification -> unverified (rpatch=5) */
-            tracked_proc_t p_overwrite = p;
-            p_overwrite.pin_done = true; p_overwrite.pin_ok = true; p_overwrite.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_overwrite.retail_single_verified);
-            cnwow_retail_scan_t rewrite1 = { .patched = 1, .raw_patched = 0, .parsed_patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &rewrite1, 20000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
-            assert(!p_overwrite.retail_single_verified);
-            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_overwrite.retail_single_verified);
-            sb = false;
-            assert(!retail_finish_single_copy(&p_overwrite, &sb) && sb);
-            assert(p_overwrite.retail_done && !p_overwrite.retail_confirmed && p_overwrite.retail_unverified);
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 0;
-            pthread_mutex_unlock(&g_lock);
-        }
-    }
-
-    /* 4. 2nd parsed copy arrives already matching 12.0 (patched=0, parsed=2): arms confirm without 25s wait */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
+        p.retail_locale_db_rva = 0x3D68668ULL;
+        p.pin_started = true; p.pin_done = true; p.pin_ok = true; p.cvar_val_after = 0;
 
         bool bcast = false;
-        cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast) == RETAIL_EVT_NONE);
-        assert(p.retail_parsed_peak == 2 && p.parsed_confirm_at_ms == 5500);
+        cnwow_retail_direct_t hit = { .matched = 1, .patched = 1 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &hit, 3500, &bcast) == RETAIL_EVT_PATCHED);
+
+        /* Confirm catches a rewrite -> re-arms another +1.5s confirm */
+        cnwow_retail_direct_t rewr = { .matched = 1, .patched = 1 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &rewr, 5000, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!p.retail_done && p.retail_confirm_at_ms == 6500 && p.retail_stability == RV_STAB_INVALIDATED);
+
+        /* R13: truncated or capture_gap confirm MUST NOT claim CONFIRM_DONE even if already_target==matched */
+        cnwow_retail_direct_t trunc = { .matched = 1, .patched = 0, .already_target = 1, .truncated = true };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &trunc, 6500, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_done && !p.retail_confirmed && p.retail_coverage == RV_COV_UNDECIDED);
+
+        cnwow_retail_direct_t gap = { .matched = 0, .capture_gap = true };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &gap, 8000, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+
+        /* Past 15s stability cap without clean confirm -> CONFIRM_UNVERIFIED (rpatch=5) */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &gap,
+                                          3500 + RETAIL_STABILITY_LIMIT_MS + 100, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(p.retail_done && p.retail_patched && !p.retail_confirmed && p.retail_unverified && bcast);
+
+        /* Dual-box Retail (1 confirmed + 1 unverified) MUST surface rpatch=5 rather than claiming rpatch=1 */
+        tracked_proc_t p_ok = p;
+        p_ok.pid = 7702;
+        p_ok.retail_unverified = false;
+        p_ok.retail_confirmed = true;
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        g_proc_count = 2;
+        g_procs[0] = p_ok;
+        g_procs[1] = p;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("active", "idle", "active", "5", "dual-box retail 1 confirmed + 1 unverified -> rpatch=5");
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
     }
 
-    /* 5. Write failure deduplication, recovery & confirm failure */
+    /* 4. Write-fail & R13 same-address conflict fail-closed, dedup, recovery, confirm write-fail & give-up logs */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
+        p.retail_locale_db_rva = 0x3D68668ULL;
 
         bool bcast = false;
-        cnwow_retail_scan_t wf = { .parsed_matched = 1, .write_failed = 1, .parsed_write_failed = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
+        cnwow_retail_direct_t wf = { .matched = 1, .write_failed = 1 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &wf, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
         assert(p.retail_write_failed && !p.retail_patched && bcast);
-        /* Repeat failure does not flood log */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2200, &bcast) == RETAIL_EVT_NONE);
+        assert(p.retail_coverage == RV_COV_CONFLICT && p.retail_stability == RV_STAB_INVALIDATED);
+        /* Repeat write failure deduplicated */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &wf, 2100, &bcast) == RETAIL_EVT_NONE);
         assert(!bcast);
-        /* Subsequent clean patch clears write_failed and advances to peak=2 */
-        cnwow_retail_scan_t ok = { .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &ok, 2500, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(!p.retail_write_failed && p.retail_patched && p.retail_parsed_peak == 2 && bcast);
-        /* Confirm write failure stops scanning and flags retail_write_failed */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &wf, 4100, &bcast) == RETAIL_EVT_WRITE_FAILED);
-        assert(p.retail_write_failed && p.retail_done && bcast);
-    }
 
-    /* 6. 2-min give-up when no parsed copy ever appears */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
+        /* Subsequent clean patch recovers */
+        cnwow_retail_direct_t ok = { .matched = 1, .patched = 1 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &ok, 2500, &bcast) == RETAIL_EVT_PATCHED);
+        assert(!p.retail_write_failed && p.retail_patched && bcast);
+
+        /* R13 same-address conflict on confirm fails closed immediately */
+        cnwow_retail_direct_t conf = { .matched = 1, .conflict = true };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &conf, 4100, &bcast) == RETAIL_EVT_WRITE_FAILED);
+        assert(p.retail_write_failed && p.retail_done && bcast && p.retail_coverage == RV_COV_CONFLICT);
+
+        /* 2-min give-up when g_LocaleDB never populates */
+        tracked_proc_t p_to;
+        memset(&p_to, 0, sizeof(p_to));
+        p_to.flavor = CNWOW_FLAVOR_RETAIL;
+        p_to.launch_ms = 1000;
+        p_to.retail_locale_db_rva = 0x3D68668ULL;
         bool urgent = false;
-        assert(retail_plan_next(&p, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent, NULL) == RETAIL_PLAN_GIVE_UP);
+        assert(retail_plan_next(&p_to, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent) == RETAIL_PLAN_GIVE_UP);
+
+        /* Give-up log formatting covers all 3 terminal causes cleanly */
+        char gmsg[256] = {0};
+        retail_format_give_up_log(1234, true, false, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "g_LocaleDB 静态锚点") != NULL);
+        retail_format_give_up_log(1234, false, true, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "写入失败") != NULL);
+        retail_format_give_up_log(1234, false, false, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "未出现运行时解析表") != NULL);
     }
 
-    /* 7. Near-t2 focused burst: immediate 0ms launch, 15ms cadence, 250ms full fallback, cold-boot burst & exit */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
-
-        bool urgent = false, near_t2 = false, bcast = false;
-        /* Cold boot: t2 read-only beacon appears late at t=16000 (age=15s > RETAIL_FAST_WINDOW_MS) with 2 raw addresses */
-        cnwow_retail_scan_t raw2 = {
-            .patched = 0, .raw_patched = 0, .parsed_patched = 0,
-            .raw_matched = 2, .parsed_matched = 0,
-            .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
-        };
-        p.last_retail_scan_ms = 15850;
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &raw2, 16000, &bcast) == RETAIL_EVT_RAW_ONLY);
-        assert(p.retail_t2_count == 2 && p.retail_t2_first_ms == 16000 && p.last_retail_full_scan_ms == 16000);
-
-        /* Immediately at t=16000 (0ms after full scan): MUST fire RETAIL_PLAN_SCAN_NEAR_T2 */
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16000, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
-
-        /* Near scan #1 finishes at 16005 with no t3 yet (raw unchanged -> silent) */
-        cnwow_retail_scan_t miss = {
-            .patched = 0, .raw_matched = 2, .parsed_matched = 0,
-            .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
-        };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_NEAR_T2, &miss, 16005, &bcast) == RETAIL_EVT_NONE);
-        assert(p.retail_t2_count == 2); /* deduplicated */
-
-        /* 15ms post-scan breather */
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16015, &urgent, &near_t2) == RETAIL_PLAN_WAIT && urgent && near_t2);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16020, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
-
-        /* At t=16150 (150ms since last_retail_full_scan_ms): interleaved full-heap fallback triggers */
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16150, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && urgent && near_t2);
-
-        /* Full fallback finishes at 16410 -> immediately triggers near-t2 again (0ms delay) */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &miss, 16410, &bcast) == RETAIL_EVT_NONE);
-        assert(p.last_retail_full_scan_ms == 16410);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16410, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
-
-        /* Near scan catches short-lived t3 at 16414 -> exits near-t2 burst immediately */
-        cnwow_retail_scan_t hit = { .patched = 1, .raw_matched = 2, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_NEAR_T2, &hit, 16414, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_patched && p.retail_parsed_peak == 1 && bcast);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16500, &urgent, &near_t2) == RETAIL_PLAN_WAIT && urgent && !near_t2);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16664, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && urgent && !near_t2);
-
-        /* Verify 6s burst expiry drops back to 3s low-power polling if t3 never arrives */
-        tracked_proc_t p2;
-        memset(&p2, 0, sizeof(p2));
-        p2.flavor = CNWOW_FLAVOR_RETAIL;
-        p2.launch_ms = 1000;
-        p2.last_retail_scan_ms = 16000;
-        assert(retail_apply_scan_result(&p2, RETAIL_PLAN_SCAN_INITIAL, &raw2, 16000, &bcast) == RETAIL_EVT_RAW_ONLY);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p2, 16000 + RETAIL_NEAR_T2_WINDOW_MS - 1, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && near_t2);
-        p2.last_retail_scan_ms = 16000 + RETAIL_NEAR_T2_WINDOW_MS - 1;
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p2, 16000 + RETAIL_NEAR_T2_WINDOW_MS, &urgent, &near_t2) == RETAIL_PLAN_WAIT && !urgent && !near_t2);
-    }
-
-    printf("  [OK] retail cold-start / warm-start / near-t2 burst / single-copy / write-fail / give-up state machine\n");
+    printf("  [OK] retail pure g_LocaleDB state machine (self-heal / cadence / confirm / R13 conflict / give-up)\n");
 }
 
 static void test_client_uid_policy(void) {
@@ -1775,16 +1543,16 @@ static bool mock_id_cal_fail(
 }
 
 static int g_mock_retail_op_calls = 0;
-static int mock_retail_patch_full(pid_t p, uint64_t st_us, int exp, cnwow_retail_scan_t *o) {
-    (void)p; (void)st_us; (void)exp;
-    if (o) { memset(o, 0, sizeof(*o)); o->patched = 1; o->parsed_matched = 1; }
-    g_mock_retail_op_calls++;
-    return 1;
-}
-static int mock_retail_patch_near(pid_t p, uint64_t st_us, int exp,
-                                  const uint64_t *c, int n, uint64_t r, cnwow_retail_scan_t *o) {
-    (void)p; (void)st_us; (void)exp; (void)c; (void)n; (void)r;
-    if (o) { memset(o, 0, sizeof(*o)); o->patched = 1; o->parsed_matched = 1; }
+static int mock_retail_patch_direct(
+    pid_t p,
+    uint64_t st_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t locale_db_rva,
+    int exp,
+    cnwow_retail_direct_t *o
+) {
+    (void)p; (void)st_us; (void)bin; (void)locale_db_rva; (void)exp;
+    if (o) { memset(o, 0, sizeof(*o)); o->matched = 1; o->patched = 1; }
     g_mock_retail_op_calls++;
     return 1;
 }
@@ -1878,14 +1646,15 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
     assert(g_id_test.pin_calls == 1 && strcmp(g_id_test.last_pinned_uuid, info_b.uuid_str) == 0);
 
     /* 6. R6 P2 #5 + Finding 02: Queued Retail task gated by BOTH live (pid, start_time_us) AND
-     *    shared binary-identity state (BIN_ID_PENDING / BIN_ID_VERIFIED / BIN_ID_REJECTED)! */
+     *    shared binary-identity state (BIN_ID_PENDING / BIN_ID_VERIFIED / BIN_ID_REJECTED) AND
+     *    valid binary + g_LocaleDB RVA! */
     {
         const retail_patch_ops_t mock_retail_ops = {
             .verify_instance = mock_id_verify_instance,
             .verify_bin_id   = is_tracked_bin_id_verified,
-            .patch_full      = mock_retail_patch_full,
-            .patch_near      = mock_retail_patch_near,
+            .patch_direct    = mock_retail_patch_direct,
         };
+        const uint64_t k_test_ldb_rva = 0x6400800ULL;
         g_mock_retail_op_calls = 0;
         g_id_test.live_pid = 8888;
         g_id_test.live_start_us = 2000000ULL; /* New instance #2 now owns PID 8888! */
@@ -1901,19 +1670,17 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(!retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
 
-        cnwow_retail_scan_t rstats;
-        uint64_t t2_center = 0x120000000ULL;
+        cnwow_retail_direct_t rstats;
         /* (a) BIN_ID_PENDING MUST block Retail execution with 0 callbacks */
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
-        /* (b) Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) MUST be rejected with 0 ops */
+        /* (b) Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) or missing bin/RVA MUST be rejected with 0 ops */
         set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
-        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_CONFIRM, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 0ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 1000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 0ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, NULL, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, 0ULL, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
         /* (c) Queued while BIN_ID_VERIFIED, then rejected BEFORE execution -> MUST abort with 0 callbacks */
@@ -1924,14 +1691,13 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         pthread_mutex_lock(&g_lock);
         assert(!retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
         /* (c2) R4 monotonic revocation: a revoked session MUST refuse resurrection via set_tracked_bin_id_state */
         set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
         assert(!is_tracked_bin_id_verified(8888, 2000000ULL));
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
         /* (d) Fresh live & verified instance #2 proceeds cleanly */
@@ -1940,7 +1706,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         g_procs[0].bin_id_state = BIN_ID_PENDING;
         pthread_mutex_unlock(&g_lock);
         set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
-        assert(retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 1 && rstats.patched == 1);
 
         /* (e) End-to-end Finding 02: disk=Image B vs running=Image A mismatch -> run_uncensor_target_with_ops
@@ -1966,11 +1732,11 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(g_procs[0].bin_id_state == BIN_ID_REJECTED);
         assert(!retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8890, 3000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0 && g_mock_retail_op_calls == 0);
 
         /* (f) External-drive TCC positive case: disk unreadable, running Image B confirmed from VM ->
-         *     BIN_ID_VERIFIED -> Retail eligible & executes cleanly! */
+         *     BIN_ID_VERIFIED + retail_bin populated -> Retail eligible & executes cleanly! */
         g_mock_retail_op_calls = 0;
         g_id_test.pin_calls = 0;
         snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
@@ -1982,11 +1748,41 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
         run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, missing_disk, &mock_ops, cdir, cfile, my_uid);
         pthread_mutex_lock(&g_lock);
-        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED);
+        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].retail_bin.valid);
         assert(retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8890, 3000000ULL, &g_procs[0].retail_bin, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.pin_calls == 1 && g_mock_retail_op_calls == 1);
+
+        /* (f2) Sidecar g_LocaleDB anchor propagation: bound sidecar populates retail_locale_db_rva on Retail,
+         *      while Forever stays strictly excluded (retail_locale_db_rva == 0) */
+        {
+            sidecar_offset_entry_t sc_b;
+            memset(&sc_b, 0, sizeof(sc_b));
+            sc_b.schema_ver = SIDECAR_SCHEMA_VER;
+            snprintf(sc_b.uuid, sizeof(sc_b.uuid), "%s", info_b.uuid_str);
+            sc_b.bound_uncensor_rva = 0x6400128ULL;
+            sc_b.bound_cvar_ptr_rva = 0x6400010ULL;
+            sc_b.locale_db_rva = k_test_ldb_rva;
+            pthread_mutex_lock(&g_lock);
+            assert(add_sidecar_offset_locked(&sc_b, NULL));
+            g_procs[0].bin_id_state = BIN_ID_PENDING;
+            g_procs[0].retail_locale_db_rva = 0ULL;
+            g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+            pthread_mutex_unlock(&g_lock);
+            run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+            pthread_mutex_lock(&g_lock);
+            assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].retail_locale_db_rva == k_test_ldb_rva);
+            g_procs[0].bin_id_state = BIN_ID_PENDING;
+            g_procs[0].retail_locale_db_rva = 0ULL;
+            g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+            pthread_mutex_unlock(&g_lock);
+            run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_FOREVER, fix_b, &mock_ops, cdir, cfile, my_uid);
+            pthread_mutex_lock(&g_lock);
+            assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].retail_locale_db_rva == 0ULL);
+            g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+            pthread_mutex_unlock(&g_lock);
+        }
 
         /* (g) Independence after identity verification: uncensor pin_target failure (AND uncached calibration
          *     business failure) MUST preserve BIN_ID_VERIFIED so Retail loading screen still executes! */
@@ -2004,7 +1800,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].pin_done && !g_procs[0].pin_ok);
         assert(retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8890, 3000000ULL, &g_procs[0].retail_bin, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.pin_calls == 1 && g_mock_retail_op_calls == 1);
 
         uncensor_target_ops_t cal_fail_ops = mock_ops;
@@ -2021,9 +1817,9 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_a, &cal_fail_ops, cdir, cfile, my_uid);
         pthread_mutex_lock(&g_lock);
         assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && !g_procs[0].calibrating && g_procs[0].pin_done && !g_procs[0].pin_ok);
-        assert(retail_proc_eligible_locked(&g_procs[0]));
+        assert(g_procs[0].retail_bin.valid && retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8890, 3000000ULL, &g_procs[0].retail_bin, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.calibrate_calls == 1 && g_mock_retail_op_calls == 1);
 
         /* (h) Finding 02a: Pre-check passes (BIN_ID_VERIFIED), then subsequent re-verification discovers
@@ -2060,8 +1856,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                 assert(g_procs[0].bin_id_state == expected_st);
                 assert(!retail_proc_eligible_locked(&g_procs[0]));
                 pthread_mutex_unlock(&g_lock);
-                assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                assert(!retail_execute_todo_item(8890, 3000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
                 assert(g_mock_retail_op_calls == 0);
             }
         }
@@ -2107,8 +1902,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                     build_state_line_locked(st_line, sizeof(st_line));
                     pthread_mutex_unlock(&g_lock);
                     assert(strstr(st_line, "\trpatch=0\t") != NULL);
-                    assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                    assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                    assert(!retail_execute_todo_item(8890, 3000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
                     assert(g_mock_retail_op_calls == 0);
                 }
             }
@@ -2163,8 +1957,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                         build_state_line_locked(st_line, sizeof(st_line));
                         pthread_mutex_unlock(&g_lock);
                         assert(strstr(st_line, "\trpatch=0\t") != NULL);
-                        assert(!retail_execute_todo_item(spid, sstart, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                        assert(!retail_execute_todo_item(spid, sstart, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                        assert(!retail_execute_todo_item(spid, sstart, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
                         assert(g_mock_retail_op_calls == 0);
                     }
                     kill(spid, SIGKILL);

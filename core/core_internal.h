@@ -22,8 +22,9 @@
  *     MUST NOT include ARM64 calibration or Retail DB2 scanning logic.
  *
  *   Layer 1c — core/retail_locale.c
- *     Retail (_retail_) 12.0 Locale.db2 read-only beacon + 3-tier NEON heap scanner.
- *     MUST NOT reference ARM64 calibration, Mach-O parsing, or CVar* uncensor state.
+ *     Retail (_retail_) 12.0 pure macOS-native g_LocaleDB direct pointer engine
+ *     (zero NEON, zero full-heap scanning, zero mach_vm_region/mach_vm_remap).
+ *     MUST NOT reference ARM64 calibration or CVar* uncensor state.
  *
  * Keep this internal header minimal so compiler visibility enforces module isolation.
  */

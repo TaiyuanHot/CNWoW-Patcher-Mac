@@ -31,47 +31,12 @@ static double now_ms(void) {
 #endif
 #endif
 
-static int scan_test_regions(
-    int target,
-    const uint64_t *centers,
-    int ncenters,
-    uint64_t radius,
-    cnwow_retail_scan_t *out_stats
-) {
-#if defined(CNWOW_HAS_ASAN)
-    /* Under ASan, getpid() maps terabytes of VM_MEMORY_SANITIZER shadow regions; bound self-scans
-     * to the synthetic mmap buffers so ASan+UBSan checks 100% of NEON/3-tier/dedup logic without
-     * faulting multi-TB sanitizer shadow memory on macOS 15 CI VMs. */
-    return cnwow_patch_retail_locale_near(getpid(), target, centers, ncenters, radius, out_stats);
-#else
-    (void)centers;
-    (void)ncenters;
-    (void)radius;
-    return cnwow_patch_retail_locale(getpid(), target, out_stats);
-#endif
-}
-
-static size_t get_rss_kb(void) {
-    struct mach_task_basic_info info;
-    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
-    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS) {
-        return (size_t)(info.resident_size / 1024);
-    }
-    return 0;
-}
-
 static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void write_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t read_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
 
-static __attribute__((noinline)) void setup_raw_cde(uint8_t *p, uint32_t cur_val) {
-    write_u32(p + 0,  6u);
-    write_u32(p + 4,  cur_val);
-    write_u32(p + 8,  9u);
-    write_u32(p + 12, 1u);
-    write_u32(p + 16, 16u);
-    write_u32(p + 20, 1u);
-}
+/* Simulated __DATA g_LocaleDB singleton for live cnwow_patch_retail_locale_direct_ex test */
+static _Alignas(16) uint8_t g_fake_locale_db[1024] = {1};
 
 static __attribute__((noinline)) void fill_empty_buckets(uint8_t *p, int cap) {
     for (int s = 0; s < cap; s++) {
@@ -946,317 +911,13 @@ int main(int argc, char **argv) {
         printf("[Test 3 Scan] %d scans = %.1fms CPU (%.3fms/call) | bnet=%d\n", N, cpu_ms, cpu_ms / N, bnet);
     }
 
-    /* ---- Test 4: Retail DB2 Locale scanner (raw vs parsed separation + 4MB boundary + NEON 16B alignments) ---- */
+    /* ---- Test 4a & 4b: Pure macOS-Native Retail g_LocaleDB Direct Engine (zero NEON, zero heap scan) ---- */
     {
-        const size_t REG_SZ = 4 * 1024 * 1024 + 65536;
-        uint8_t *region = (uint8_t *)mmap(NULL, REG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (region == MAP_FAILED) { perror("mmap"); return 1; }
-        memset(region, 0xAA, REG_SZ);
-
-        size_t off_p2 = (2 * 1024 * 1024) - 4;
-        setup_raw_cde(region + off_p2, 6u);
-
-        uint64_t reg_center = (uint64_t)(uintptr_t)(region + REG_SZ / 2);
-        uint64_t reg_radius = (uint64_t)(REG_SZ / 2 + 4096);
-        cnwow_retail_scan_t st;
-        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        printf("[Test 4a Raw Only]     patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d wf=%d\n",
-               st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, st.write_failed);
-        if (st.patched != 0 || st.raw_patched != 0 || st.parsed_patched != 0 ||
-            st.raw_matched != 1 || st.parsed_matched != 0 ||
-            st.write_failed != 0 || read_u32(region + off_p2 + 4) != 6) {
-            printf("  FAIL Test 4a!\n");
-            fails++;
-        }
-
-        write_u32(region + off_p2 + 4, 6);
-
-        /* Legacy <=12.1.5 5-byte pattern MUST be ignored (removed as too loose on 12.1.7+ heaps) */
-        size_t off_legacy = 0x1000;
-        region[off_legacy + 0] = 0x64;
-        region[off_legacy + 1] = 0x62;
-        region[off_legacy + 2] = 0x96;
-        region[off_legacy + 3] = (uint8_t)(0x40 + 6 * 2);
-        region[off_legacy + 4] = 0x01;
-
-        /* Out-of-range (cur > 11) raw & parsed decoys MUST be rejected (neither counted nor modified) */
-        size_t off_bad_raw = 0x1400;
-        setup_raw_cde(region + off_bad_raw, 12u);
-
-        size_t off_bad_parsed = 0x1800;
-        write_u32(region + off_bad_parsed - 0x40, 6);
-        write_u32(region + off_bad_parsed - 0x3C, 5);
-        write_u32(region + off_bad_parsed + 0, 6);
-        write_u32(region + off_bad_parsed + 4, 0x12345678u);
-        write_u32(region + off_bad_parsed + 8, 0xFFFFFFFEu);
-        write_u32(region + off_bad_parsed + 0x40, 8);
-        write_u32(region + off_bad_parsed + 0x44, 4);
-
-        /* Two valid 12.1.7+ parsed runtime copies: one normal, one crossing the 4MB slice boundary */
-        size_t off_p3_a = 0x2000;
-        write_u32(region + off_p3_a - 0x40, 6);
-        write_u32(region + off_p3_a - 0x3C, 5);
-        write_u32(region + off_p3_a + 0, 6);
-        write_u32(region + off_p3_a + 4, 6);
-        write_u32(region + off_p3_a + 8, 0xFFFFFFFEu);
-        write_u32(region + off_p3_a + 0x40, 8);
-        write_u32(region + off_p3_a + 0x44, 4);
-
-        size_t boundary4 = 4 * 1024 * 1024;
-        size_t off_pair65 = boundary4 - 0x40;
-        size_t off_p3_b   = boundary4 + 0x20;
-        size_t off_pair84 = boundary4 + 0x60;
-        write_u32(region + off_pair65 + 0, 6);
-        write_u32(region + off_pair65 + 4, 5);
-        write_u32(region + off_p3_b + 0, 6);
-        write_u32(region + off_p3_b + 4, 6);
-        write_u32(region + off_p3_b + 8, 0xFFFFFFFEu);
-        write_u32(region + off_pair84 + 0, 8);
-        write_u32(region + off_pair84 + 4, 4);
-
-        scan_test_regions(6, &reg_center, 1, reg_radius, &st);
-        printf("[Test 4b Already Tgt]  patched=%d raw=%d parsed=%d pwf=%d\n",
-               st.patched, st.raw_matched, st.parsed_matched, st.parsed_write_failed);
-        if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.parsed_write_failed != 0) {
-            printf("  FAIL Test 4b!\n");
-            fails++;
-        }
-
-        /* Also verify lower enum bound (cur=0 is valid 0..11) */
-        write_u32(region + off_p3_a + 4, 0);
-
-        size_t rss_before = get_rss_kb();
-        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        size_t rss_after = get_rss_kb();
-        printf("[Test 4c Retail 12.0]  patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d | RSS %zuKB -> %zuKB\n",
-               st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
-        if (st.patched != 2 || st.raw_patched != 0 || st.parsed_patched != 2 ||
-            st.raw_matched != 1 || st.parsed_matched != 2 ||
-            st.parsed_write_failed != 0 ||
-            read_u32(region + off_p2 + 4) != 6 ||
-            read_u32(region + off_p3_a + 4) != 11 ||
-            read_u32(region + off_p3_b + 4) != 11 ||
-            region[off_legacy + 3] != (uint8_t)(0x40 + 6 * 2) ||
-            read_u32(region + off_bad_raw + 4) != 12u ||
-            read_u32(region + off_bad_parsed + 4) != 0x12345678u) {
-            printf("  FAIL Test 4c!\n");
-            fails++;
-        }
-
-        /* Confirm pass when all valid entries already at 11 (upper enum bound 11 <= 11) */
-        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        if (st.patched != 0 || st.raw_patched != 0 || st.parsed_patched != 0 ||
-            st.raw_matched != 1 || st.parsed_matched != 2 || st.write_failed != 0) {
-            printf("  FAIL Test 4c confirm pass (patched=%d raw=%d parsed=%d wf=%d)!\n",
-                   st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
-            fails++;
-        }
-        munmap(region, REG_SZ);
-
-        /* 4d: NEON 16-byte alignment sweep (offsets 0..15) across 64MB */
-        const size_t BIG_SZ = 64 * 1024 * 1024;
-        uint8_t *big = (uint8_t *)mmap(NULL, BIG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (big != MAP_FAILED) {
-            memset(big, 0x11, BIG_SZ);
-            for (int align = 0; align < 16; align++) {
-                size_t base_off = (size_t)(align + 1) * 4096 + (size_t)align;
-                setup_raw_cde(big + base_off, 6u);
-            }
-            uint64_t big_center = (uint64_t)(uintptr_t)(big + BIG_SZ / 2);
-            uint64_t big_radius = (uint64_t)(BIG_SZ / 2 + 4096);
-            double t0 = now_ms();
-            scan_test_regions(11, &big_center, 1, big_radius, &st);
-            double dt = now_ms() - t0;
-            printf("[Test 4d NEON 64MB]    patched=%d raw=%d (exp 0/16) in %.1fms\n",
-                   st.patched, st.raw_matched, dt);
-            if (st.patched != 0 || st.raw_matched != 16) {
-                printf("  FAIL Test 4d!\n");
-                fails++;
-            }
-            munmap(big, BIG_SZ);
-        }
-
-        /* 4e: Focused near-t2 window scan (raw_addrs capture, merged overlapping windows,
-         * clipped lower-edge BACK_OVL, and exclusion of entries outside radius) */
-        const size_t NEAR_SZ = 32 * 1024 * 1024;
-        uint8_t *near_reg = (uint8_t *)mmap(NULL, NEAR_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (near_reg == MAP_FAILED) { perror("mmap near_reg"); return 1; }
-        memset(near_reg, 0x22, NEAR_SZ);
-
-        const size_t t2_a = 8 * 1024 * 1024;
-        const size_t t2_b = 9 * 1024 * 1024;
-        setup_raw_cde(near_reg + t2_a, 6u);
-        setup_raw_cde(near_reg + t2_b, 6u);
-
-        uint64_t near_center = (uint64_t)(uintptr_t)(near_reg + NEAR_SZ / 2);
-        uint64_t near_radius = (uint64_t)(NEAR_SZ / 2 + 4096);
-        scan_test_regions(11, &near_center, 1, near_radius, &st);
-        uint64_t exp_a = (uint64_t)(uintptr_t)(near_reg + t2_a + 4);
-        uint64_t exp_b = (uint64_t)(uintptr_t)(near_reg + t2_b + 4);
-        bool saw_a = false, saw_b = false;
-        for (int k = 0; k < st.raw_addr_count; k++) {
-            if (st.raw_addrs[k] == exp_a) saw_a = true;
-            if (st.raw_addrs[k] == exp_b) saw_b = true;
-        }
-        if (st.raw_matched != 2 || st.raw_addr_count != 2 || !saw_a || !saw_b) {
-            printf("  FAIL Test 4e raw_addrs capture (raw=%d n=%d saw_a=%d saw_b=%d)!\n",
-                   st.raw_matched, st.raw_addr_count, saw_a, saw_b);
-            fails++;
-        }
-
-        /* Spawn 3 runtime parsed entries after t2:
-         *  - t3_mid at 8.5MB (inside BOTH overlapping +/-2MB windows -> must be counted ONCE!)
-         *  - t3_edge at 6MB + 0x10 (PAIR_65 sits before the 6MB lower clip boundary -> tests BACK_OVL)
-         *  - t3_far at 24MB (outside merged [6MB..11MB] window -> must NOT be touched by near scan) */
-        const size_t t3_mid  = 8 * 1024 * 1024 + 512 * 1024;
-        const size_t t3_edge = 6 * 1024 * 1024 + 0x10;
-        const size_t t3_far  = 24 * 1024 * 1024;
-        const size_t t3_offs[3] = { t3_mid, t3_edge, t3_far };
-        for (int idx = 0; idx < 3; idx++) {
-            size_t o = t3_offs[idx];
-            write_u32(near_reg + o - 0x40, 6);
-            write_u32(near_reg + o - 0x3C, 5);
-            write_u32(near_reg + o + 0, 6);
-            write_u32(near_reg + o + 4, 6);
-            write_u32(near_reg + o + 8, 0xFFFFFFFEu);
-            write_u32(near_reg + o + 0x40, 8);
-            write_u32(near_reg + o + 0x44, 4);
-        }
-
-        double nt0 = now_ms();
-        cnwow_retail_scan_t nst;
-        cnwow_patch_retail_locale_near(getpid(), 11, st.raw_addrs, st.raw_addr_count,
-                                       2ULL * 1024ULL * 1024ULL, &nst);
-        double ndt = now_ms() - nt0;
-        printf("[Test 4e Near-t2 5MB]  patched=%d raw=%d parsed=%d in %.1fms\n",
-               nst.patched, nst.raw_matched, nst.parsed_matched, ndt);
-        if (nst.patched != 2 || nst.raw_matched != 2 || nst.parsed_matched != 2 ||
-            read_u32(near_reg + t3_mid + 4) != 11 ||
-            read_u32(near_reg + t3_edge + 4) != 11 ||
-            read_u32(near_reg + t3_far + 4) != 6) {
-            printf("  FAIL Test 4e near scan (patched=%d raw=%d parsed=%d mid=%u edge=%u far=%u)!\n",
-                   nst.patched, nst.raw_matched, nst.parsed_matched,
-                   read_u32(near_reg + t3_mid + 4),
-                   read_u32(near_reg + t3_edge + 4),
-                   read_u32(near_reg + t3_far + 4));
-            fails++;
-        }
-        munmap(near_reg, NEAR_SZ);
-
-        /* 4f: Replay of live PID 6365 fragmented layout (B3 at +1184B > 0x100, B2 at +80B)
-         * PLUS decoy standalone B1 without sibling clusters (must NEVER be touched!) */
-        const size_t FRAG_SZ = 1 * 1024 * 1024;
-        uint8_t *frag = (uint8_t *)mmap(NULL, FRAG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (frag == MAP_FAILED) { perror("mmap frag"); return 1; }
-        memset(frag, 0x33, FRAG_SZ);
-
-        /* Decoy standalone B1 at 0x4000 (isolated, no B2/B3 anywhere within 16KB) */
-        uint8_t *decoy_b1 = frag + 0x4000;
-        setup_b1_table(decoy_b1, 3, 6);
-
-        /* Real B1 at 0x40000, B2 at +80B, B3 at +1184B (0x4A0, count=6, cap=8) */
-        uint8_t *real_b1 = frag + 0x40000;
-        uint8_t *real_b2 = real_b1 + 80;
-        uint8_t *real_b3 = real_b1 + 1184;
-        setup_b1_table(real_b1, 3, 6);
-        setup_b2_table(real_b2, true);
-        setup_b3_table(real_b3);
-
-        uint64_t frag_center = (uint64_t)(uintptr_t)(frag + FRAG_SZ / 2);
-        uint64_t frag_radius = (uint64_t)(FRAG_SZ / 2 + 4096);
-        scan_test_regions(11, &frag_center, 1, frag_radius, &st);
-        printf("[Test 4f Frag +1184B]  patched=%d parsed=%d real=%u decoy=%u\n",
-               st.patched, st.parsed_matched, read_u32(real_b1 + 28), read_u32(decoy_b1 + 28));
-        if (st.patched != 1 || st.parsed_matched != 1 ||
-            read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
-            printf("  FAIL Test 4f (B2+B3)!\n");
-            fails++;
-        }
-
-        /* Wipe B2 completely: B3 alone at +1184B must STILL match B1 */
-        memset(real_b2, 0x33, 64);
-        write_u32(real_b1 + 28, 6);
-        scan_test_regions(11, &frag_center, 1, frag_radius, &st);
-        if (st.patched != 1 || st.parsed_matched != 1 ||
-            read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
-            printf("  FAIL Test 4f (B3-only at +1184B)!\n");
-            fails++;
-        }
-        munmap(frag, FRAG_SZ);
-
-        /* 4g: Heap-distance-independent Locale.db2 descriptor array across 4 separate mmap regions,
-         * plus corrupted descriptor rejection AND exact deduplication when both data & descriptor match */
-        const size_t SEP_SZ = 64 * 1024;
-        uint8_t *r_b1   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        uint8_t *r_b2   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        uint8_t *r_b3   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        uint8_t *r_desc = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (r_b1 == MAP_FAILED || r_b2 == MAP_FAILED || r_b3 == MAP_FAILED || r_desc == MAP_FAILED) {
-            perror("mmap sep");
-            return 1;
-        }
-        memset(r_b1, 0x44, SEP_SZ);
-        memset(r_b2, 0x44, SEP_SZ);
-        memset(r_b3, 0x44, SEP_SZ);
-        memset(r_desc, 0x44, SEP_SZ);
-
-        uint8_t *sb1     = r_b1 + 0x1000;
-        uint8_t *sb1_bad = r_b1 + 0x8000;
-        uint8_t *sb2     = r_b2 + 0x2000;
-        uint8_t *sb2_bad = r_b2 + 0x8000;
-        uint8_t *sb3     = r_b3 + 0x3000;
-
-        /* Test slot 7 (end of 8-slot table) to ensure non-slot-3 positions work too */
-        setup_b1_table(sb1, 7, 6);
-        setup_b1_table(sb1_bad, 3, 6);
-        setup_b2_table(sb2, true);
-        setup_b2_table(sb2_bad, false);
-        setup_b3_table(sb3);
-
-        /* Valid descriptor array (with non-zero float struct padding to verify 32-bit float check) */
-        uint8_t *d_ok  = r_desc + 0x1008;
-        uint8_t *d_bad = r_desc + 0x2008;
-        setup_desc_array(d_ok,  (uint64_t)(uintptr_t)sb1,     (uint64_t)(uintptr_t)sb2,     (uint64_t)(uintptr_t)sb3, 0xCAFEBABEu);
-        setup_desc_array(d_bad, (uint64_t)(uintptr_t)sb1_bad, (uint64_t)(uintptr_t)sb2_bad, (uint64_t)(uintptr_t)sb3, 0);
-
-        uint64_t sep_centers[2] = {
-            (uint64_t)(uintptr_t)(r_b1 + SEP_SZ / 2),
-            (uint64_t)(uintptr_t)(r_desc + SEP_SZ / 2)
-        };
-        uint64_t sep_radius = (uint64_t)(SEP_SZ / 2 + 4096);
-        scan_test_regions(11, sep_centers, 2, sep_radius, &st);
-        printf("[Test 4g Desc CrossVM] patched=%d parsed=%d sb1=%u bad=%u\n",
-               st.patched, st.parsed_matched, read_u32(sb1 + 60), read_u32(sb1_bad + 28));
-        if (st.patched != 1 || st.parsed_matched != 1 ||
-            read_u32(sb1 + 60) != 11 || read_u32(sb1_bad + 28) != 6) {
-            printf("  FAIL Test 4g cross-VM descriptor match!\n");
-            fails++;
-        }
-
-        /* Place B2 right next to sb1 as well, reset sb1=6: BOTH Matcher 2 AND Matcher 3 hit sb1,
-         * MUST deduplicate to patched=1, parsed=1 (never double-counted!) */
-        memcpy(sb1 + 80, sb2, 64);
-        write_u32(sb1 + 60, 6);
-        scan_test_regions(11, sep_centers, 2, sep_radius, &st);
-        printf("[Test 4g Dedup]        patched=%d parsed=%d sb1=%u\n",
-               st.patched, st.parsed_matched, read_u32(sb1 + 60));
-        if (st.patched != 1 || st.parsed_matched != 1 || read_u32(sb1 + 60) != 11) {
-            printf("  FAIL Test 4g deduplication!\n");
-            fails++;
-        }
-
-        munmap(r_b1, SEP_SZ);
-        munmap(r_b2, SEP_SZ);
-        munmap(r_b3, SEP_SZ);
-        munmap(r_desc, SEP_SZ);
-    }
-
-    /* ---- Test 4h: Retail g_LocaleDB Strictly Read-Only Bounded BFS (R13 overflow/truncation/conflict/gap) ---- */
-    {
+        /* 4a: Strictly read-only bounded BFS walker (R13 overflow/truncation/conflict/gap) */
         const size_t ARENA_SZ = 256 * 1024;
         uint8_t *arena_mem = (uint8_t *)calloc(1, ARENA_SZ);
         if (!arena_mem) {
-            printf("  FAIL Test 4h OOM\n");
+            printf("  FAIL Test 4a OOM\n");
             fails++;
         } else {
             bfs_arena_t arena = { 0x7C40000000ULL, arena_mem, ARENA_SZ };
@@ -1269,7 +930,6 @@ int main(int argc, char **argv) {
             setup_b1_table(arena_mem + 0x4000, 3, 6);
             setup_b2_table(arena_mem + 0x4100, true);
             setup_b3_table(arena_mem + 0x4200);
-            /* Real Retail shape: g_LocaleDB (+0x58) -> holder (+0x98) -> 3x0x28 descriptor */
             write_u64(arena_mem + 0x1000 + 0x58, holder_va);
             setup_desc_array(arena_mem + 0x2000 + 0x98, b1_va, b2_va, b3_va, 0);
 
@@ -1284,25 +944,21 @@ int main(int argc, char **argv) {
                          r1.items[0].hop_offs[1] == 0x98u &&
                          !r1.capacity_overflow && !r1.node_budget_truncated &&
                          !r1.capture_gap && !r1.same_addr_conflict &&
-                         read_u32(arena_mem + 0x4000 + 28) == 6u); /* strictly read-only! */
+                         read_u32(arena_mem + 0x4000 + 28) == 6u);
 
-            /* Node budget truncation: max_nodes=1 stops before visiting child holder_va */
             cnwow_retail_bfs_result_t r_trunc;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 1, 1024, &r_trunc);
             bool ok_trunc = (r_trunc.count == 0 && r_trunc.node_budget_truncated && !r_trunc.capture_gap);
 
-            /* Root unreadable -> capture_gap = true */
             cnwow_retail_bfs_result_t r_gap;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, arena.base_va + ARENA_SZ + 0x1000ULL, 1, 64, 1024, &r_gap);
             bool ok_gap = (r_gap.count == 0 && r_gap.capture_gap);
 
-            /* Same-address content conflict: two descriptors referencing same B1 val_addr */
             setup_desc_array(arena_mem + 0x2000 + 0x120, b1_va, b2_va, b3_va, 0);
             cnwow_retail_bfs_result_t r_conf;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 64, 1024, &r_conf);
             bool ok_conf = (r_conf.count == 1 && r_conf.same_addr_conflict);
 
-            /* R13: 65 distinct valid hits -> count == 64 AND capacity_overflow == true! */
             memset(arena_mem, 0, ARENA_SZ);
             setup_b2_table(arena_mem + 0x4100, true);
             setup_b3_table(arena_mem + 0x4200);
@@ -1318,14 +974,72 @@ int main(int argc, char **argv) {
             bool ok_ovf = (r_ovf.count == CNWOW_RETAIL_BFS_MAX_HITS && r_ovf.capacity_overflow &&
                            !r_ovf.node_budget_truncated && !r_ovf.capture_gap);
 
-            printf("[Test 4h RetailBFS]    hit=%d trunc=%d gap=%d conf=%d ovf65=%d(cnt=%d)\n",
+            printf("[Test 4a RetailBFS]    hit=%d trunc=%d gap=%d conf=%d ovf65=%d(cnt=%d)\n",
                    ok_1 ? 1 : 0, ok_trunc ? 1 : 0, ok_gap ? 1 : 0, ok_conf ? 1 : 0,
                    ok_ovf ? 1 : 0, r_ovf.count);
             if (!ok_1 || !ok_trunc || !ok_gap || !ok_conf || !ok_ovf) {
-                printf("  FAIL Test 4h Retail bounded BFS!\n");
+                printf("  FAIL Test 4a Retail bounded BFS!\n");
                 fails++;
             }
             free(arena_mem);
+        }
+
+        /* 4b: Live cnwow_patch_retail_locale_direct_ex on self __DATA g_fake_locale_db -> holder -> B1/B2/B3 */
+        cnwow_binary_info_t rbin;
+        char rerr[128] = {0};
+        uint64_t rbase = 0;
+        char rmeth[32] = {0};
+        if (!cnwow_inspect_binary_ex(argv[0], false, &rbin, rerr, sizeof(rerr)) ||
+            !cnwow_get_main_base(mach_task_self(), &rbase, rmeth, sizeof(rmeth))) {
+            printf("  FAIL Test 4b self inspect/base: %s\n", rerr);
+            fails++;
+        } else {
+            uint64_t ldb_rva = (uint64_t)(uintptr_t)g_fake_locale_db - rbase;
+            uint8_t *holder = (uint8_t *)calloc(1, 2048);
+            uint8_t *sb1 = (uint8_t *)calloc(1, 64);
+            uint8_t *sb1_bad = (uint8_t *)calloc(1, 64);
+            uint8_t *sb2 = (uint8_t *)calloc(1, 64);
+            uint8_t *sb2_bad = (uint8_t *)calloc(1, 64);
+            uint8_t *sb3 = (uint8_t *)calloc(1, 64);
+            if (!holder || !sb1 || !sb1_bad || !sb2 || !sb2_bad || !sb3) {
+                printf("  FAIL Test 4b OOM\n");
+                fails++;
+            } else {
+                setup_b1_table(sb1, 7, 6);
+                setup_b1_table(sb1_bad, 3, 6);
+                setup_b2_table(sb2, true);
+                setup_b2_table(sb2_bad, false);
+                setup_b3_table(sb3);
+                memset(g_fake_locale_db, 0, sizeof(g_fake_locale_db));
+                write_u64(g_fake_locale_db + 0x58, (uint64_t)(uintptr_t)holder);
+                setup_desc_array(holder + 0x98,  (uint64_t)(uintptr_t)sb1,     (uint64_t)(uintptr_t)sb2,     (uint64_t)(uintptr_t)sb3, 0xCAFEBABEu);
+                setup_desc_array(holder + 0x180, (uint64_t)(uintptr_t)sb1_bad, (uint64_t)(uintptr_t)sb2_bad, (uint64_t)(uintptr_t)sb3, 0);
+
+                cnwow_retail_direct_t d1, d2, d_bad_uuid, d_bad_rva;
+                int p1 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &d1);
+                int p2 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &d2);
+
+                /* Negative: mismatched UUID & out-of-__DATA RVA must fail closed with capture_gap=1 & 0 writes */
+                write_u32(sb1 + 60, 6);
+                cnwow_binary_info_t bad_uuid_bin = rbin;
+                snprintf(bad_uuid_bin.uuid_str, sizeof(bad_uuid_bin.uuid_str), "00112233-4455-6677-8899-AABBCCDDEEFF");
+                int p_uuid = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &bad_uuid_bin, ldb_rva, 11, &d_bad_uuid);
+                int p_rva  = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, rbin.text_sect_rva, 11, &d_bad_rva);
+
+                printf("[Test 4b RetailDirect] p1=%d(m=%d at=%d %lluus %lluB) p2=%d(at=%d) bad_u=%d bad_r=%d sb1_bad=%u\n",
+                       p1, d1.matched, d1.already_target, (unsigned long long)d1.elapsed_us, (unsigned long long)d1.bytes_read,
+                       p2, d2.already_target, d_bad_uuid.capture_gap ? 1 : 0, d_bad_rva.capture_gap ? 1 : 0,
+                       read_u32(sb1_bad + 28));
+                if (p1 != 1 || d1.matched != 1 || d1.patched != 1 || d1.already_target != 0 || d1.capture_gap || d1.conflict ||
+                    p2 != 0 || d2.matched != 1 || d2.patched != 0 || d2.already_target != 1 || d2.capture_gap ||
+                    p_uuid != 0 || !d_bad_uuid.capture_gap ||
+                    p_rva != 0 || !d_bad_rva.capture_gap ||
+                    read_u32(sb1 + 60) != 6u || read_u32(sb1_bad + 28) != 6u) {
+                    printf("  FAIL Test 4b live direct g_LocaleDB patch!\n");
+                    fails++;
+                }
+            }
+            free(holder); free(sb1); free(sb1_bad); free(sb2); free(sb2_bad); free(sb3);
         }
     }
 
@@ -1626,12 +1340,11 @@ int main(int argc, char **argv) {
                             }
                         }
 
-                        cnwow_retail_scan_t rstats_stale;
-                        int rp_stale = cnwow_patch_retail_locale_ex(getpid(), 1ULL, 11, &rstats_stale);
-                        uint64_t dummy_center = self_base;
-                        int rpn_stale = cnwow_patch_retail_locale_near_ex(getpid(), 1ULL, 11, &dummy_center, 1, 0x10000ULL, &rstats_stale);
-                        if (rp_stale != 0 || rpn_stale != 0 || rstats_stale.patched != 0) {
-                            printf("  FAIL Test 5g stale start_time_us retail patch must not scan/write!\n");
+                        cnwow_retail_direct_t rstats_stale;
+                        uint64_t ldb_rva_stale = (uint64_t)(uintptr_t)g_fake_locale_db - self_base;
+                        int rp_stale = cnwow_patch_retail_locale_direct_ex(getpid(), 1ULL, &self_bin, ldb_rva_stale, 11, &rstats_stale);
+                        if (rp_stale != 0 || rstats_stale.patched != 0 || !rstats_stale.capture_gap) {
+                            printf("  FAIL Test 5g stale start_time_us retail direct patch must fail closed!\n");
                             fails++;
                         }
                         printf("[Test 5g Identity+Start] uuid_mismatch_writes=%llu stale_writes=%llu (exp 0) 02b_live_attach=%s\n",
@@ -3447,6 +3160,20 @@ int main(int argc, char **argv) {
                 !cal.locale_db_found || cal.locale_db_rva != LOCALE_DB_RVA) {
                 printf("  FAIL Test 7b-1 parallel single-pass calibration!\n");
                 fails++;
+            }
+
+            /* 7d: On-demand g_LocaleDB resolver (sidecar self-heal without overrideArchive) */
+            {
+                cnwow_binary_info_t loc_only_bin = vm.bin;
+                loc_only_bin.has_override_str = false;
+                uint64_t got_ldb = 0ULL, got_us = 0ULL;
+                bool ok7d = cnwow_resolve_locale_db_rva_with_reader(mock_cal_vm_read, &vm, vm.base, &loc_only_bin, &got_ldb, &got_us);
+                printf("[Test 7d ResolveLDB]   ok=%d rva=0x%llX (%lluus)\n",
+                       ok7d ? 1 : 0, (unsigned long long)got_ldb, (unsigned long long)got_us);
+                if (!ok7d || got_ldb != LOCALE_DB_RVA) {
+                    printf("  FAIL Test 7d on-demand g_LocaleDB resolver!\n");
+                    fails++;
+                }
             }
 
             /* 7b-2: Duplicate DB2Meta_Locale -> locale_db fails closed (=0) WITHOUT breaking overrideArchive! */

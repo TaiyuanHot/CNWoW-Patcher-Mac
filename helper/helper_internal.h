@@ -36,15 +36,12 @@
 #define PIN_WINDOW_MS              3500
 #define PATCH_GUARD_MS             20000    /* 20s conservative post-startup login/hotfix guard, then release handle */
 #define RETAIL_TARGET_EXP          11       /* 12.0 Midnight (expansion index 11) */
-#define RETAIL_ACTIVE_S            120
-#define RETAIL_EXPECTED_PARSED     2        /* Retail 12.1.7+ allocates up to 2 parsed runtime copies */
-#define RETAIL_FAST_WINDOW_MS      10000ULL /* Unpatched critical window: 150ms cadence */
-#define RETAIL_NEAR_T2_WINDOW_MS   6000ULL  /* Focused +/-16MB burst window after t2 (raw) appears */
-#define RETAIL_NEAR_T2_INTERVAL_MS 15ULL    /* Post-scan gap between focused +/-16MB NEON scans */
-#define RETAIL_FULL_FALLBACK_MS    150ULL   /* Full-heap fallback interval during near-t2 burst */
-#define RETAIL_COMPLETION_FAST_MS  12000ULL /* Waiting for 2nd parsed copy: 250ms post-scan cadence */
-#define RETAIL_COMPLETION_LIMIT_MS 25000ULL /* Hard cap after 1st parsed copy (single-copy builds & slow cold boots) */
-#define RETAIL_CONFIRM_DELAY_MS    1500ULL  /* Post-full-match confirmation delay */
+#define RETAIL_ACTIVE_S            120      /* Max startup wait for g_LocaleDB to populate */
+#define RETAIL_FAST_WINDOW_MS      15000ULL /* Startup critical window: 40ms cadence (~18 us/check = ~0.04% CPU) */
+#define RETAIL_FAST_INTERVAL_MS    40ULL
+#define RETAIL_SLOW_INTERVAL_MS    250ULL   /* Slow cold-boot interval (15s..120s) */
+#define RETAIL_CONFIRM_DELAY_MS    1500ULL  /* Post-patch stability confirmation delay */
+#define RETAIL_STABILITY_LIMIT_MS  15000ULL /* Hard cap on stability re-arms after first direct match */
 
 typedef enum {
     REGION_UNKNOWN     = 0,
@@ -209,26 +206,20 @@ typedef struct {
     bool region_perm_denied;    /* Config.wtf unreadable due to EPERM/EACCES (macOS TCC on external/protected dir) */
     bool unsupported_flavor_skipped; /* flavor not in supported allowlist (Retail / Forever only) */
     bool path_unknown_boot;     /* pre-existing candidate seen at boot with transient proc_pidpath failure */
-    /* Retail locale patching (CN servers only, fixed target 12.0 Midnight) */
+    /* Retail locale patching (CN Retail only, pure g_LocaleDB direct pointer engine) */
+    cnwow_binary_info_t retail_bin;
+    uint64_t retail_locale_db_rva;
+    bool retail_anchor_attempted;
+    bool retail_anchor_failed;
     uint64_t launch_ms;
     uint64_t last_retail_scan_ms;
-    uint64_t last_retail_scan_end_ms;
-    uint64_t last_retail_full_scan_ms;
-    uint64_t last_retail_near_scan_end_ms;
-    uint64_t retail_t2_first_ms;
-    uint64_t retail_t2_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
-    int retail_t2_count;
-    uint64_t retail_first_parsed_ms;
-    uint64_t retail_last_write_ms;
-    uint64_t parsed_confirm_at_ms;
-    int retail_parsed_peak;     /* max stats.parsed_matched observed so far */
-    bool retail_raw_seen;       /* true once read-only raw common_data beacon matched */
-    bool retail_patched;        /* true once parsed runtime map matched & written cleanly */
-    bool retail_confirmed;      /* true ONLY once confirmation pass or verified single-copy completion confirms stability */
-    bool retail_single_verified;/* true once 1-copy build stayed clean >= RETAIL_CONFIRM_DELAY_MS after last write */
-    bool retail_unverified;     /* true if final confirmation/completion lacked stability evidence */
-    bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
-    bool retail_done;           /* true after final confirmation pass -> stop all scanning */
+    uint64_t retail_first_match_ms;
+    uint64_t retail_confirm_at_ms;
+    bool retail_patched;        /* true once g_LocaleDB runtime map matched & written cleanly */
+    bool retail_confirmed;      /* true ONLY once +1.5s stability check confirms all entries == target */
+    bool retail_unverified;     /* true if stability cap reached without clean confirmation */
+    bool retail_write_failed;   /* true if mach_vm_write failed or content conflict occurred */
+    bool retail_done;           /* true after final confirmation or terminal failure */
     bool retail_gave_up;
     rv_coverage_state_t retail_coverage;
     rv_stability_state_t retail_stability;
@@ -310,19 +301,16 @@ typedef struct {
 } watch_ops_t;
 
 typedef enum {
-    RETAIL_PLAN_WAIT = 0,         /* Not due yet */
-    RETAIL_PLAN_SCAN_INITIAL = 1, /* Full-heap scan for parsed runtime copies (0 or < expected) */
-    RETAIL_PLAN_SCAN_CONFIRM = 2, /* >= expected parsed copies seen; running post-delay stability check */
-    RETAIL_PLAN_GIVE_UP = 3,      /* 2-min window expired without seeing any parsed copy */
-    RETAIL_PLAN_DONE_SINGLE = 4,  /* >= 1 parsed copy patched; post-first-parsed cap reached cleanly */
-    RETAIL_PLAN_SCAN_NEAR_T2 = 5, /* High-frequency +/-16MB focused scan around matched t2 raw copies */
+    RETAIL_PLAN_WAIT           = 0, /* Not due yet */
+    RETAIL_PLAN_RESOLVE_ANCHOR = 1, /* One-time ~20ms on-demand g_LocaleDB anchor self-heal if sidecar lacked it */
+    RETAIL_PLAN_PATCH          = 2, /* Direct g_LocaleDB bounded BFS walk + surgical 4-byte write */
+    RETAIL_PLAN_CONFIRM        = 3, /* Post-1.5s stability verification pass via g_LocaleDB */
+    RETAIL_PLAN_GIVE_UP        = 4, /* 2-min window expired without g_LocaleDB populating a parsed table */
 } retail_plan_t;
 
 typedef enum {
     RETAIL_EVT_NONE = 0,
-    RETAIL_EVT_RAW_ONLY,
-    RETAIL_EVT_FIRST_PARSED,
-    RETAIL_EVT_EXTRA_PARSED,
+    RETAIL_EVT_PATCHED,
     RETAIL_EVT_CONFIRM_REARMED,
     RETAIL_EVT_CONFIRM_DONE,
     RETAIL_EVT_CONFIRM_UNVERIFIED,
@@ -332,10 +320,8 @@ typedef enum {
 typedef struct {
     bool (*verify_instance)(pid_t pid, uint64_t expected_start_us);
     bool (*verify_bin_id)(pid_t pid, uint64_t expected_start_us);
-    int (*patch_full)(pid_t pid, uint64_t expected_start_us, int target_expansion, cnwow_retail_scan_t *out_stats);
-    int (*patch_near)(pid_t pid, uint64_t expected_start_us, int target_expansion,
-                      const uint64_t *centers, int center_count, uint64_t radius,
-                      cnwow_retail_scan_t *out_stats);
+    int (*patch_direct)(pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+                        uint64_t locale_db_rva, int target_expansion, cnwow_retail_direct_t *out);
 } retail_patch_ops_t;
 
 /* ---- Shared State Owned by helper/cnwow_helper.c ---- */
@@ -537,19 +523,15 @@ void rv_hit_set_init(rv_hit_set_t *s, uint64_t generation);
 void rv_hit_set_add(rv_hit_set_t *s, uint64_t val_addr, uint64_t desc_addr, uint32_t cur_val);
 void rv_compare_sets(const rv_hit_set_t *ref, const rv_hit_set_t *cand, rv_diff_result_t *out);
 void rv_evaluate_contract(const rv_contract_input_t *in, rv_contract_output_t *out);
-bool retail_in_t2_burst(const tracked_proc_t *p, uint64_t now_ms);
-int retail_stats_parsed_patched(const cnwow_retail_scan_t *stats);
 retail_plan_t retail_plan_next(
     const tracked_proc_t *p,
     uint64_t now_ms,
-    bool *out_urgent,
-    bool *out_near_t2
+    bool *out_urgent
 );
-bool retail_finish_single_copy(tracked_proc_t *p, bool *out_broadcast);
-retail_evt_t retail_apply_scan_result(
+retail_evt_t retail_apply_direct_result(
     tracked_proc_t *p,
     retail_plan_t plan,
-    const cnwow_retail_scan_t *stats,
+    const cnwow_retail_direct_t *res,
     uint64_t done_ms,
     bool *out_broadcast
 );
@@ -591,16 +573,15 @@ bool real_spawn_uncensor_worker(pid_t pid, uint64_t start_time_us, cnwow_flavor_
 bool retail_execute_todo_item(
     pid_t pid,
     uint64_t expected_start_us,
-    retail_plan_t plan,
-    const uint64_t *t2_addrs,
-    int t2_count,
+    const cnwow_binary_info_t *bin,
+    uint64_t locale_db_rva,
     const retail_patch_ops_t *ops,
-    cnwow_retail_scan_t *out_stats
+    cnwow_retail_direct_t *out
 );
 void retail_format_give_up_log(
     pid_t pid,
-    bool raw_seen,
-    bool parsed_write_failed,
+    bool anchor_failed,
+    bool write_failed,
     char *buf,
     size_t cap
 );

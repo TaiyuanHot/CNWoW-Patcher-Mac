@@ -22,26 +22,26 @@ HELPER_SRCS=(
     "$ROOT/helper/proc_watcher.c"
 )
 
-echo "=== [1/5] Core C tests (Release + ASan/UBSan) ==="
-clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
+echo "=== [1/5] Core C tests (Release + ASan/UBSan + TSan) ==="
+clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -pthread \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core"
 "$TMP/test_core"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
+    -Wall -Wextra -Werror -pthread \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core_asan"
 "$TMP/test_core_asan"
 
-echo ""
-echo "=== [2/5] Retail write_failed & probe pin_tracker unit tests (ASan/UBSan) ==="
-clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror -Wno-unused-function \
-    "$ROOT/core/proc_macho.c" "$ROOT/tests/test_retail_wfail.c" \
-    -o "$TMP/test_retail_wfail"
-"$TMP/test_retail_wfail"
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror -pthread \
+    "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
+    -o "$TMP/test_core_tsan"
+"$TMP/test_core_tsan"
 
+echo ""
+echo "=== [2/5] Probe pin_tracker unit tests (ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_probe.c" \
@@ -208,14 +208,19 @@ if [ -n "$BAD_PIN" ]; then
     exit 1
 fi
 
-# 4. Layer 1c (retail_locale.c): zero dependency on arm64_calibrate.c or uncensor_pin.c, and no mach_vm_remap
-BAD_RET="$(LC_ALL=C comm -12 "$MOD_OBJ/retail_locale.undef" "$MOD_OBJ/cal_pin.def")"
-BAD_RET_RM="$(grep -E '^_(mach_vm_remap|vm_remap)$' "$MOD_OBJ/retail_locale.undef" || true)"
-if [ -n "$BAD_RET" ] || [ -n "$BAD_RET_RM" ]; then
-    echo "FAIL: core/retail_locale.c violated isolation contract: $BAD_RET $BAD_RET_RM" >&2
+# 4. Layer 1c (retail_locale.c): pure g_LocaleDB direct engine — zero dependency on arm64_calibrate.c or
+#    uncensor_pin.c, zero NEON/pthread includes, and ZERO mach_vm_remap / mach_vm_region heap-scan symbols!
+if grep -qE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(arm_neon|pthread|sys/mman)\.h>' "$ROOT/core/retail_locale.c"; then
+    echo "FAIL: core/retail_locale.c must not include <arm_neon.h>, <pthread.h>, or <sys/mman.h>!" >&2
     exit 1
 fi
-echo "  [OK] core 4-module boundary gate: -Wshadow, 0 exported globals, read-only arm64_calibrate, strict DAG"
+BAD_RET="$(LC_ALL=C comm -12 "$MOD_OBJ/retail_locale.undef" "$MOD_OBJ/cal_pin.def")"
+BAD_RET_RM="$(grep -E '^_(mach_vm_remap|vm_remap|mach_vm_region|vm_region|mach_vm_region_recurse|vm_region_64)$' "$MOD_OBJ/retail_locale.undef" || true)"
+if [ -n "$BAD_RET" ] || [ -n "$BAD_RET_RM" ]; then
+    echo "FAIL: core/retail_locale.c violated pure g_LocaleDB isolation contract: $BAD_RET $BAD_RET_RM" >&2
+    exit 1
+fi
+echo "  [OK] core 4-module boundary gate: -Wshadow, 0 exported globals, read-only arm64_calibrate, pure g_LocaleDB retail_locale (0 heap-scan/NEON/remap), strict DAG"
 
 # Helper 6-module boundary & result_verifier purity gate
 HMOD_OBJ="$TMP/hmod_obj"

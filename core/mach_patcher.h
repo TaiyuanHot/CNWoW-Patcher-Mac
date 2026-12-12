@@ -286,6 +286,24 @@ bool cnwow_auto_calibrate(
     cnwow_calibration_t *out
 );
 
+/* Strictly read-only on-demand Retail g_LocaleDB singleton resolver (4-thread parallel, ~20ms).
+ * Used to self-heal offsets_v3.tsv when upgrading from v2.4.7 without forcing a full recalibration. */
+bool cnwow_resolve_locale_db_rva_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t *out_locale_db_rva,
+    uint64_t *out_elapsed_us
+);
+bool cnwow_resolve_locale_db_rva(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t *out_locale_db_rva,
+    uint64_t *out_elapsed_us
+);
+
 /* Statically prove that an ARM64 instruction block unconditionally reaches a hardware trap
  * (BRK / UDF) with zero branches or RET instructions before the trap (cannot return to caller). */
 bool cnwow_insn_block_is_noreturn_trap(const uint32_t *insns, int n);
@@ -399,55 +417,13 @@ bool cnwow_pin_uncensor(
     cnwow_pin_report_t *report
 );
 
-/* Retail (_retail_) loading screen fix: ClientDisplayExpansion (6 -> target, default 11).
- * raw_matched counts read-only raw common_data beacons (never mutated); parsed_matched counts runtime
- * parsed map entries that are directly read by the UI. raw_addrs records up to 4 matched raw beacon
- * addresses so callers can run high-frequency +/-16MB focused scans to catch short-lived runtime tables. */
-#define CNWOW_RETAIL_MAX_RAW_ADDRS 4
-#define CNWOW_RETAIL_NEAR_RADIUS   (16ULL * 1024ULL * 1024ULL)
-
-typedef struct {
-    int patched;
-    int raw_patched;       /* always 0: raw common_data buffers are read-only beacons */
-    int parsed_patched;
-    int raw_matched;
-    int parsed_matched;
-    int write_failed;
-    int parsed_write_failed;
-    int raw_addr_count;
-    uint64_t raw_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
-} cnwow_retail_scan_t;
-
-int cnwow_patch_retail_locale_ex(
-    pid_t pid,
-    uint64_t expected_start_us, /* 0 = skip start-time check; >0 = enforce live p_starttime match */
-    int target_expansion,
-    cnwow_retail_scan_t *out_stats
-);
-int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats);
-int cnwow_patch_retail_locale_near_ex(
-    pid_t pid,
-    uint64_t expected_start_us, /* 0 = skip start-time check; >0 = enforce live p_starttime match */
-    int target_expansion,
-    const uint64_t *centers,
-    int center_count,
-    uint64_t radius,
-    cnwow_retail_scan_t *out_stats
-);
-int cnwow_patch_retail_locale_near(
-    pid_t pid,
-    int target_expansion,
-    const uint64_t *centers,
-    int center_count,
-    uint64_t radius,
-    cnwow_retail_scan_t *out_stats
-);
-
-/* Retail (_retail_) g_LocaleDB strictly read-only bounded BFS walker (R13-hardened):
- * Walks pointer chains from g_LocaleDB (depth <= max_depth, visited <= max_nodes), validates
- * 3x0x28 common_data hash-table descriptors, and reports capacity overflow / truncation / gaps /
- * same-address conflicts separately without ever mutating target memory. */
+/* Retail (_retail_) loading screen fix: pure macOS-native g_LocaleDB direct pointer engine.
+ * Walks bounded pointer chain from g_LocaleDB (depth=1, budget=64, ~18 KB / ~18 us), verifies the
+ * exact 3x0x28 common_data hash-table descriptors, and surgically writes ClientDisplayExpansion
+ * (key 6 -> target_expansion, default 11 = 12.0 Midnight). Zero full-heap scanning, zero NEON. */
 #define CNWOW_RETAIL_BFS_MAX_HITS 64
+#define CNWOW_RETAIL_BFS_DEPTH    1
+#define CNWOW_RETAIL_BFS_BUDGET   64
 
 typedef struct {
     uint64_t val_addr;
@@ -472,6 +448,19 @@ typedef struct {
     uint64_t elapsed_us;
 } cnwow_retail_bfs_result_t;
 
+typedef struct {
+    int matched;                /* verified key-6 ClientDisplayExpansion entries found under g_LocaleDB */
+    int patched;                /* entries mutated from old != target -> target */
+    int already_target;         /* entries already == target (clean confirmation) */
+    int write_failed;           /* entries where mach_vm_write failed */
+    bool capture_gap;           /* task/base/identity/root g_LocaleDB unreadable */
+    bool truncated;             /* BFS budget or 64-hit cap hit */
+    bool conflict;              /* same val_addr seen with differing desc/val */
+    uint64_t nodes_visited;
+    uint64_t bytes_read;
+    uint64_t elapsed_us;
+} cnwow_retail_direct_t;
+
 void cnwow_retail_bfs_walk_with_reader(
     cnwow_vm_read_fn_t read_fn,
     void *read_ctx,
@@ -489,6 +478,15 @@ bool cnwow_retail_bfs_scan_task(
     int max_depth,
     int max_nodes,
     cnwow_retail_bfs_result_t *out
+);
+
+int cnwow_patch_retail_locale_direct_ex(
+    pid_t pid,
+    uint64_t expected_start_us, /* 0 = skip start-time check; >0 = enforce live p_starttime match */
+    const cnwow_binary_info_t *bin,
+    uint64_t locale_db_rva,
+    int target_expansion,
+    cnwow_retail_direct_t *out
 );
 
 #ifdef __cplusplus

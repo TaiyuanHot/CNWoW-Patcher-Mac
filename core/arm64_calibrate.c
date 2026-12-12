@@ -148,6 +148,7 @@ typedef struct {
     const uint32_t *insns;
     size_t n_insns;
     uint64_t text_sect_rva;
+    bool has_ov_target;
     uint64_t ov_page;
     uint32_t ov_poff;
     bool has_loc_target;
@@ -196,7 +197,7 @@ static void *cal_text_scan_worker_fn(void *arg) {
             uint64_t pc_rva = p->text_sect_rva + (uint64_t)i * 4ULL;
             if (!decode_adrp(insn, pc_rva, &rd, &page)) continue;
 
-            bool match_ov = (page == p->ov_page);
+            bool match_ov = (p->has_ov_target && page == p->ov_page);
             bool match_loc = (p->has_loc_target && page == p->loc_page);
             if (!match_ov && !match_loc) continue;
 
@@ -409,13 +410,13 @@ static int scan_text_refs_with_reader(
     if (out_read_us) *out_read_us = 0ULL;
     if (out_scan_us) *out_scan_us = 0ULL;
     if (out_scan_threads) *out_scan_threads = 1u;
-    if (!read_fn || !bin || !bin->valid || !bin->has_override_str) return 0;
+    if (!read_fn || !bin || !bin->valid || (!bin->has_override_str && opt_db2_meta_rva == 0ULL)) return 0;
     if (UINT64_MAX - bin->text_sect_rva < bin->text_sect_size) {
         if (out_failed_pages) *out_failed_pages = 1;
         return 0;
     }
 
-    uint64_t target_rva = bin->override_str_rva;
+    uint64_t target_rva = bin->has_override_str ? bin->override_str_rva : 0ULL;
     uint64_t target_page = target_rva & ~0xFFFULL;
     uint32_t target_poff = (uint32_t)(target_rva & 0xFFFULL);
     const size_t CHUNK_BYTES = 4u * 1024u * 1024u;
@@ -468,6 +469,7 @@ static int scan_text_refs_with_reader(
         pool.insns = (const uint32_t *)full_buf;
         pool.n_insns = (size_t)(bin->text_sect_size / 4ULL);
         pool.text_sect_rva = bin->text_sect_rva;
+        pool.has_ov_target = (bin->has_override_str && out_refs != NULL && max_refs > 0);
         pool.ov_page = target_page;
         pool.ov_poff = target_poff;
         pool.has_loc_target = (opt_db2_meta_rva != 0ULL);
@@ -607,6 +609,7 @@ static int scan_text_refs_with_reader(
         for (size_t i = 0; i < n_limit; i++) {
             uint32_t insn = insns[i];
             if (insn == 0xd65f03c0u) ret_cnt++;
+            if (!bin->has_override_str || !out_refs || max_refs <= 0) continue;
 
             int rd = 0;
             uint64_t page = 0;
@@ -2889,4 +2892,66 @@ bool cnwow_auto_calibrate(
     uint64_t cvar_slot_addr = cnwow_resolve_cvar_slot_addr(base, bin, out->cvar_ptr_rva);
     out->cur_cvar_val = cnwow_int_read_cvar_int_value_at_slot(task, cvar_slot_addr);
     return true;
+}
+
+bool cnwow_resolve_locale_db_rva_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t *out_locale_db_rva,
+    uint64_t *out_elapsed_us
+) {
+    if (out_locale_db_rva) *out_locale_db_rva = 0ULL;
+    if (out_elapsed_us) *out_elapsed_us = 0ULL;
+    if (!read_fn || !bin || !bin->valid || !bin->has_locale_str) return false;
+
+    uint64_t t0 = cal_monotonic_us();
+    uint64_t db2_meta_rva = find_db2_meta_locale_rva_with_reader(read_fn, read_ctx, base, bin);
+    if (db2_meta_rva == 0ULL) {
+        if (out_elapsed_us) *out_elapsed_us = cal_monotonic_us() - t0;
+        return false;
+    }
+
+    uint64_t resolved = 0ULL;
+    uint32_t failed_pages = 0;
+    (void)scan_text_refs_with_reader(
+        read_fn, read_ctx, base, bin, db2_meta_rva,
+        NULL, 0, NULL, NULL, &failed_pages, &resolved, NULL, NULL, NULL);
+    uint64_t t1 = cal_monotonic_us();
+    if (out_elapsed_us) *out_elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+
+    if (failed_pages != 0 || resolved == 0ULL) return false;
+    if (out_locale_db_rva) *out_locale_db_rva = resolved;
+    return true;
+}
+
+bool cnwow_resolve_locale_db_rva(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t *out_locale_db_rva,
+    uint64_t *out_elapsed_us
+) {
+    if (out_locale_db_rva) *out_locale_db_rva = 0ULL;
+    if (out_elapsed_us) *out_elapsed_us = 0ULL;
+    if (task == MACH_PORT_NULL || base == 0 || !bin || !bin->valid || !bin->uuid_str[0]) return false;
+
+    cnwow_binary_info_t live_bin;
+    char id_err[192] = {0};
+    if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, !bin->has_locale_str, &live_bin, id_err, sizeof(id_err)) ||
+        !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+        return false;
+    }
+    cnwow_binary_info_t use_bin = *bin;
+    if (!use_bin.has_locale_str && live_bin.has_locale_str) {
+        use_bin.has_locale_str = true;
+        use_bin.locale_str_rva = live_bin.locale_str_rva;
+    }
+    if (use_bin.data_const_sect_size == 0 && live_bin.data_const_sect_size > 0) {
+        use_bin.data_const_sect_rva = live_bin.data_const_sect_rva;
+        use_bin.data_const_sect_size = live_bin.data_const_sect_size;
+    }
+    return cnwow_resolve_locale_db_rva_with_reader(
+        task_vm_read_adapter, &task, base, &use_bin, out_locale_db_rva, out_elapsed_us);
 }

@@ -399,9 +399,10 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     if (rep->ok) {
         const char *mode_str = rep->used_remap ? "共享内存直写" : "内核直写";
         if (rep->cvar_val_after == 0) {
-            emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+            emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
                      cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
                      (unsigned long long)rep->saw_nonzero_cnt,
+                     (unsigned long long)rep->cvar_vm_reads,
                      (unsigned long long)rep->elapsed_ms,
                      (unsigned long long)ctx->rva);
         } else if (rep->cvar_val_after > 0) {
@@ -685,6 +686,7 @@ void run_uncensor_target_with_ops(
                         g_procs[i].bin_id_state == BIN_ID_VERIFIED &&
                         !g_procs[i].session_revoked &&
                         g_uncensor_enabled) {
+                        g_procs[i].retail_bin = bin;
                         wake_retail = true;
                     }
                 }
@@ -714,20 +716,33 @@ void run_uncensor_target_with_ops(
         return;
     }
 
-    /* Binary identity confirmed: release Retail loading screen thread immediately in parallel,
-     * independent of whether pin_target succeeds or fails. */
-    set_tracked_bin_id_state(pid, start_time_us, BIN_ID_VERIFIED);
-
+    /* Populate verified Retail binary + cached g_LocaleDB anchor BEFORE releasing BIN_ID_VERIFIED */
     uint64_t inst_id = 0, sess_gen = 0;
     pthread_mutex_lock(&g_lock);
+    uint64_t cached_locale_db_rva = 0ULL;
+    if (flavor == CNWOW_FLAVOR_RETAIL) {
+        sidecar_offset_entry_t sc;
+        if (lookup_sidecar_for_main_locked(bin.uuid_str, rva, cvar_ptr_rva, &sc) == SIDECAR_MATCH_VALID &&
+            sc.locale_db_rva != 0ULL) {
+            cached_locale_db_rva = sc.locale_db_rva;
+        }
+    }
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
             inst_id = g_procs[i].instance_id;
             sess_gen = g_procs[i].session_gen;
+            if (flavor == CNWOW_FLAVOR_RETAIL) {
+                g_procs[i].retail_bin = bin;
+                g_procs[i].retail_locale_db_rva = cached_locale_db_rva;
+            }
             break;
         }
     }
     pthread_mutex_unlock(&g_lock);
+
+    /* Binary identity confirmed: release Retail loading screen thread immediately in parallel,
+     * independent of whether pin_target succeeds or fails. */
+    set_tracked_bin_id_state(pid, start_time_us, BIN_ID_VERIFIED);
 
     phase1_ctx_t pctx = { pid, start_time_us, inst_id, sess_gen, flavor, rva };
     cnwow_pin_report_t rep;
@@ -799,63 +814,115 @@ bool real_spawn_uncensor_worker(pid_t pid, uint64_t start_time_us, cnwow_flavor_
 static const retail_patch_ops_t k_real_retail_ops = {
     .verify_instance = cnwow_verify_proc_start_us,
     .verify_bin_id   = is_tracked_bin_id_verified,
-    .patch_full      = cnwow_patch_retail_locale_ex,
-    .patch_near      = cnwow_patch_retail_locale_near_ex,
+    .patch_direct    = cnwow_patch_retail_locale_direct_ex,
 };
 
 /*
  * Confirm live (pid, expected_start_us) AND shared binary-identity state (BIN_ID_VERIFIED) BEFORE
- * performing any Retail memory scan/patch. Returns false with zero patch callbacks if the process
- * exited, PID was reused, or binary identity is still pending / was rejected.
+ * performing any Retail g_LocaleDB direct read/patch. Returns false with zero patch callbacks if
+ * the process exited, PID was reused, or binary identity is still pending / was rejected.
  */
 bool retail_execute_todo_item(
     pid_t pid,
     uint64_t expected_start_us,
-    retail_plan_t plan,
-    const uint64_t *t2_addrs,
-    int t2_count,
+    const cnwow_binary_info_t *bin,
+    uint64_t locale_db_rva,
     const retail_patch_ops_t *ops,
-    cnwow_retail_scan_t *out_stats
+    cnwow_retail_direct_t *out
 ) {
-    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-    if (!ops || !ops->verify_instance || !ops->verify_bin_id || expected_start_us == 0) return false;
+    if (out) memset(out, 0, sizeof(*out));
+    if (!ops || !ops->verify_instance || !ops->verify_bin_id || !ops->patch_direct ||
+        expected_start_us == 0 || !bin || !bin->valid || locale_db_rva == 0ULL) {
+        return false;
+    }
     if (!ops->verify_instance(pid, expected_start_us)) return false;
     if (!ops->verify_bin_id(pid, expected_start_us)) return false;
 
-    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
-        if (!ops->patch_near) return false;
-        ops->patch_near(pid, expected_start_us, RETAIL_TARGET_EXP,
-                        t2_addrs, t2_count, CNWOW_RETAIL_NEAR_RADIUS, out_stats);
-    } else {
-        if (!ops->patch_full) return false;
-        ops->patch_full(pid, expected_start_us, RETAIL_TARGET_EXP, out_stats);
-    }
+    ops->patch_direct(pid, expected_start_us, bin, locale_db_rva, RETAIL_TARGET_EXP, out);
     return true;
+}
+
+static bool resolve_retail_anchor_live(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t *out_rva,
+    uint64_t *out_elapsed_us
+) {
+    if (out_rva) *out_rva = 0ULL;
+    if (out_elapsed_us) *out_elapsed_us = 0ULL;
+    if (!bin || !bin->valid || expected_start_us == 0 || !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        return false;
+    }
+    mach_port_t task = MACH_PORT_NULL;
+    if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return false;
+    if (!cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        return false;
+    }
+
+    uint64_t base = 0;
+    char m[32] = {0};
+    uint64_t deadline = helper_monotonic_ms() + 10000ULL;
+    while (helper_is_running() && helper_monotonic_ms() < deadline) {
+        if (cnwow_get_main_base(task, &base, m, sizeof(m)) && base != 0) break;
+        usleep(1000);
+    }
+    if (base == 0) {
+        mach_port_deallocate(mach_task_self(), task);
+        return false;
+    }
+
+    /* Wait for 4-page __text decryption sentinel (2ms cadence) before 4-thread resolve */
+    bool dec_ready = false;
+    while (helper_is_running() && helper_monotonic_ms() < deadline) {
+        uint32_t srets = 0;
+        if (cnwow_is_text_decrypted_sentinel(task, base, bin, &srets)) {
+            dec_ready = true;
+            break;
+        }
+        if ((kill(pid, 0) != 0 && errno == ESRCH) || !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+            break;
+        }
+        usleep(2000);
+    }
+
+    bool ok = false;
+    if (dec_ready) {
+        for (int attempt = 0; attempt < 3 && helper_is_running(); attempt++) {
+            if (attempt > 0) {
+                usleep(100000);
+                if (!cnwow_verify_proc_start_us(pid, expected_start_us)) break;
+            }
+            if (cnwow_resolve_locale_db_rva(task, base, bin, out_rva, out_elapsed_us)) {
+                ok = true;
+                break;
+            }
+        }
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return ok;
 }
 
 void retail_format_give_up_log(
     pid_t pid,
-    bool raw_seen,
-    bool parsed_write_failed,
+    bool anchor_failed,
+    bool write_failed,
     char *buf,
     size_t cap
 ) {
     if (!buf || cap == 0) return;
-    if (parsed_write_failed && raw_seen) {
+    if (anchor_failed) {
         snprintf(buf, cap,
-                 "正式服载入界面 (PID %d): 2分钟内未完成运行时解析表写入（曾检测到原始信标且运行时表写入失败），已停止扫描",
+                 "正式服载入界面 (PID %d): 未定位到 g_LocaleDB 静态锚点（反和谐不受影响），已停止监听",
                  pid);
-    } else if (parsed_write_failed) {
+    } else if (write_failed) {
         snprintf(buf, cap,
-                 "正式服载入界面 (PID %d): 2分钟内运行时解析表写入失败且未能恢复，已停止扫描",
-                 pid);
-    } else if (raw_seen) {
-        snprintf(buf, cap,
-                 "正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（曾检测到原始信标），已停止扫描",
+                 "正式服载入界面 (PID %d): g_LocaleDB 运行时表写入失败且未能恢复，已停止监听",
                  pid);
     } else {
         snprintf(buf, cap,
-                 "正式服载入界面 (PID %d): 2分钟内未匹配到 DB2 特征（反和谐不受影响），已停止扫描",
+                 "正式服载入界面 (PID %d): 2分钟内 g_LocaleDB 未出现运行时解析表（反和谐不受影响），已停止监听",
                  pid);
     }
 }
@@ -868,26 +935,17 @@ void *retail_thread(void *arg) {
         uint64_t todo_start[MAX_PROCS];
         uint64_t todo_inst_id[MAX_PROCS];
         uint64_t todo_session_gen[MAX_PROCS];
+        cnwow_binary_info_t todo_bin[MAX_PROCS];
+        uint64_t todo_locale_rva[MAX_PROCS];
         retail_plan_t todo_plan[MAX_PROCS];
-        uint64_t todo_t2_addrs[MAX_PROCS][CNWOW_RETAIL_MAX_RAW_ADDRS];
-        int todo_t2_count[MAX_PROCS];
         int ntodo = 0;
 
         pid_t gave_up_pids[MAX_PROCS];
-        bool gave_up_raw_seen[MAX_PROCS];
+        bool gave_up_anchor_failed[MAX_PROCS];
         bool gave_up_write_failed[MAX_PROCS];
         int ngave = 0;
 
-        pid_t single_done_pids[MAX_PROCS];
-        int single_done_peak[MAX_PROCS];
-        bool single_done_wf[MAX_PROCS];
-        bool single_done_confirmed[MAX_PROCS];
-        bool single_need_broadcast = false;
-        int nsingle = 0;
-
         bool any_urgent = false;
-        bool any_near_t2 = false;
-        bool immediate_rescan = false;
         uint64_t now_ms = helper_monotonic_ms();
         uint64_t rseq = 0;
 
@@ -895,48 +953,28 @@ void *retail_thread(void *arg) {
         rseq = g_retail_wake_seq;
         if (g_uncensor_enabled) {
             for (int i = 0; i < g_proc_count; i++) {
-                if (!retail_proc_eligible_locked(&g_procs[i])) {
-                    continue;
-                }
-                retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent, &any_near_t2);
+                if (!retail_proc_eligible_locked(&g_procs[i])) continue;
+                retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent);
                 if (plan == RETAIL_PLAN_GIVE_UP) {
                     g_procs[i].retail_gave_up = true;
                     g_procs[i].retail_done = true;
                     gave_up_pids[ngave] = g_procs[i].pid;
-                    gave_up_raw_seen[ngave] = g_procs[i].retail_raw_seen;
+                    gave_up_anchor_failed[ngave] = g_procs[i].retail_anchor_failed;
                     gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
                     ngave++;
-                } else if (plan == RETAIL_PLAN_DONE_SINGLE) {
-                    bool bcast_one = false;
-                    bool confirmed = retail_finish_single_copy(&g_procs[i], &bcast_one);
-                    if (confirmed) {
-                        g_procs[i].last_confirm_ms = now_ms;
-                        g_procs[i].last_confirm_epoch_s = time(NULL);
-                    }
-                    if (bcast_one) single_need_broadcast = true;
-                    single_done_pids[nsingle] = g_procs[i].pid;
-                    single_done_peak[nsingle] = g_procs[i].retail_parsed_peak;
-                    single_done_wf[nsingle] = g_procs[i].retail_write_failed;
-                    single_done_confirmed[nsingle] = confirmed;
-                    nsingle++;
-                } else if (plan == RETAIL_PLAN_SCAN_INITIAL ||
-                           plan == RETAIL_PLAN_SCAN_CONFIRM ||
-                           plan == RETAIL_PLAN_SCAN_NEAR_T2) {
-                    if (plan != RETAIL_PLAN_SCAN_NEAR_T2) {
+                } else if (plan == RETAIL_PLAN_RESOLVE_ANCHOR ||
+                           plan == RETAIL_PLAN_PATCH ||
+                           plan == RETAIL_PLAN_CONFIRM) {
+                    if (plan != RETAIL_PLAN_RESOLVE_ANCHOR) {
                         g_procs[i].last_retail_scan_ms = now_ms;
                     }
                     todo_pid[ntodo] = g_procs[i].pid;
                     todo_start[ntodo] = g_procs[i].start_time_us;
                     todo_inst_id[ntodo] = g_procs[i].instance_id;
                     todo_session_gen[ntodo] = g_procs[i].session_gen;
+                    todo_bin[ntodo] = g_procs[i].retail_bin;
+                    todo_locale_rva[ntodo] = g_procs[i].retail_locale_db_rva;
                     todo_plan[ntodo] = plan;
-                    todo_t2_count[ntodo] = 0;
-                    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
-                        int n = g_procs[i].retail_t2_count;
-                        if (n > CNWOW_RETAIL_MAX_RAW_ADDRS) n = CNWOW_RETAIL_MAX_RAW_ADDRS;
-                        for (int k = 0; k < n; k++) todo_t2_addrs[ntodo][k] = g_procs[i].retail_t2_addrs[k];
-                        todo_t2_count[ntodo] = n;
-                    }
                     ntodo++;
                 }
             }
@@ -951,45 +989,78 @@ void *retail_thread(void *arg) {
         if (ngave > 0) {
             for (int i = 0; i < ngave; i++) {
                 char msg[256];
-                retail_format_give_up_log(gave_up_pids[i], gave_up_raw_seen[i],
+                retail_format_give_up_log(gave_up_pids[i], gave_up_anchor_failed[i],
                                           gave_up_write_failed[i], msg, sizeof(msg));
                 emit_log("%s", msg);
             }
             broadcast_state();
         }
-        for (int i = 0; i < nsingle; i++) {
-            if (single_done_wf[i]) {
-                emit_log("正式服载入界面 (PID %d): 已监听 25 秒，仍存在写入失败（运行时=%d 处），已停止扫描",
-                         single_done_pids[i], single_done_peak[i]);
-            } else if (single_done_confirmed[i]) {
-                emit_log("正式服载入界面 (PID %d): 已持续监听 25 秒（运行时=%d 处，无新增副本且复核稳定），扫描完成",
-                         single_done_pids[i], single_done_peak[i]);
-            } else {
-                emit_log("正式服载入界面 (PID %d): 已监听 25 秒，但未能确认单副本稳定（运行时峰值=%d 处），已停止扫描",
-                         single_done_pids[i], single_done_peak[i]);
-            }
-        }
-        if (single_need_broadcast) {
-            broadcast_state();
-        }
 
         const int disp_ver = RETAIL_TARGET_EXP + 1;
         for (int i = 0; i < ntodo && helper_is_running(); i++) {
-            uint64_t scan_t0 = helper_monotonic_ms();
-            cnwow_retail_scan_t stats;
-            if (!retail_execute_todo_item(todo_pid[i], todo_start[i], todo_plan[i],
-                                          todo_t2_addrs[i], todo_t2_count[i],
-                                          &k_real_retail_ops, &stats)) {
+            if (todo_plan[i] == RETAIL_PLAN_RESOLVE_ANCHOR) {
+                uint64_t resolved_rva = 0ULL, resolve_us = 0ULL;
+                bool ok_anchor = resolve_retail_anchor_live(
+                    todo_pid[i], todo_start[i], &todo_bin[i], &resolved_rva, &resolve_us);
+
+                bool still_valid = false;
+                uint64_t main_u = 0ULL, main_c = 0ULL, prev_guard = 0ULL;
+                bool has_main = false;
+                pthread_mutex_lock(&g_lock);
+                for (int j = 0; j < g_proc_count; j++) {
+                    if (proc_matches_session_locked(&g_procs[j], todo_pid[i], todo_start[i],
+                                                    todo_inst_id[i], todo_session_gen[i]) &&
+                        !g_procs[j].session_revoked &&
+                        g_procs[j].bin_id_state == BIN_ID_VERIFIED) {
+                        still_valid = true;
+                        g_procs[j].retail_anchor_attempted = true;
+                        if (ok_anchor && resolved_rva != 0ULL) {
+                            g_procs[j].retail_locale_db_rva = resolved_rva;
+                            has_main = lookup_offset_locked(todo_bin[i].uuid_str, &main_u, &main_c);
+                            if (has_main) {
+                                sidecar_offset_entry_t prev_sc;
+                                if (lookup_sidecar_for_main_locked(todo_bin[i].uuid_str, main_u, main_c, &prev_sc) == SIDECAR_MATCH_VALID) {
+                                    prev_guard = prev_sc.cxa_guard_rva;
+                                }
+                            }
+                        } else {
+                            g_procs[j].retail_anchor_failed = true;
+                        }
+                        break;
+                    }
+                }
+                pthread_mutex_unlock(&g_lock);
+
+                if (still_valid && ok_anchor && resolved_rva != 0ULL) {
+                    if (has_main) {
+                        sidecar_offset_entry_t sc;
+                        memset(&sc, 0, sizeof(sc));
+                        sc.schema_ver = SIDECAR_SCHEMA_VER;
+                        snprintf(sc.uuid, sizeof(sc.uuid), "%s", todo_bin[i].uuid_str);
+                        sc.bound_uncensor_rva = main_u;
+                        sc.bound_cvar_ptr_rva = main_c;
+                        sc.cxa_guard_rva = prev_guard;
+                        sc.locale_db_rva = resolved_rva;
+                        (void)sync_and_persist_sidecar_at_ex(
+                            CACHE_DIR, SIDECAR_FILE, default_cache_required_uid(),
+                            NULL, NULL, &sc, NULL, NULL);
+                    }
+                    emit_log("正式服载入界面 (PID %d): 已自动补齐 g_LocaleDB 锚点 0x%llX (%.1f ms)",
+                             todo_pid[i], (unsigned long long)resolved_rva, (double)resolve_us / 1000.0);
+                    any_urgent = true;
+                }
+                continue;
+            }
+
+            cnwow_retail_direct_t res;
+            if (!retail_execute_todo_item(todo_pid[i], todo_start[i], &todo_bin[i], todo_locale_rva[i],
+                                          &k_real_retail_ops, &res)) {
                 continue;
             }
             uint64_t done_ms = helper_monotonic_ms();
-            uint64_t scan_ms = (done_ms >= scan_t0) ? (done_ms - scan_t0) : 0;
 
             bool found = false;
             bool need_broadcast = false;
-            bool is_done_now = false;
-            int peak_now = 0;
-            int t2_count_now = 0;
             retail_evt_t evt = RETAIL_EVT_NONE;
 
             pthread_mutex_lock(&g_lock);
@@ -997,28 +1068,13 @@ void *retail_thread(void *arg) {
                 if (proc_matches_session_locked(&g_procs[j], todo_pid[i], todo_start[i],
                                                 todo_inst_id[i], todo_session_gen[i])) {
                     if (g_procs[j].session_revoked || g_procs[j].bin_id_state != BIN_ID_VERIFIED) {
-                        /* R4: Session was revoked while scan was in-flight -> discard stale scan result */
                         break;
                     }
                     found = true;
-                    evt = retail_apply_scan_result(&g_procs[j], todo_plan[i], &stats, done_ms,
-                                                   &need_broadcast);
+                    evt = retail_apply_direct_result(&g_procs[j], todo_plan[i], &res, done_ms, &need_broadcast);
                     if (evt == RETAIL_EVT_CONFIRM_DONE) {
                         g_procs[j].last_confirm_ms = done_ms;
                         g_procs[j].last_confirm_epoch_s = time(NULL);
-                    }
-                    is_done_now = g_procs[j].retail_done;
-                    peak_now = g_procs[j].retail_parsed_peak;
-                    t2_count_now = g_procs[j].retail_t2_count;
-                    if (retail_in_t2_burst(&g_procs[j], done_ms)) {
-                        any_urgent = true;
-                        any_near_t2 = true;
-                        if (todo_plan[i] == RETAIL_PLAN_SCAN_INITIAL &&
-                            (g_procs[j].last_retail_near_scan_end_ms == 0 ||
-                             (done_ms >= g_procs[j].last_retail_near_scan_end_ms &&
-                              (done_ms - g_procs[j].last_retail_near_scan_end_ms) >= RETAIL_NEAR_T2_INTERVAL_MS))) {
-                            immediate_rescan = true;
-                        }
                     }
                     break;
                 }
@@ -1027,68 +1083,35 @@ void *retail_thread(void *arg) {
 
             if (!found) continue;
 
-            const char *scan_label = (todo_plan[i] == RETAIL_PLAN_SCAN_NEAR_T2) ? "邻近快扫" : "单次扫描";
+            double kb = (double)res.bytes_read / 1024.0;
+            double ms = (double)res.elapsed_us / 1000.0;
             switch (evt) {
                 case RETAIL_EVT_WRITE_FAILED:
-                    if (todo_plan[i] == RETAIL_PLAN_SCAN_CONFIRM) {
-                        emit_log("警告: 正式服载入界面复核写入失败 (PID %d, 失败=%d 处, 原始=%d, 运行时=%d, 耗时 %llums)",
-                                 todo_pid[i], stats.parsed_write_failed, stats.raw_matched, stats.parsed_matched,
-                                 (unsigned long long)scan_ms);
+                    emit_log("警告: 正式服载入界面 g_LocaleDB 写入异常 (PID %d, 失败=%d, 冲突=%d, %.2f ms)",
+                             todo_pid[i], res.write_failed, res.conflict ? 1 : 0, ms);
+                    break;
+                case RETAIL_EVT_PATCHED:
+                    if (res.patched > 0) {
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 直达修改 %d 处 → %d.0 (读取 %.1f KB / %llu 节点, %.2f ms，1.5 秒后复核稳定…)",
+                                 todo_pid[i], res.patched, disp_ver, kb,
+                                 (unsigned long long)res.nodes_visited, ms);
                     } else {
-                        emit_log("警告: 正式服载入界面匹配 %d 处但写入失败 %d 处 (PID %d, 耗时 %llums)",
-                                 stats.parsed_matched, stats.parsed_write_failed, todo_pid[i],
-                                 (unsigned long long)scan_ms);
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 已确认为 %d.0 (%d 处无需修改, 读取 %.1f KB, %.2f ms，1.5 秒后复核稳定…)",
+                                 todo_pid[i], disp_ver, res.matched, kb, ms);
                     }
                     break;
-
-                case RETAIL_EVT_FIRST_PARSED: {
-                    const char *tail = is_done_now ? "扫描完成"
-                                     : (peak_now >= RETAIL_EXPECTED_PARSED ? "即将复核…" : "继续监听补充副本…");
-                    if (stats.patched > 0) {
-                        emit_log("正式服载入界面 (PID %d): 已修改 %d 处 → %d.0 (原始=%d, 运行时=%d, %s %llums，%s)",
-                                 todo_pid[i], stats.patched, disp_ver,
-                                 stats.raw_matched, stats.parsed_matched, scan_label,
-                                 (unsigned long long)scan_ms, tail);
-                    } else {
-                        emit_log("正式服载入界面 (PID %d): 已确认运行时表即为 %d.0 (原始=%d, 运行时=%d, 无需修改，%s %llums，%s)",
-                                 todo_pid[i], disp_ver,
-                                 stats.raw_matched, stats.parsed_matched, scan_label,
-                                 (unsigned long long)scan_ms, tail);
-                    }
-                    break;
-                }
-
-                case RETAIL_EVT_EXTRA_PARSED: {
-                    const char *tail = (peak_now >= RETAIL_EXPECTED_PARSED) ? "即将复核…" : "继续监听补充副本…";
-                    emit_log("正式服载入界面 (PID %d): 补充修改 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，%s)",
-                             todo_pid[i], stats.patched, disp_ver,
-                             stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
-                    break;
-                }
-
                 case RETAIL_EVT_CONFIRM_REARMED:
-                    emit_log("正式服载入界面 (PID %d): 复核补修 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，继续复核…)",
-                             todo_pid[i], retail_stats_parsed_patched(&stats), disp_ver,
-                             stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核补修 %d 处 → %d.0 (%.2f ms，继续复核…)",
+                             todo_pid[i], res.patched, disp_ver, ms);
                     break;
-
                 case RETAIL_EVT_CONFIRM_DONE:
-                    emit_log("正式服载入界面 (PID %d): 复核稳定 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
-                             todo_pid[i], stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核稳定 (%d 处 = %d.0, 读取 %.1f KB, %.2f ms)，已完成",
+                             todo_pid[i], res.matched, disp_ver, kb, ms);
                     break;
-
                 case RETAIL_EVT_CONFIRM_UNVERIFIED:
-                    emit_log("正式服载入界面 (PID %d): 末轮复核未能确认全部稳定 (运行时=%d/峰值=%d, 补写=%d, 耗时 %llums)，已停止扫描",
-                             todo_pid[i], stats.parsed_matched, peak_now,
-                             retail_stats_parsed_patched(&stats), (unsigned long long)scan_ms);
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核超时未稳定 (匹配=%d, 缺口=%d, 截断=%d)，已停止监听",
+                             todo_pid[i], res.matched, res.capture_gap ? 1 : 0, res.truncated ? 1 : 0);
                     break;
-
-                case RETAIL_EVT_RAW_ONLY:
-                    emit_log("正式服载入界面 (PID %d): 检测到原始副本 %d 处 (耗时 %llums，%s)",
-                             todo_pid[i], stats.raw_matched, (unsigned long long)scan_ms,
-                             t2_count_now > 0 ? "已启动邻近高频扫描等待运行时表…" : "等待运行时表…");
-                    break;
-
                 case RETAIL_EVT_NONE:
                 default:
                     break;
@@ -1097,9 +1120,7 @@ void *retail_thread(void *arg) {
             if (need_broadcast) broadcast_state();
         }
 
-        if (immediate_rescan) continue;
-
-        long sleep_ns = any_near_t2 ? 15000000L : (any_urgent ? 40000000L : 500000000L);
+        long sleep_ns = any_urgent ? 40000000L : 250000000L;
         struct timespec rel = { 0, sleep_ns };
         pthread_mutex_lock(&g_lock);
         if (helper_is_running() && g_retail_wake_seq == rseq) {
