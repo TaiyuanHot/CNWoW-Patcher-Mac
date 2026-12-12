@@ -15,6 +15,16 @@ CORE_SRCS=(
     "$ROOT/core/retail_locale.c"
 )
 
+HELPER_SRCS=(
+    "$ROOT/helper/instance_lock.c"
+    "$ROOT/helper/cnwow_helper.c"
+    "$ROOT/helper/ipc_server.c"
+    "$ROOT/helper/offset_cache.c"
+    "$ROOT/helper/result_verifier.c"
+    "$ROOT/helper/session_runner.c"
+    "$ROOT/helper/proc_watcher.c"
+)
+
 mkdir -p "$BUILD"
 
 echo "[1/5] Compiling cnwow-probe & cnwow-helper (arm64 C, min macOS ${MIN_MACOS})..."
@@ -42,7 +52,7 @@ EOF
 
 clang -arch arm64 -mmacosx-version-min="${MIN_MACOS}" -O2 -Wall -Wextra -Werror -pthread \
     -sectcreate __TEXT __info_plist "$BUILD/helper-Info.plist" \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/helper/cnwow_helper.c" \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" \
     -o "$BUILD/cnwow-helper"
 
 # Sign cnwow-helper once with stable identifier and embed its SHA-256 digest into the GUI binary

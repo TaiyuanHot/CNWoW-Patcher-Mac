@@ -12,6 +12,16 @@ CORE_SRCS=(
     "$ROOT/core/retail_locale.c"
 )
 
+HELPER_SRCS=(
+    "$ROOT/helper/instance_lock.c"
+    "$ROOT/helper/cnwow_helper.c"
+    "$ROOT/helper/ipc_server.c"
+    "$ROOT/helper/offset_cache.c"
+    "$ROOT/helper/result_verifier.c"
+    "$ROOT/helper/session_runner.c"
+    "$ROOT/helper/proc_watcher.c"
+)
+
 echo "=== [1/5] Core C tests (Release + ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
@@ -41,7 +51,8 @@ clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined 
 echo ""
 echo "=== [3/5] Helper & instance_lock tests (Release + ASan/UBSan + TSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    -DCNWOW_HELPER_TEST=1 \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_rel"
 cp "$TMP/test_helper_rel" "$TMP/cnwow-helper"
 chmod +x "$TMP/cnwow-helper"
@@ -49,13 +60,15 @@ chmod +x "$TMP/cnwow-helper"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    -DCNWOW_HELPER_TEST=1 \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_asan"
 "$TMP/test_helper_asan" "$TMP" "$TMP/cnwow-helper"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    -DCNWOW_HELPER_TEST=1 \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_tsan"
 "$TMP/test_helper_tsan" "$TMP" "$TMP/cnwow-helper"
 
@@ -201,6 +214,22 @@ if [ -n "$BAD_RET" ] || [ -n "$BAD_RET_RM" ]; then
     exit 1
 fi
 echo "  [OK] core 4-module boundary gate: -Wshadow, 0 exported globals, read-only arm64_calibrate, strict DAG"
+
+# Helper 6-module boundary & result_verifier purity gate
+HMOD_OBJ="$TMP/hmod_obj"
+mkdir -p "$HMOD_OBJ"
+for hm in cnwow_helper ipc_server offset_cache result_verifier session_runner proc_watcher; do
+    clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wshadow -pthread \
+        -c "$ROOT/helper/${hm}.c" -o "$HMOD_OBJ/${hm}.o"
+    nm -u "$HMOD_OBJ/${hm}.o" | awk '{print $NF}' | LC_ALL=C sort -u > "$HMOD_OBJ/${hm}.undef"
+done
+BAD_RV_GLOBS="$(nm -g -U "$HMOD_OBJ/result_verifier.o" | awk '$2 != "T" { print }')"
+BAD_RV_IO="$(grep -E '^_(mach_vm_|vm_|task_for_pid|open|openat|read|write|send|recv|socket|pthread_|cnwow_)' "$HMOD_OBJ/result_verifier.undef" || true)"
+if [ -n "$BAD_RV_GLOBS" ] || [ -n "$BAD_RV_IO" ]; then
+    echo "FAIL: helper/result_verifier.c violated purity contract: $BAD_RV_GLOBS $BAD_RV_IO" >&2
+    exit 1
+fi
+echo "  [OK] helper 6-module boundary gate: -Wshadow, pure result_verifier (0 Mach/IO/pthread/core deps)"
 
 echo ""
 echo "ALL AUTOMATED TESTS PASSED!"

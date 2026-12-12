@@ -1,5 +1,16 @@
 #define CNWOW_HELPER_TEST 1
-#include "../helper/cnwow_helper.c"
+#include "../helper/helper_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <assert.h>
 #include <sys/wait.h>

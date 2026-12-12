@@ -1,0 +1,850 @@
+#include "helper_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <errno.h>
+#include <signal.h>
+#include <pthread/qos.h>
+
+static bool real_inspect_running_binary(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const char *path,
+    bool scan_strings,
+    cnwow_binary_info_t *out,
+    char *err,
+    size_t errcap
+) {
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        if (err) snprintf(err, errcap, "目标进程已退出或 PID 已复用");
+        return false;
+    }
+    mach_port_t task = MACH_PORT_NULL;
+    if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        if (err) snprintf(err, errcap, "无法附加到运行中进程 %d 校验镜像身份", (int)pid);
+        return false;
+    }
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        if (err) snprintf(err, errcap, "目标进程已退出或 PID 已复用");
+        return false;
+    }
+    uint64_t base = 0;
+    char method[32] = {0};
+    for (int i = 0; i < 3000 && helper_is_running(); i++) {
+        if (cnwow_get_main_base(task, &base, method, sizeof(method)) && base != 0) break;
+        usleep(1000);
+    }
+    bool ok = false;
+    if (base != 0) {
+        ok = cnwow_inspect_binary_from_task(task, base, path, scan_strings, out, err, errcap);
+    } else if (err) {
+        snprintf(err, errcap, "未获取到运行中进程 %d 的主镜像基址", (int)pid);
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return ok;
+}
+
+
+bool run_calibrate_retry_loop(
+    cal_attempt_fn_t attempt_fn,
+    void *ctx,
+    int max_attempts,
+    useconds_t sleep_us,
+    cnwow_calibration_t *out,
+    int *out_attempts
+) {
+    if (out_attempts) *out_attempts = 0;
+    if (!attempt_fn || !out || max_attempts <= 0) return false;
+    memset(out, 0, sizeof(*out));
+    out->cur_cvar_val = -1;
+    for (int attempt = 0; attempt < max_attempts && helper_is_running(); attempt++) {
+        if (sleep_us > 0) usleep(sleep_us);
+        if (out_attempts) (*out_attempts)++;
+        cal_step_result_t step = attempt_fn(ctx, out);
+        if (step == CAL_STEP_OK) return true;
+        if (step == CAL_STEP_TERMINAL) return false;
+    }
+    return false;
+}
+
+typedef struct {
+    pid_t pid;
+    uint64_t expected_start_us;
+    const cnwow_binary_info_t *bin;
+} real_cal_ctx_t;
+
+static cal_step_result_t real_calibrate_attempt(void *vctx, cnwow_calibration_t *out) {
+    const real_cal_ctx_t *ctx = (const real_cal_ctx_t *)vctx;
+    out->identity_fail = CNWOW_ID_FAIL_NONE;
+    if ((kill(ctx->pid, 0) != 0 && errno == ESRCH) ||
+        (ctx->expected_start_us != 0 && !cnwow_verify_proc_start_us(ctx->pid, ctx->expected_start_us))) {
+        out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+        snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+        return CAL_STEP_TERMINAL;
+    }
+    mach_port_t task = MACH_PORT_NULL;
+    if (cnwow_attach_task(ctx->pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
+        return CAL_STEP_RETRY;
+    }
+    if (ctx->expected_start_us != 0 && !cnwow_verify_proc_start_us(ctx->pid, ctx->expected_start_us)) {
+        mach_port_deallocate(mach_task_self(), task);
+        out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+        snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+        return CAL_STEP_TERMINAL;
+    }
+    uint64_t base = 0;
+    char m[32] = {0};
+    cal_step_result_t res = CAL_STEP_RETRY;
+    if (!cnwow_get_main_base(task, &base, m, sizeof(m))) {
+        out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
+    } else {
+        cnwow_binary_info_t live_bin;
+        char id_err[192] = {0};
+        if (!cnwow_inspect_binary_from_task(task, base, ctx->bin->binary_path, false, &live_bin, id_err, sizeof(id_err))) {
+            out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
+            snprintf(out->error, sizeof(out->error), "%s",
+                     id_err[0] ? id_err : "无法读取运行中进程镜像身份，已中止校准");
+            mach_port_deallocate(mach_task_self(), task);
+            return CAL_STEP_TERMINAL;
+        }
+        if (!cnwow_verify_running_binary_identity(ctx->bin, &live_bin, id_err, sizeof(id_err))) {
+            out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+            snprintf(out->error, sizeof(out->error), "%s",
+                     id_err[0] ? id_err : "运行中进程镜像身份与校准目标不一致");
+            mach_port_deallocate(mach_task_self(), task);
+            return CAL_STEP_TERMINAL;
+        }
+        if (cnwow_auto_calibrate(task, base, ctx->bin, out)) {
+            res = CAL_STEP_OK;
+        } else if (out->terminal_error || out->identity_fail != CNWOW_ID_FAIL_NONE) {
+            res = CAL_STEP_TERMINAL;
+        }
+    }
+    mach_port_deallocate(mach_task_self(), task);
+    return res;
+}
+
+static bool real_calibrate_running_binary(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    cnwow_calibration_t *out
+) {
+    real_cal_ctx_t ctx = { pid, expected_start_us, bin };
+    return run_calibrate_retry_loop(real_calibrate_attempt, &ctx, 60, 500000, out, NULL);
+}
+
+bool real_pin_target_binary(
+    pid_t pid,
+    uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t rva,
+    uint64_t cvar_ptr_rva,
+    cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx,
+    cnwow_pin_report_t *rep
+) {
+    return cnwow_pin_uncensor_inst_ex(
+        pid, expected_start_us, bin, rva, cvar_ptr_rva, PIN_WINDOW_MS, PATCH_GUARD_MS,
+        &g_running, on_phase1, cb_ctx, rep
+    );
+}
+
+static const uncensor_target_ops_t k_real_uncensor_ops = {
+    .verify_instance   = cnwow_verify_proc_start_us,
+    .inspect_disk      = cnwow_inspect_binary_ex,
+    .inspect_running   = real_inspect_running_binary,
+    .calibrate_running = real_calibrate_running_binary,
+    .pin_target        = real_pin_target_binary,
+};
+
+/*
+ * Resolve & confirm the running process's Mach-O identity (R6 P1 #2):
+ *  - Always reads the running process's live in-memory Mach-O header/UUID; fails closed if unreadable.
+ *  - If the disk binary is readable, confirms disk UUID & segment layout match the running image;
+ *    if disk was replaced while an older image is still running, stops immediately with zero writes/saves.
+ *  - If disk fopen() failed (e.g. external SSD TCC EPERM), uses the verified running in-memory image.
+ */
+static bool resolve_verified_client_binary(
+    pid_t pid,
+    uint64_t start_time_us,
+    const char *path,
+    bool scan_strings,
+    const uncensor_target_ops_t *ops,
+    cnwow_binary_info_t *out,
+    char *err,
+    size_t errcap
+) {
+    memset(out, 0, sizeof(*out));
+    if (err && errcap > 0) err[0] = '\0';
+    if (!ops || !ops->inspect_disk || !ops->inspect_running) return false;
+
+    cnwow_binary_info_t disk_bin;
+    char disk_err[192] = {0};
+    bool disk_ok = ops->inspect_disk(path, scan_strings, &disk_bin, disk_err, sizeof(disk_err));
+
+    cnwow_binary_info_t live_bin;
+    char live_err[192] = {0};
+    bool live_ok = ops->inspect_running(pid, start_time_us, path, (!disk_ok && scan_strings),
+                                        &live_bin, live_err, sizeof(live_err));
+    if (!live_ok) {
+        if (err) {
+            snprintf(err, errcap, "无法确认运行中客户端镜像身份: %s",
+                     live_err[0] ? live_err : (disk_err[0] ? disk_err : "读取失败"));
+        }
+        return false;
+    }
+
+    if (disk_ok) {
+        if (!cnwow_verify_running_binary_identity(&disk_bin, &live_bin, err, errcap)) {
+            return false;
+        }
+        *out = disk_bin;
+        return true;
+    }
+
+    *out = live_bin;
+    return true;
+}
+
+/* ---- Per-PID Anti-Censorship Worker Thread ---- */
+typedef struct {
+    pid_t pid;
+    uint64_t start_time_us;
+    cnwow_flavor_t flavor;
+    char path[4096];
+} worker_arg_t;
+
+typedef struct {
+    pid_t pid;
+    uint64_t start_time_us;
+    cnwow_flavor_t flavor;
+    uint64_t rva;
+} phase1_ctx_t;
+
+static void apply_identity_fail_locked(tracked_proc_t *p, cnwow_id_fail_t id_fail) {
+    if (!p) return;
+    if (id_fail == CNWOW_ID_FAIL_MISMATCH) {
+        p->bin_id_state = BIN_ID_REJECTED;
+    } else if (id_fail == CNWOW_ID_FAIL_UNREADABLE && p->bin_id_state == BIN_ID_VERIFIED) {
+        p->bin_id_state = BIN_ID_PENDING;
+    }
+}
+
+static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
+    const phase1_ctx_t *ctx = (const phase1_ctx_t *)vctx;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == ctx->pid && g_procs[i].start_time_us == ctx->start_time_us) {
+            if (rep->identity_fail != CNWOW_ID_FAIL_NONE) {
+                apply_identity_fail_locked(&g_procs[i], rep->identity_fail);
+            }
+            g_procs[i].pin_done = true;
+            g_procs[i].pin_ok = rep->ok;
+            g_procs[i].cvar_val_after = rep->cvar_val_after;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    if (rep->ok) {
+        const char *mode_str = rep->used_remap ? "共享内存直写" : "内核直写";
+        if (rep->cvar_val_after == 0) {
+            emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+                     cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
+                     (unsigned long long)rep->saw_nonzero_cnt,
+                     (unsigned long long)rep->elapsed_ms,
+                     (unsigned long long)ctx->rva);
+        } else if (rep->cvar_val_after > 0) {
+            emit_log("警告: 反和谐锁定后游戏 CVar 值仍为 %d (PID %d, %s, 拦截=%llu次, 耗时=%llums)，请重开一次",
+                     rep->cvar_val_after, ctx->pid, mode_str,
+                     (unsigned long long)rep->saw_nonzero_cnt,
+                     (unsigned long long)rep->elapsed_ms);
+        } else {
+            emit_log("反和谐已锁定 [%s] (PID %d, %s, 耗时=%llums, RVA 0x%llX)",
+                     cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
+                     (unsigned long long)rep->elapsed_ms,
+                     (unsigned long long)ctx->rva);
+        }
+    } else {
+        emit_log("反和谐失败 (PID %d): %s", ctx->pid, rep->error);
+    }
+
+    broadcast_state();
+}
+
+void set_tracked_bin_id_state(pid_t pid, uint64_t start_time_us, bin_id_state_t state) {
+    bool wake_retail = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+            g_procs[i].bin_id_state = state;
+            if (state == BIN_ID_VERIFIED &&
+                g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
+                g_uncensor_enabled) {
+                wake_retail = true;
+            }
+            break;
+        }
+    }
+    if (wake_retail) {
+        g_retail_wake_seq++;
+        pthread_cond_broadcast(&g_watch_cond);
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+bool is_tracked_bin_id_verified(pid_t pid, uint64_t expected_start_us) {
+    if (expected_start_us == 0) return false;
+    bool ok = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == expected_start_us) {
+            ok = (g_procs[i].bin_id_state == BIN_ID_VERIFIED);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return ok;
+}
+
+static bool mark_tracked_pin_failed(pid_t pid, uint64_t start_time_us) {
+    bool updated = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+            g_procs[i].calibrating = false;
+            g_procs[i].pin_done = true;
+            g_procs[i].pin_ok = false;
+            updated = true;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    if (updated) {
+        broadcast_state();
+    }
+    return updated;
+}
+
+void run_uncensor_target_with_ops(
+    pid_t pid,
+    uint64_t start_time_us,
+    cnwow_flavor_t flavor,
+    const char *path,
+    const uncensor_target_ops_t *ops,
+    const char *cache_dir,
+    const char *cache_file,
+    uid_t cache_uid
+) {
+    if (!ops || !ops->verify_instance || start_time_us == 0 || !ops->verify_instance(pid, start_time_us)) {
+        set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
+        if (mark_tracked_pin_failed(pid, start_time_us)) {
+            emit_log("PID %d 实例身份核验失败，已终止反和谐以避免误附加", pid);
+        }
+        return;
+    }
+
+    cnwow_binary_info_t bin;
+    char err[256] = {0};
+    if (!resolve_verified_client_binary(pid, start_time_us, path, false, ops, &bin, err, sizeof(err))) {
+        set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
+        emit_log("PID %d 二进制身份核验失败: %s", pid, err);
+        mark_tracked_pin_failed(pid, start_time_us);
+        return;
+    }
+
+    uint64_t rva = 0, cvar_ptr_rva = 0;
+    bool need_recover = false;
+    pthread_mutex_lock(&g_lock);
+    bool cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+    if (!cached && g_cache_load_degraded) need_recover = true;
+    pthread_mutex_unlock(&g_lock);
+
+    if (need_recover) {
+        (void)sync_and_persist_offsets_ex(
+            cache_dir, cache_file, cache_uid,
+            ops->cache_read, ops->cache_write,
+            false, NULL, 0, 0, NULL, NULL
+        );
+        pthread_mutex_lock(&g_lock);
+        cached = lookup_offset_locked(bin.uuid_str, &rva, &cvar_ptr_rva);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    if (!cached) {
+        /* Full parse including __cstring scan, re-confirming running image identity matches bin */
+        cnwow_binary_info_t full_bin;
+        if (!resolve_verified_client_binary(pid, start_time_us, path, true, ops, &full_bin, err, sizeof(err)) ||
+            !cnwow_verify_running_binary_identity(&bin, &full_bin, err, sizeof(err))) {
+            set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
+            emit_log("PID %d 校准前镜像身份核验失败: %s", pid, err);
+            mark_tracked_pin_failed(pid, start_time_us);
+            return;
+        }
+        bin = full_bin;
+
+        pthread_mutex_lock(&g_lock);
+        for (int i = 0; i < g_proc_count; i++) {
+            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                g_procs[i].bin_id_state = BIN_ID_VERIFIED;
+                g_procs[i].calibrating = true;
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+        broadcast_state();
+        emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
+                 cnwow_flavor_name(flavor), bin.uuid_str);
+
+        cnwow_calibration_t cal;
+        memset(&cal, 0, sizeof(cal));
+        bool cal_ok = ops->calibrate_running(pid, start_time_us, &bin, &cal);
+        if (cal_ok && !ops->verify_instance(pid, start_time_us)) {
+            set_tracked_bin_id_state(pid, start_time_us, BIN_ID_REJECTED);
+            cal_ok = false;
+            snprintf(cal.error, sizeof(cal.error), "目标进程在校准提交前已退出或 PID 已复用");
+        }
+
+        bool cache_saved = false;
+        bool evicted_old = false;
+
+        if (cal_ok) {
+            cache_sync_result_t sres;
+            cache_saved = sync_and_persist_offsets_detailed(
+                cache_dir, cache_file, cache_uid,
+                ops->cache_read, ops->cache_write,
+                true, bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva,
+                &sres
+            );
+            evicted_old = sres.evicted_old;
+            if (!sres.entry_accepted) {
+                cal_ok = false;
+                snprintf(cal.error, sizeof(cal.error), "%s",
+                         sres.entry_conflict
+                             ? "同 UUID 偏移记录与现有缓存冲突，已保留原有记录并拒绝提交"
+                             : "校准记录未能写入偏移缓存");
+            }
+        }
+
+        if (cal_ok) {
+            pthread_mutex_lock(&g_lock);
+            for (int i = 0; i < g_proc_count; i++) {
+                if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                    g_procs[i].calibrating = false;
+                    g_procs[i].need_restart = true;
+                }
+            }
+            pthread_mutex_unlock(&g_lock);
+        } else {
+            bool wake_retail = false;
+            pthread_mutex_lock(&g_lock);
+            for (int i = 0; i < g_proc_count; i++) {
+                if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                    if (cal.identity_fail != CNWOW_ID_FAIL_NONE) {
+                        apply_identity_fail_locked(&g_procs[i], cal.identity_fail);
+                    }
+                    g_procs[i].calibrating = false;
+                    g_procs[i].pin_done = true;
+                    g_procs[i].pin_ok = false;
+                    if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
+                        g_procs[i].bin_id_state == BIN_ID_VERIFIED &&
+                        g_uncensor_enabled) {
+                        wake_retail = true;
+                    }
+                }
+            }
+            if (wake_retail) {
+                g_retail_wake_seq++;
+                pthread_cond_broadcast(&g_watch_cond);
+            }
+            pthread_mutex_unlock(&g_lock);
+        }
+
+        if (cal_ok) {
+            if (evicted_old) {
+                emit_log("提示: 偏移缓存已满 (%d 条)，已自动淘汰最早的旧版本记录", MAX_OFFSETS);
+            }
+            if (cache_saved) {
+                emit_log("新版本校准成功! RVA=0x%llX (已自动缓存)，请重启一次游戏即可立即生效",
+                         (unsigned long long)cal.uncensor_rva);
+            } else {
+                emit_log("新版本校准成功! RVA=0x%llX（警告: 缓存写盘失败，请重启游戏生效；重开后台后可能需重新校准）",
+                         (unsigned long long)cal.uncensor_rva);
+            }
+        } else {
+            emit_log("新版本自动校准失败: %s", cal.error[0] ? cal.error : "未知错误");
+        }
+        broadcast_state();
+        return;
+    }
+
+    /* Binary identity confirmed: release Retail loading screen thread immediately in parallel,
+     * independent of whether pin_target succeeds or fails. */
+    set_tracked_bin_id_state(pid, start_time_us, BIN_ID_VERIFIED);
+
+    phase1_ctx_t pctx = { pid, start_time_us, flavor, rva };
+    cnwow_pin_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+    ops->pin_target(pid, start_time_us, &bin, rva, cvar_ptr_rva, on_uncensor_phase1, &pctx, &rep);
+    if (rep.identity_fail != CNWOW_ID_FAIL_NONE) {
+        pthread_mutex_lock(&g_lock);
+        for (int i = 0; i < g_proc_count; i++) {
+            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                apply_identity_fail_locked(&g_procs[i], rep.identity_fail);
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (rep.late_intercepts > 0) {
+        emit_log("登录阶段补充拦截 [%s] (PID %d): 重新压回 %llu 次",
+                 cnwow_flavor_name(flavor), pid, (unsigned long long)rep.late_intercepts);
+    }
+
+    /* Flush any deferred dirty in-memory cache records without delaying Phase 1 pin */
+    bool flush_pending = false;
+    pthread_mutex_lock(&g_lock);
+    flush_pending = g_cache_dirty;
+    pthread_mutex_unlock(&g_lock);
+    if (flush_pending) {
+        (void)sync_and_persist_offsets_ex(
+            cache_dir, cache_file, cache_uid,
+            ops->cache_read, ops->cache_write,
+            false, NULL, 0, 0, NULL, NULL
+        );
+    }
+}
+
+static void *uncensor_worker(void *arg) {
+    worker_arg_t *wa = (worker_arg_t *)arg;
+    pid_t pid = wa->pid;
+    uint64_t start_time_us = wa->start_time_us;
+    cnwow_flavor_t flavor = wa->flavor;
+    char path[4096];
+    snprintf(path, sizeof(path), "%s", wa->path);
+    free(wa);
+
+    run_uncensor_target_with_ops(
+        pid, start_time_us, flavor, path, &k_real_uncensor_ops,
+        CACHE_DIR, CACHE_FILE, default_cache_required_uid()
+    );
+    return NULL;
+}
+
+
+bool real_spawn_uncensor_worker(pid_t pid, uint64_t start_time_us, cnwow_flavor_t flavor, const char *path) {
+    worker_arg_t *wa = (worker_arg_t *)malloc(sizeof(worker_arg_t));
+    if (!wa) return false;
+    wa->pid = pid;
+    wa->start_time_us = start_time_us;
+    wa->flavor = flavor;
+    snprintf(wa->path, sizeof(wa->path), "%s", path);
+    pthread_t th;
+    if (pthread_create(&th, NULL, uncensor_worker, wa) != 0) {
+        free(wa);
+        return false;
+    }
+    pthread_detach(th);
+    return true;
+}
+
+
+static const retail_patch_ops_t k_real_retail_ops = {
+    .verify_instance = cnwow_verify_proc_start_us,
+    .verify_bin_id   = is_tracked_bin_id_verified,
+    .patch_full      = cnwow_patch_retail_locale_ex,
+    .patch_near      = cnwow_patch_retail_locale_near_ex,
+};
+
+/*
+ * Confirm live (pid, expected_start_us) AND shared binary-identity state (BIN_ID_VERIFIED) BEFORE
+ * performing any Retail memory scan/patch. Returns false with zero patch callbacks if the process
+ * exited, PID was reused, or binary identity is still pending / was rejected.
+ */
+bool retail_execute_todo_item(
+    pid_t pid,
+    uint64_t expected_start_us,
+    retail_plan_t plan,
+    const uint64_t *t2_addrs,
+    int t2_count,
+    const retail_patch_ops_t *ops,
+    cnwow_retail_scan_t *out_stats
+) {
+    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
+    if (!ops || !ops->verify_instance || !ops->verify_bin_id || expected_start_us == 0) return false;
+    if (!ops->verify_instance(pid, expected_start_us)) return false;
+    if (!ops->verify_bin_id(pid, expected_start_us)) return false;
+
+    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+        if (!ops->patch_near) return false;
+        ops->patch_near(pid, expected_start_us, RETAIL_TARGET_EXP,
+                        t2_addrs, t2_count, CNWOW_RETAIL_NEAR_RADIUS, out_stats);
+    } else {
+        if (!ops->patch_full) return false;
+        ops->patch_full(pid, expected_start_us, RETAIL_TARGET_EXP, out_stats);
+    }
+    return true;
+}
+
+void retail_format_give_up_log(
+    pid_t pid,
+    bool raw_seen,
+    bool parsed_write_failed,
+    char *buf,
+    size_t cap
+) {
+    if (!buf || cap == 0) return;
+    if (parsed_write_failed && raw_seen) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内未完成运行时解析表写入（曾检测到原始信标且运行时表写入失败），已停止扫描",
+                 pid);
+    } else if (parsed_write_failed) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内运行时解析表写入失败且未能恢复，已停止扫描",
+                 pid);
+    } else if (raw_seen) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内未检测到运行时解析表（曾检测到原始信标），已停止扫描",
+                 pid);
+    } else {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): 2分钟内未匹配到 DB2 特征（反和谐不受影响），已停止扫描",
+                 pid);
+    }
+}
+
+void *retail_thread(void *arg) {
+    (void)arg;
+    bool cur_urgent_qos = false;
+    while (helper_is_running()) {
+        pid_t todo_pid[MAX_PROCS];
+        uint64_t todo_start[MAX_PROCS];
+        retail_plan_t todo_plan[MAX_PROCS];
+        uint64_t todo_t2_addrs[MAX_PROCS][CNWOW_RETAIL_MAX_RAW_ADDRS];
+        int todo_t2_count[MAX_PROCS];
+        int ntodo = 0;
+
+        pid_t gave_up_pids[MAX_PROCS];
+        bool gave_up_raw_seen[MAX_PROCS];
+        bool gave_up_write_failed[MAX_PROCS];
+        int ngave = 0;
+
+        pid_t single_done_pids[MAX_PROCS];
+        int single_done_peak[MAX_PROCS];
+        bool single_done_wf[MAX_PROCS];
+        bool single_done_confirmed[MAX_PROCS];
+        bool single_need_broadcast = false;
+        int nsingle = 0;
+
+        bool any_urgent = false;
+        bool any_near_t2 = false;
+        bool immediate_rescan = false;
+        uint64_t now_ms = helper_monotonic_ms();
+        uint64_t rseq = 0;
+
+        pthread_mutex_lock(&g_lock);
+        rseq = g_retail_wake_seq;
+        if (g_uncensor_enabled) {
+            for (int i = 0; i < g_proc_count; i++) {
+                if (!retail_proc_eligible_locked(&g_procs[i])) {
+                    continue;
+                }
+                retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent, &any_near_t2);
+                if (plan == RETAIL_PLAN_GIVE_UP) {
+                    g_procs[i].retail_gave_up = true;
+                    g_procs[i].retail_done = true;
+                    gave_up_pids[ngave] = g_procs[i].pid;
+                    gave_up_raw_seen[ngave] = g_procs[i].retail_raw_seen;
+                    gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
+                    ngave++;
+                } else if (plan == RETAIL_PLAN_DONE_SINGLE) {
+                    bool bcast_one = false;
+                    bool confirmed = retail_finish_single_copy(&g_procs[i], &bcast_one);
+                    if (bcast_one) single_need_broadcast = true;
+                    single_done_pids[nsingle] = g_procs[i].pid;
+                    single_done_peak[nsingle] = g_procs[i].retail_parsed_peak;
+                    single_done_wf[nsingle] = g_procs[i].retail_write_failed;
+                    single_done_confirmed[nsingle] = confirmed;
+                    nsingle++;
+                } else if (plan == RETAIL_PLAN_SCAN_INITIAL ||
+                           plan == RETAIL_PLAN_SCAN_CONFIRM ||
+                           plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+                    if (plan != RETAIL_PLAN_SCAN_NEAR_T2) {
+                        g_procs[i].last_retail_scan_ms = now_ms;
+                    }
+                    todo_pid[ntodo] = g_procs[i].pid;
+                    todo_start[ntodo] = g_procs[i].start_time_us;
+                    todo_plan[ntodo] = plan;
+                    todo_t2_count[ntodo] = 0;
+                    if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
+                        int n = g_procs[i].retail_t2_count;
+                        if (n > CNWOW_RETAIL_MAX_RAW_ADDRS) n = CNWOW_RETAIL_MAX_RAW_ADDRS;
+                        for (int k = 0; k < n; k++) todo_t2_addrs[ntodo][k] = g_procs[i].retail_t2_addrs[k];
+                        todo_t2_count[ntodo] = n;
+                    }
+                    ntodo++;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_lock);
+
+        if (any_urgent != cur_urgent_qos) {
+            pthread_set_qos_class_self_np(any_urgent ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_UTILITY, 0);
+            cur_urgent_qos = any_urgent;
+        }
+
+        if (ngave > 0) {
+            for (int i = 0; i < ngave; i++) {
+                char msg[256];
+                retail_format_give_up_log(gave_up_pids[i], gave_up_raw_seen[i],
+                                          gave_up_write_failed[i], msg, sizeof(msg));
+                emit_log("%s", msg);
+            }
+            broadcast_state();
+        }
+        for (int i = 0; i < nsingle; i++) {
+            if (single_done_wf[i]) {
+                emit_log("正式服载入界面 (PID %d): 已监听 25 秒，仍存在写入失败（运行时=%d 处），已停止扫描",
+                         single_done_pids[i], single_done_peak[i]);
+            } else if (single_done_confirmed[i]) {
+                emit_log("正式服载入界面 (PID %d): 已持续监听 25 秒（运行时=%d 处，无新增副本且复核稳定），扫描完成",
+                         single_done_pids[i], single_done_peak[i]);
+            } else {
+                emit_log("正式服载入界面 (PID %d): 已监听 25 秒，但未能确认单副本稳定（运行时峰值=%d 处），已停止扫描",
+                         single_done_pids[i], single_done_peak[i]);
+            }
+        }
+        if (single_need_broadcast) {
+            broadcast_state();
+        }
+
+        const int disp_ver = RETAIL_TARGET_EXP + 1;
+        for (int i = 0; i < ntodo && helper_is_running(); i++) {
+            uint64_t scan_t0 = helper_monotonic_ms();
+            cnwow_retail_scan_t stats;
+            if (!retail_execute_todo_item(todo_pid[i], todo_start[i], todo_plan[i],
+                                          todo_t2_addrs[i], todo_t2_count[i],
+                                          &k_real_retail_ops, &stats)) {
+                continue;
+            }
+            uint64_t done_ms = helper_monotonic_ms();
+            uint64_t scan_ms = (done_ms >= scan_t0) ? (done_ms - scan_t0) : 0;
+
+            bool found = false;
+            bool need_broadcast = false;
+            bool is_done_now = false;
+            int peak_now = 0;
+            int t2_count_now = 0;
+            retail_evt_t evt = RETAIL_EVT_NONE;
+
+            pthread_mutex_lock(&g_lock);
+            for (int j = 0; j < g_proc_count; j++) {
+                if (g_procs[j].pid == todo_pid[i] && g_procs[j].start_time_us == todo_start[i]) {
+                    found = true;
+                    evt = retail_apply_scan_result(&g_procs[j], todo_plan[i], &stats, done_ms,
+                                                   &need_broadcast);
+                    is_done_now = g_procs[j].retail_done;
+                    peak_now = g_procs[j].retail_parsed_peak;
+                    t2_count_now = g_procs[j].retail_t2_count;
+                    if (retail_in_t2_burst(&g_procs[j], done_ms)) {
+                        any_urgent = true;
+                        any_near_t2 = true;
+                        if (todo_plan[i] == RETAIL_PLAN_SCAN_INITIAL &&
+                            (g_procs[j].last_retail_near_scan_end_ms == 0 ||
+                             (done_ms >= g_procs[j].last_retail_near_scan_end_ms &&
+                              (done_ms - g_procs[j].last_retail_near_scan_end_ms) >= RETAIL_NEAR_T2_INTERVAL_MS))) {
+                            immediate_rescan = true;
+                        }
+                    }
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_lock);
+
+            if (!found) continue;
+
+            const char *scan_label = (todo_plan[i] == RETAIL_PLAN_SCAN_NEAR_T2) ? "邻近快扫" : "单次扫描";
+            switch (evt) {
+                case RETAIL_EVT_WRITE_FAILED:
+                    if (todo_plan[i] == RETAIL_PLAN_SCAN_CONFIRM) {
+                        emit_log("警告: 正式服载入界面复核写入失败 (PID %d, 失败=%d 处, 原始=%d, 运行时=%d, 耗时 %llums)",
+                                 todo_pid[i], stats.parsed_write_failed, stats.raw_matched, stats.parsed_matched,
+                                 (unsigned long long)scan_ms);
+                    } else {
+                        emit_log("警告: 正式服载入界面匹配 %d 处但写入失败 %d 处 (PID %d, 耗时 %llums)",
+                                 stats.parsed_matched, stats.parsed_write_failed, todo_pid[i],
+                                 (unsigned long long)scan_ms);
+                    }
+                    break;
+
+                case RETAIL_EVT_FIRST_PARSED: {
+                    const char *tail = is_done_now ? "扫描完成"
+                                     : (peak_now >= RETAIL_EXPECTED_PARSED ? "即将复核…" : "继续监听补充副本…");
+                    if (stats.patched > 0) {
+                        emit_log("正式服载入界面 (PID %d): 已修改 %d 处 → %d.0 (原始=%d, 运行时=%d, %s %llums，%s)",
+                                 todo_pid[i], stats.patched, disp_ver,
+                                 stats.raw_matched, stats.parsed_matched, scan_label,
+                                 (unsigned long long)scan_ms, tail);
+                    } else {
+                        emit_log("正式服载入界面 (PID %d): 已确认运行时表即为 %d.0 (原始=%d, 运行时=%d, 无需修改，%s %llums，%s)",
+                                 todo_pid[i], disp_ver,
+                                 stats.raw_matched, stats.parsed_matched, scan_label,
+                                 (unsigned long long)scan_ms, tail);
+                    }
+                    break;
+                }
+
+                case RETAIL_EVT_EXTRA_PARSED: {
+                    const char *tail = (peak_now >= RETAIL_EXPECTED_PARSED) ? "即将复核…" : "继续监听补充副本…";
+                    emit_log("正式服载入界面 (PID %d): 补充修改 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，%s)",
+                             todo_pid[i], stats.patched, disp_ver,
+                             stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms, tail);
+                    break;
+                }
+
+                case RETAIL_EVT_CONFIRM_REARMED:
+                    emit_log("正式服载入界面 (PID %d): 复核补修 %d 处 → %d.0 (原始=%d, 运行时=%d, 耗时 %llums，继续复核…)",
+                             todo_pid[i], retail_stats_parsed_patched(&stats), disp_ver,
+                             stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
+                    break;
+
+                case RETAIL_EVT_CONFIRM_DONE:
+                    emit_log("正式服载入界面 (PID %d): 复核稳定 (原始=%d, 运行时=%d, 耗时 %llums，扫描完成)",
+                             todo_pid[i], stats.raw_matched, stats.parsed_matched, (unsigned long long)scan_ms);
+                    break;
+
+                case RETAIL_EVT_CONFIRM_UNVERIFIED:
+                    emit_log("正式服载入界面 (PID %d): 末轮复核未能确认全部稳定 (运行时=%d/峰值=%d, 补写=%d, 耗时 %llums)，已停止扫描",
+                             todo_pid[i], stats.parsed_matched, peak_now,
+                             retail_stats_parsed_patched(&stats), (unsigned long long)scan_ms);
+                    break;
+
+                case RETAIL_EVT_RAW_ONLY:
+                    emit_log("正式服载入界面 (PID %d): 检测到原始副本 %d 处 (耗时 %llums，%s)",
+                             todo_pid[i], stats.raw_matched, (unsigned long long)scan_ms,
+                             t2_count_now > 0 ? "已启动邻近高频扫描等待运行时表…" : "等待运行时表…");
+                    break;
+
+                case RETAIL_EVT_NONE:
+                default:
+                    break;
+            }
+
+            if (need_broadcast) broadcast_state();
+        }
+
+        if (immediate_rescan) continue;
+
+        long sleep_ns = any_near_t2 ? 15000000L : (any_urgent ? 40000000L : 500000000L);
+        struct timespec rel = { 0, sleep_ns };
+        pthread_mutex_lock(&g_lock);
+        if (helper_is_running() && g_retail_wake_seq == rseq) {
+            pthread_cond_timedwait_relative_np(&g_watch_cond, &g_lock, &rel);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    return NULL;
+}
+
