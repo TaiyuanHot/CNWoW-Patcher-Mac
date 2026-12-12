@@ -24,7 +24,10 @@ uint64_t g_retail_wake_seq = 0;
 
 tracked_proc_t g_procs[MAX_PROCS] = {{0}};
 int g_proc_count = 0;
+bool g_proc_cap_exceeded = false;
 uint64_t g_next_instance_id = 1;
+uint64_t g_worker_tick_seq = 0;
+uint64_t g_watcher_last_tick_ms = 0;
 
 bool g_bnet_running = false;
 bool g_uncensor_enabled = true;
@@ -39,10 +42,12 @@ void helper_request_stop(void) {
     __atomic_store_n(&g_running, 0, __ATOMIC_RELAXED);
 }
 
+#ifndef CNWOW_HELPER_TEST
 static void on_signal(int sig) {
     (void)sig;
     helper_request_stop();
 }
+#endif
 
 
 uint64_t wall_now_us(void) {
@@ -88,6 +93,7 @@ int main(int argc, char **argv) {
     load_offsets();
     {
         pthread_mutex_lock(&g_lock);
+        init_server_epoch_locked();
         int noff = g_offset_count;
         pthread_mutex_unlock(&g_lock);
         emit_log("后台服务 v%s 已启动 (常驻服务，已加载 %d 条版本偏移)",
@@ -198,9 +204,11 @@ int main(int argc, char **argv) {
                     bool accepted = false;
                     pthread_mutex_lock(&g_lock);
                     snprintf(ready, sizeof(ready),
-                             "READY\tpid=%d\tsip=%d\tdaemon=1\tver=%s\tenabled=%d\n",
+                             "READY\tpid=%d\tsip=%d\tdaemon=1\tver=%s\tenabled=%d\tproto=%d\tepoch=%llu\tcaps=inst_v1\n",
                              (int)getpid(), sip_ipc, HELPER_VER,
-                             g_uncensor_enabled ? 1 : 0);
+                             g_uncensor_enabled ? 1 : 0,
+                             HELPER_PROTO_MAJOR,
+                             (unsigned long long)(g_server_epoch ? g_server_epoch : 1ULL));
                     if (g_client_count < MAX_CLIENTS) {
                         int nosig = 1;
                         setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
@@ -210,6 +218,8 @@ int main(int argc, char **argv) {
                         memset(&g_clients[slot], 0, sizeof(g_clients[slot]));
                         g_clients[slot].fd = cfd;
                         g_clients[slot].dead = false;
+                        g_clients[slot].negotiated_proto = 1;
+                        g_clients[slot].caps_inst_v1 = false;
                         g_client_count++;
                         accepted = true;
                         queue_to_client_locked(&g_clients[slot], ready, strlen(ready));

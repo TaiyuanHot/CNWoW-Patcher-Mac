@@ -31,6 +31,8 @@
 #define LOG_ENTRY_CAP              560
 #define CLIENT_INBUF_CAP           1024
 #define CLIENT_OUTBUF_CAP          32768
+#define HELPER_PROTO_MAJOR         2
+#define SNAP_FRAME_MAX_BYTES       24576
 #define PIN_WINDOW_MS              3500
 #define PATCH_GUARD_MS             20000    /* 20s conservative post-startup login/hotfix guard, then release handle */
 #define RETAIL_TARGET_EXP          11       /* 12.0 Midnight (expansion index 11) */
@@ -54,6 +56,8 @@ typedef enum {
 typedef struct {
     int fd;
     bool dead;
+    uint32_t negotiated_proto;  /* 1 = legacy STATE only (default), 2 = atomic SNAP_BEGIN/INST/SNAP_END */
+    bool caps_inst_v1;          /* true ONLY after explicit HELLO opt-in */
     char inbuf[CLIENT_INBUF_CAP];
     size_t inlen;
     bool in_discard;            /* dropping an overlong unterminated line until '\n' */
@@ -338,7 +342,10 @@ extern uint64_t g_watch_wake_seq;
 extern uint64_t g_retail_wake_seq;
 extern tracked_proc_t g_procs[MAX_PROCS];
 extern int g_proc_count;
+extern bool g_proc_cap_exceeded;
 extern uint64_t g_next_instance_id;
+extern uint64_t g_worker_tick_seq;
+extern uint64_t g_watcher_last_tick_ms;
 extern bool g_bnet_running;
 extern bool g_uncensor_enabled;
 extern bool g_fast_gear;
@@ -353,10 +360,13 @@ uint64_t alloc_instance_id_locked(void);
 /* ---- Shared State & API Owned by helper/ipc_server.c ---- */
 extern client_slot_t g_clients[MAX_CLIENTS];
 extern int g_client_count;
+extern uint64_t g_server_epoch;
+extern uint64_t g_snapshot_seq;
 extern char g_log_ring[LOG_RING_CAP][LOG_ENTRY_CAP];
 extern int g_log_ring_head;
 extern int g_log_ring_count;
 
+void init_server_epoch_locked(void);
 void queue_to_client_locked(client_slot_t *c, const char *data, size_t len);
 void flush_client_outbuf_locked(client_slot_t *c);
 void send_line_to_fd_locked(int fd, const char *line);
@@ -365,6 +375,7 @@ void emit_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 bool is_supported_flavor(cnwow_flavor_t flavor);
 int encode_sip_ipc_status(int sip_rc);
 void build_state_line_locked(char *buf, size_t cap);
+size_t build_snapshot_frames_locked(uint64_t seq, char *buf, size_t cap);
 void broadcast_state(void);
 void handle_client_cmd(int fd, const char *line);
 int extract_client_lines(client_slot_t *c, const char *chunk, size_t n, bool eof,

@@ -4648,6 +4648,191 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
     printf("  [OK] R4/R12 per-instance revocation, stale-callback discard & Forever isolation\n");
 }
 
+static void test_protocol_v2_snapshots_and_slow_reader(void) {
+    /* 1. Dual Forever (1 active + 1 new_build_calibrated need_restart) + wseq/wage_ms + privacy + empty + tiny cap */
+    pthread_mutex_lock(&g_lock);
+    g_server_epoch = 424242ULL;
+    g_snapshot_seq = 0;
+    g_worker_tick_seq = 12;
+    uint64_t now_ms = helper_monotonic_ms();
+    g_watcher_last_tick_ms = (now_ms > 8500ULL) ? (now_ms - 8500ULL) : 1ULL;
+    g_proc_cap_exceeded = false;
+    g_proc_count = 3;
+    memset(g_procs, 0, sizeof(g_procs));
+
+    /* Unsupported flavor MUST be filtered out identically to build_state_line_locked */
+    g_procs[0].pid = 77770;
+    g_procs[0].flavor = CNWOW_FLAVOR_CLASSIC;
+    g_procs[0].unsupported_flavor_skipped = true;
+
+    /* Forever A: verified active */
+    g_procs[1].pid = 77771;
+    g_procs[1].start_time_us = 1700000100000000ULL;
+    g_procs[1].instance_id = 101;
+    g_procs[1].session_gen = 1;
+    g_procs[1].launch_epoch_s = 1700000100;
+    g_procs[1].last_confirm_epoch_s = 1700000102;
+    g_procs[1].flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(g_procs[1].path, sizeof(g_procs[1].path), "/Applications/SecretPath/World of Warcraft");
+    g_procs[1].bin_id_state = BIN_ID_VERIFIED;
+    g_procs[1].pin_done = true;
+    g_procs[1].pin_ok = true;
+    g_procs[1].cvar_val_after = 0;
+    g_procs[1].first_effect = FIRST_EFFECT_VERIFIED;
+
+    /* Forever B: newly calibrated -> need_restart with new_build_calibrated, persisted=1 */
+    g_procs[2].pid = 77772;
+    g_procs[2].start_time_us = 1700000200000000ULL;
+    g_procs[2].instance_id = 102;
+    g_procs[2].session_gen = 1;
+    g_procs[2].launch_epoch_s = 1700000200;
+    g_procs[2].last_confirm_epoch_s = 0;
+    g_procs[2].flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(g_procs[2].path, sizeof(g_procs[2].path), "/Applications/SecretPath2/World of Warcraft");
+    g_procs[2].need_restart = true;
+    g_procs[2].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
+    g_procs[2].first_effect = FIRST_EFFECT_UNKNOWN;
+    g_procs[2].cal_persisted = true;
+
+    char snap[SNAP_FRAME_MAX_BYTES];
+    size_t slen = build_snapshot_frames_locked(7, snap, sizeof(snap));
+    assert(slen > 0);
+    assert(strstr(snap, "SNAP_BEGIN\tepoch=424242\tseq=7\tcount=2\tcap_trunc=0\twseq=12\twage_ms=") != NULL);
+    if (now_ms > 8500ULL) {
+        const char *wp = strstr(snap, "wage_ms=");
+        assert(wp != NULL && strtoll(wp + 8, NULL, 10) >= 8000LL);
+    }
+    assert(strstr(snap, "INST\tepoch=424242\tseq=7\tid=101\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000102\n") != NULL);
+    assert(strstr(snap, "INST\tepoch=424242\tseq=7\tid=102\tflavor=forever\tstate=need_restart\trestart=1\treason=new_build_calibrated\tpersisted=1\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000200\tconfirm_ts=0\n") != NULL);
+    assert(strstr(snap, "SNAP_END\tepoch=424242\tseq=7\tcount=2\n") != NULL);
+    /* Privacy invariant: raw PIDs and paths MUST NOT appear in snapshot */
+    assert(strstr(snap, "77771") == NULL && strstr(snap, "77772") == NULL && strstr(snap, "SecretPath") == NULL);
+
+    /* Insufficient buffer refuses partial frame */
+    char tiny[64];
+    assert(build_snapshot_frames_locked(8, tiny, sizeof(tiny)) == 0);
+
+    /* Full MAX_PROCS (16 instances) snapshot fits atomically and marks cap_trunc=1 */
+    g_proc_count = MAX_PROCS;
+    memset(g_procs, 0, sizeof(g_procs));
+    for (int i = 0; i < MAX_PROCS; i++) {
+        g_procs[i].pid = 88000 + i;
+        g_procs[i].start_time_us = 1700001000000000ULL + (uint64_t)i * 1000000ULL;
+        g_procs[i].instance_id = 200ULL + (uint64_t)i;
+        g_procs[i].launch_epoch_s = 1700001000 + i;
+        g_procs[i].flavor = (i % 2 == 0) ? CNWOW_FLAVOR_RETAIL : CNWOW_FLAVOR_FOREVER;
+        snprintf(g_procs[i].path, sizeof(g_procs[i].path), "/Applications/PrivateCap/%d/World of Warcraft", i);
+        g_procs[i].bin_id_state = BIN_ID_VERIFIED;
+        g_procs[i].pin_done = true;
+        g_procs[i].pin_ok = true;
+        g_procs[i].cvar_val_after = 0;
+    }
+    slen = build_snapshot_frames_locked(9, snap, sizeof(snap));
+    assert(slen > 0 && slen < SNAP_FRAME_MAX_BYTES);
+    assert(strstr(snap, "SNAP_BEGIN\tepoch=424242\tseq=9\tcount=16\tcap_trunc=1\t") != NULL);
+    assert(strstr(snap, "SNAP_END\tepoch=424242\tseq=9\tcount=16\n") != NULL);
+    assert(strstr(snap, "88000") == NULL && strstr(snap, "PrivateCap") == NULL);
+
+    /* Empty snapshot emits count=0 with no INST lines */
+    g_proc_count = 0;
+    g_proc_cap_exceeded = false;
+    g_watcher_last_tick_ms = helper_monotonic_ms();
+    slen = build_snapshot_frames_locked(10, snap, sizeof(snap));
+    assert(slen > 0);
+    assert(strstr(snap, "SNAP_BEGIN\tepoch=424242\tseq=10\tcount=0\tcap_trunc=0\t") != NULL);
+    assert(strstr(snap, "INST\t") == NULL);
+    assert(strstr(snap, "SNAP_END\tepoch=424242\tseq=10\tcount=0\n") != NULL);
+    pthread_mutex_unlock(&g_lock);
+
+    /* 2. HELLO negotiation (proto=99, proto=2abc, proto=1, proto=2 no-caps, proto=2+inst_v1) & slow-reader isolation */
+    int sp_v1[2], sp_v2[2], sp_slow[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_v1) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_v2) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_slow) == 0);
+    fcntl(sp_v1[0], F_SETFL, O_NONBLOCK);   fcntl(sp_v1[1], F_SETFL, O_NONBLOCK);
+    fcntl(sp_v2[0], F_SETFL, O_NONBLOCK);   fcntl(sp_v2[1], F_SETFL, O_NONBLOCK);
+    fcntl(sp_slow[0], F_SETFL, O_NONBLOCK); fcntl(sp_slow[1], F_SETFL, O_NONBLOCK);
+
+    pthread_mutex_lock(&g_lock);
+    g_client_count = 3;
+    memset(g_clients, 0, sizeof(g_clients));
+    g_clients[0].fd = sp_v1[0];   g_clients[0].negotiated_proto = 1;
+    g_clients[1].fd = sp_v2[0];   g_clients[1].negotiated_proto = 1;
+    g_clients[2].fd = sp_slow[0]; g_clients[2].negotiated_proto = 2; g_clients[2].caps_inst_v1 = true;
+    /* Pre-fill slow reader's outbuf near capacity so atomic snapshot cannot fit -> must mark ONLY slow dead */
+    g_clients[2].outlen = CLIENT_OUTBUF_CAP - 16;
+    pthread_mutex_unlock(&g_lock);
+
+    char rbuf[4096];
+    /* Unsupported & malformed protocol negotiation rejected cleanly */
+    handle_client_cmd(sp_v1[0], "HELLO\tproto=99\tcaps=inst_v1");
+    memset(rbuf, 0, sizeof(rbuf));
+    ssize_t rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_ERR\treason=unsupported_proto\tmin_proto=1\tmax_proto=2\n") != NULL);
+
+    handle_client_cmd(sp_v1[0], "HELLO\tproto=2abc\tcaps=inst_v1");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_ERR\treason=unsupported_proto\tmin_proto=1\tmax_proto=2\n") != NULL);
+
+    /* Explicit proto=1 negotiation succeeds and stays on legacy STATE */
+    handle_client_cmd(sp_v1[0], "HELLO\tproto=1");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_OK\tproto=1\tepoch=424242\tcaps=\n") != NULL && strstr(rbuf, "SNAP_BEGIN") == NULL);
+
+    /* Valid v2 HELLO without inst_v1 capability -> HELLO_OK without emitting SNAP_BEGIN */
+    handle_client_cmd(sp_v2[0], "HELLO\tproto=2\tcaps=");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_OK\tproto=2\tepoch=424242\tcaps=\n") != NULL && strstr(rbuf, "SNAP_BEGIN") == NULL);
+
+    /* Valid v2 HELLO opt-in -> HELLO_OK + immediate atomic snapshot */
+    handle_client_cmd(sp_v2[0], "HELLO\tproto=2\tcaps=inst_v1");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_OK\tproto=2\tepoch=424242\tcaps=inst_v1\n") != NULL);
+    assert(strstr(rbuf, "SNAP_BEGIN\tepoch=424242\tseq=1\t") != NULL);
+    assert(strstr(rbuf, "SNAP_END\tepoch=424242\tseq=1\t") != NULL);
+
+    /* Broadcast: v1 gets legacy STATE, v2 gets seq=2 atomic snapshot, slow reader marked dead without hurting others! */
+    broadcast_state();
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strncmp(rbuf, "STATE\t", 6) == 0 && strstr(rbuf, "SNAP_BEGIN") == NULL);
+
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "SNAP_BEGIN\tepoch=424242\tseq=2\t") != NULL &&
+           strstr(rbuf, "SNAP_END\tepoch=424242\tseq=2\t") != NULL);
+
+    /* PING routing: v1 gets STATE, v2 gets seq=3 atomic snapshot */
+    handle_client_cmd(sp_v1[0], "PING");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strncmp(rbuf, "STATE\t", 6) == 0);
+
+    handle_client_cmd(sp_v2[0], "PING");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "SNAP_BEGIN\tepoch=424242\tseq=3\t") != NULL &&
+           strstr(rbuf, "SNAP_END\tepoch=424242\tseq=3\t") != NULL);
+
+    pthread_mutex_lock(&g_lock);
+    assert(!g_clients[0].dead && !g_clients[1].dead && g_clients[2].dead);
+    g_client_count = 0;
+    g_proc_count = 0;
+    g_proc_cap_exceeded = false;
+    g_worker_tick_seq = 0;
+    g_watcher_last_tick_ms = 0;
+    pthread_mutex_unlock(&g_lock);
+
+    close(sp_v1[0]); close(sp_v1[1]);
+    close(sp_v2[0]); close(sp_v2[1]);
+    close(sp_slow[0]); close(sp_slow[1]);
+    printf("  [OK] R10/R11 C helper Protocol v2: HELLO opt-in, wseq/wage_ms, 16-inst cap, privacy & slow-reader isolation\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -4680,6 +4865,7 @@ int main(int argc, char **argv) {
     test_sidecar_r5(argv[1]);
     test_result_verifier_r6_r13();
     test_session_revocation_and_r12_attribution(argv[1]);
+    test_protocol_v2_snapshots_and_slow_reader();
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_calibration_e2e_retry_and_cache(argv[1]);
     test_04c_submit_rejection_vs_write_error(argv[1]);

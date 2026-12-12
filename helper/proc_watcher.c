@@ -150,6 +150,9 @@ void watch_step(
         int boot_need_restart_cnt = 0;
         pthread_mutex_lock(&g_lock);
         g_proc_count = 0;
+        g_proc_cap_exceeded = (n >= MAX_PROCS);
+        g_worker_tick_seq++;
+        g_watcher_last_tick_ms = boot_ms;
         g_bnet_running = bnet_now;
         bool wake_burst = g_uncensor_enabled && (now_s < g_wake_until);
         g_fast_gear = g_uncensor_enabled && (g_bnet_running || wake_burst);
@@ -287,7 +290,12 @@ void watch_step(
             }
         }
     }
-    for (int k = 0; k < nnew && g_proc_count < MAX_PROCS; k++) {
+    int dropped_new = 0;
+    for (int k = 0; k < nnew; k++) {
+        if (g_proc_count >= MAX_PROCS) {
+            dropped_new++;
+            continue;
+        }
         int i = new_idx[k];
         tracked_proc_t *tp = &g_procs[g_proc_count++];
         memset(tp, 0, sizeof(*tp));
@@ -329,6 +337,9 @@ void watch_step(
             }
         }
     }
+    g_proc_cap_exceeded = (n >= MAX_PROCS) || (dropped_new > 0);
+    g_worker_tick_seq++;
+    g_watcher_last_tick_ms = now_ms;
     bool is_fast = g_fast_gear;
     if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
     pthread_mutex_unlock(&g_lock);
