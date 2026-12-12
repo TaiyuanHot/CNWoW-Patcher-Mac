@@ -14,9 +14,9 @@ func check(_ cond: @autoclosure () -> Bool, _ msg: String, file: String = #file,
 
 func testReadyAndUpgradeDetection() {
     var st = HelperState()
-    // 1. Current v3.0.0-alpha.1 READY parses cleanly (with Protocol v2 advertisement)
+    // 1. Current READY parses cleanly (with build identity & Protocol v2 advertisement)
     let ev = HelperClient.parseProtocolLine(
-        "READY\tpid=1234\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=998877\tcaps=inst_v1",
+        "READY\tpid=1234\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=998877\tcaps=inst_v1",
         into: &st
     )
     check(ev != nil, "READY should parse")
@@ -332,7 +332,7 @@ func testStatusFormatterMatrix() {
 
     // Top-right daemon lifecycle label & bottom hint consistency (Finding 05 full truth table)
     var stLbl = HelperState()
-    stLbl.phase = .ready; stLbl.daemonMode = true; stLbl.helperVersion = kExpectedHelperVer; stLbl.enabled = true
+    stLbl.phase = .ready; stLbl.daemonMode = true; stLbl.helperVersion = kExpectedHelperVer; stLbl.helperBuild = kExpectedHelperBuild; stLbl.enabled = true
     check(StatusFormatter.daemonLabel(stLbl) == "后台常驻 · 省电", "idle daemon label")
     let hIdle = StatusFormatter.bottomHint(stLbl)
     check(hIdle.tone == .muted && hIdle.text.contains("低功耗省电待机"), "idle bottom hint: \(hIdle.text)")
@@ -2272,7 +2272,7 @@ func testRealUninstallScriptExecution() {
           "Case U5b hasInstalledDaemonArtifacts MUST remain true when helper binary survives without plist")
     do {
         var sess5b = DaemonLifecycleSession()
-        var st5b = HelperState(); st5b.phase = .ready; st5b.daemonMode = true; st5b.helperVersion = kExpectedHelperVer
+        var st5b = HelperState(); st5b.phase = .ready; st5b.daemonMode = true; st5b.helperVersion = kExpectedHelperVer; st5b.helperBuild = kExpectedHelperBuild
         _ = sess5b.applyReadyState(st5b)
         check(sess5b.beginUninstall(), "Case U5b beginUninstall")
         let plan5b = sess5b.applyUninstallCompletion(ok: false, stderr: err5b)
@@ -2347,7 +2347,7 @@ func testRealUninstallScriptExecution() {
           "Case U7 honest uninstalled + lock-release failure message (err=\(err7))")
     do {
         var sessU7 = DaemonLifecycleSession()
-        var st = HelperState(); st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer
+        var st = HelperState(); st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.helperBuild = kExpectedHelperBuild
         _ = sessU7.applyReadyState(st)
         check(sessU7.beginUninstall(), "Case U7 caller beginUninstall")
         let planU7 = sessU7.applyUninstallCompletion(ok: false, stderr: err7)
@@ -3047,7 +3047,7 @@ func testHelperClientSecurityAndEofFraming() {
         check(c6.connect(path: dropSock, requireRootPeer: false), "Case 6 connect initial")
         let peer = accept(dsrv, nil, nil)
         check(peer >= 0, "Case 6 accept peer")
-        let readyMsg = "READY\tpid=99\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
+        let readyMsg = "READY\tpid=99\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\n"
         _ = readyMsg.withCString { Darwin.send(peer, $0, strlen($0), 0) }
         let dlReady = Date().addingTimeInterval(2.0)
         while !session.latestState.isConnected && Date() < dlReady {
@@ -3092,6 +3092,7 @@ func testHelperClientSecurityAndEofFraming() {
         connectedSt.phase = .ready
         connectedSt.daemonMode = true
         connectedSt.helperVersion = kExpectedHelperVer
+        connectedSt.helperBuild = kExpectedHelperBuild
         _ = syncSess.applyReadyState(connectedSt)
         check(syncSess.controlsState(installed: true).primaryAction == .uninstall, "Case 6b pre-sync is uninstall")
         syncSess.handleReconnectAttemptFailed()
@@ -3423,7 +3424,7 @@ func testHelperClientSecurityAndEofFraming() {
                   "R6 #8-2 Battle.net opened once ONLY on final post-deploy READY+STATE main callback (count=\(hostBnet2.bnetOpenCount))")
 
             // Any subsequent READY on later reconnect MUST NOT re-open Battle.net
-            var stAgain = HelperState(); stAgain.phase = .ready; stAgain.daemonMode = true; stAgain.helperVersion = kExpectedHelperVer; stAgain.sipOK = true
+            var stAgain = HelperState(); stAgain.phase = .ready; stAgain.daemonMode = true; stAgain.helperVersion = kExpectedHelperVer; stAgain.helperBuild = kExpectedHelperBuild; stAgain.sipOK = true
             let rpAgain = hostBnet2.daemonSession.applyReadyState(stAgain)
             check(!rpAgain.shouldOpenBattleNet && hostBnet2.bnetOpenCount == 1,
                   "R6 #8-2 subsequent READY does not re-open Battle.net")
@@ -3591,7 +3592,7 @@ func testHelperClientSecurityAndEofFraming() {
                   "R6 #9 recovered after timeout: trayMenu.update() enables reinstall + uninstall while enable toggle stays disabled")
 
             var stReadyCur = HelperState()
-            stReadyCur.phase = .ready; stReadyCur.daemonMode = true; stReadyCur.helperVersion = kExpectedHelperVer; stReadyCur.sipOK = true
+            stReadyCur.phase = .ready; stReadyCur.daemonMode = true; stReadyCur.helperVersion = kExpectedHelperVer; stReadyCur.helperBuild = kExpectedHelperBuild; stReadyCur.sipOK = true
             _ = hostMenu.daemonSession.applyReadyState(stReadyCur)
             hostMenu.menuEnableItem.isEnabled = true
             hostMenu.applyDaemonControls(hostMenu.daemonSession.controlsState(installed: true))
@@ -4108,23 +4109,43 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
 }
 
 func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
-    // 1. DiagnosticsBuilder privacy sanitization (R28 C31: spaces, apostrophes, quotes, all PID formats, 64-bit VA; preserves small RVA)
+    // 1. DiagnosticsBuilder privacy sanitization (R28 C31 + C44: slash paths AND standalone paths with spaces/apostrophes/Chinese, all PID formats, 64-bit VA; preserves small RVA)
     let dirtyLogs = [
         "[系统] PID 53279 pid=53279 path=/Users/alice/Games/WoW vol=/Volumes/MySecretSSD/World of Warcraft base=0x104C40000 rva=0x63616B8",
         "[系统] /Volumes/Lab EvidenceSeaglass/World of Warcraft/_retail_",
         "[系统] /Volumes/O'ExampleDisk/World of Warcraft/_forever_",
         "[系统] /Users/Fake TestLocal/Library/Application Support",
+        "[系统] /Volumes/Lab EvidenceSeaglass",
+        "[系统] /Volumes/O'ExampleDisk",
+        "[系统] /Users/Fake TestLocal",
+        "[系统] /Volumes/测试 盘号二",
+        "[系统] (在 /Volumes/测试 盘号二) err=13 rva=0x63616B8",
+        "[系统] vol=/Volumes/Lab EvidenceSeaglass base=0x104C40000 rva=0x63616B8",
         "[系统] PID=24680 pid 13579 pid:99887"
+    ]
+    let forbiddenTokens = [
+        "53279", "alice", "MySecretSSD", "0x104C40000",
+        "Lab EvidenceSeaglass", "EvidenceSeaglass",
+        "O'ExampleDisk", "ExampleDisk",
+        "Fake TestLocal", "TestLocal",
+        "测试 盘号二", "盘号二",
+        "24680", "13579", "99887"
     ]
     for dl in dirtyLogs {
         let cl = DiagnosticsBuilder.sanitizeLogLine(dl)
-        for forbidden in ["53279", "alice", "MySecretSSD", "0x104C40000", "Lab EvidenceSeaglass", "EvidenceSeaglass", "O'ExampleDisk", "ExampleDisk", "Fake TestLocal", "TestLocal", "24680", "13579", "99887"] {
-            check(!cl.contains(forbidden), "C31 forbidden token '\(forbidden)' leaked in: \(cl)")
+        for forbidden in forbiddenTokens {
+            check(!cl.contains(forbidden), "C31/C44 forbidden token '\(forbidden)' leaked in: \(cl)")
         }
     }
     let clean0 = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[0])
+    let cleanKv = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[9])
+    let cleanParen = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[8])
     check(clean0.contains("0x63616B8") && clean0.contains("/Users/<user>") && clean0.contains("/Volumes/<volume>"),
           "R28 preserves small RVA & redaction tokens: \(clean0)")
+    check(cleanKv.contains("/Volumes/<volume>") && cleanKv.contains("base=0x<addr>") && cleanKv.contains("rva=0x63616B8"),
+          "C44 key=val boundary preserved: \(cleanKv)")
+    check(cleanParen.contains("(/Volumes/<volume>)" ) || (cleanParen.contains("/Volumes/<volume>)") && cleanParen.contains("err=13") && cleanParen.contains("0x63616B8")),
+          "C44 paren delimiter preserves err & rva: \(cleanParen)")
 
     // R28 C35: 16 instances + capTruncated MUST report "Instances (16, truncated):" (NOT 17)
     var st = HelperState()
@@ -4153,8 +4174,8 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
           report.contains("Instances (16, truncated):") && !report.contains("Instances (17):") &&
           report.contains("Instances Truncated: yes"),
           "R28 C35 exact instance count & separate truncation line")
-    for forbidden in ["53279", "alice", "MySecretSSD", "0x104C40000", "EvidenceSeaglass", "ExampleDisk", "TestLocal", "24680", "13579", "99887"] {
-        check(!report.contains(forbidden), "C31 full report leaked '\(forbidden)'")
+    for forbidden in forbiddenTokens {
+        check(!report.contains(forbidden), "C31/C44 full report leaked '\(forbidden)'")
     }
 
     // 2. Static ReleaseLinks (zero URLSession / zero outbound API fetch)
@@ -4178,7 +4199,7 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
           SIPGuide.restoreDefaultCommand == "csrutil enable" &&
           SIPGuide.appleSiliconSteps.count == 4, "SIPGuide data verified")
 
-    print("  [OK] R28 (C31/C35) Diagnostics sanitization, static ReleaseLinks, ExternalDrivePrecheck & SIPGuide passed")
+    print("  [OK] R28 (C31/C35/C44) Diagnostics sanitization, static ReleaseLinks, ExternalDrivePrecheck & SIPGuide passed")
 }
 
 func testControlCenterViewModel() {
@@ -4243,18 +4264,19 @@ func testControlCenterViewModel() {
             return content.bounds.height
         }
 
-        // Case 1: 2 instances (compact, no scroll)
+        // Case 1: 2 instances @ 680pt (compact, no scroll)
+        vm.maxWindowHeight = 680
         vm.instanceCards = cards
         let h2 = measureHeight()
-        check(h2 <= 600, "R29(2 inst) stays compact: \(h2)")
+        check(h2 <= 540, "R29(2 inst @ 680) stays compact: \(h2)")
 
-        // Case 2: 2 instances + SIP guide + external drive
+        // Case 2: 2 instances + SIP guide + external drive @ 680pt
         vm.showSIPGuide = true
         vm.externalWoWVolumes = ["GameSSD"]
         let h2Sip = measureHeight()
-        check(h2Sip <= 680.5, "R29(2 inst + SIP + external) MUST NOT exceed 680pt: got \(h2Sip)")
+        check(h2Sip <= 680.5, "R29(2 inst + SIP + external @ 680) MUST NOT exceed 680pt: got \(h2Sip)")
 
-        // Case 3: 16 instances + capTruncated + SIP guide + external drive
+        // Case 3: 16 instances + capTruncated + SIP guide + external drive @ 680pt
         vm.state.capTruncated = true
         var cards16: [InstanceCardItem] = []
         for i in 1...16 {
@@ -4266,9 +4288,36 @@ func testControlCenterViewModel() {
         }
         vm.instanceCards = cards16
         let h16 = measureHeight()
-        check(h16 <= 680.5, "R29(16 inst + cap_trunc + SIP + external) MUST stay <= 680pt via ScrollView: got \(h16)")
+        check(h16 <= 680.5, "R29(16 inst + cap_trunc + SIP + external @ 680) MUST stay <= 680pt: got \(h16)")
 
-        // Case 4: Collapse back -> shrinks cleanly
+        // Case 4 (C32 low-height): 16 instances + SIP + external @ 544pt
+        vm.maxWindowHeight = 544
+        let h544 = measureHeight()
+        check(h544 <= 544.5, "R29 C32(16 inst + SIP + external @ 544) MUST stay <= 544pt: got \(h544)")
+
+        // Case 5 (C32 low-height): 2 instances, no extra hints @ 440pt
+        vm.showSIPGuide = false
+        vm.externalWoWVolumes = []
+        vm.state.capTruncated = false
+        vm.instanceCards = cards
+        vm.maxWindowHeight = 440
+        let h440 = measureHeight()
+        check(h440 <= 440.5, "R29 C32(2 inst @ 440) MUST stay <= 440pt: got \(h440)")
+
+        // Case 6 (C32 low-height): 2 instances, no extra hints @ 360pt
+        vm.maxWindowHeight = 360
+        let h360 = measureHeight()
+        check(h360 <= 360.5, "R29 C32(2 inst @ 360) MUST stay <= 360pt: got \(h360)")
+
+        // Case 7 (C32 low-height): 1 instance + external drive @ 460pt
+        vm.instanceCards = [cards[0]]
+        vm.externalWoWVolumes = ["GameSSD"]
+        vm.maxWindowHeight = 460
+        let h460 = measureHeight()
+        check(h460 <= 460.5, "R29 C32(1 inst + external @ 460) MUST stay <= 460pt: got \(h460)")
+
+        // Case 8: Collapse back at 680pt -> shrinks cleanly
+        vm.maxWindowHeight = 680
         vm.showSIPGuide = false
         vm.externalWoWVolumes = []
         vm.state.capTruncated = false
@@ -4277,7 +4326,7 @@ func testControlCenterViewModel() {
         check(hCollapsed < 460, "R29 collapse shrinks cleanly: got \(hCollapsed)")
     }
 
-    print("  [OK] Scheme C ControlCenterViewModel card mapping & R29(C32) bounded layout height passed")
+    print("  [OK] Scheme C ControlCenterViewModel card mapping & R29(C32 680/544/460/440/360) bounded layout passed")
 }
 
 func testR25R26R27LifecycleAndBuildIdentity() {
@@ -4427,9 +4476,177 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild + 1)\tenabled=1", into: &stNewerBuild)
         check(stNewerBuild.daemonVersionRelation == .newer && stNewerBuild.isDaemonNewer && !stNewerBuild.isDaemonOutdated,
               "R27 higher build detected as .newer without downgrade prompt")
+
+        // C42 (R27): Same version with MISSING or MALFORMED build= MUST NOT match .exact or pass post-install verify!
+        var stMissingBuild = HelperState()
+        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1", into: &stMissingBuild)
+        stMissingBuild.negotiationState = .v1Settled; stMissingBuild.hasReceivedLegacyState = true
+        check(stMissingBuild.helperBuildState == .missing &&
+              stMissingBuild.daemonVersionRelation == .older &&
+              stMissingBuild.isDaemonOutdated &&
+              stMissingBuild.helperBuildDiagnosticLabel == "build=missing",
+              "C42 same-version missing build= MUST classify .older (never .exact)")
+        var dMiss = DaemonLifecycleSession()
+        _ = dMiss.beginInstall(openBattleNetOnReady: true)
+        _ = dMiss.applyInstallCompletion(ok: true, stderr: "")
+        let pMiss = dMiss.applyReadyState(stMissingBuild)
+        check(!dMiss.pendingDaemonVerify && !pMiss.shouldOpenBattleNet && pMiss.logs.contains(where: { $0.contains("build 缺失") }),
+              "C42 missing build fails post-install verify with 0 Battle.net launches")
+        let diagMiss = DiagnosticsBuilder.buildReport(state: stMissingBuild, cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [])
+        check(diagMiss.contains("build=missing"), "C42 diagnostics records build=missing")
+
+        for badVal in ["bad", "0", "-1", "+3003", ""] {
+            var stBadBuild = HelperState()
+            _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(badVal)\tenabled=1", into: &stBadBuild)
+            stBadBuild.negotiationState = .v1Settled; stBadBuild.hasReceivedLegacyState = true
+            check(stBadBuild.daemonVersionRelation == .unknown &&
+                  stBadBuild.isDaemonVersionUnknown &&
+                  !stBadBuild.isControlsEnabled &&
+                  stBadBuild.helperBuildDiagnosticLabel == "build=malformed",
+                  "C42 malformed build='\(badVal)' MUST enter strict read-only .unknown")
+            var dBad = DaemonLifecycleSession()
+            _ = dBad.beginInstall(openBattleNetOnReady: true)
+            _ = dBad.applyInstallCompletion(ok: true, stderr: "")
+            let pBad = dBad.applyReadyState(stBadBuild)
+            let ctlBad = dBad.controlsState(installed: true)
+            check(!dBad.pendingDaemonVerify && !pBad.shouldOpenBattleNet &&
+                  ctlBad.primaryAction == .newerDaemon && !ctlBad.buttonEnabled && ctlBad.menuUninstallHidden,
+                  "C42 malformed build='\(badVal)' fails verify with 0 launches & stays strict read-only")
+            let diagBad = DiagnosticsBuilder.buildReport(state: stBadBuild, cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [])
+            check(diagBad.contains("build=malformed"), "C42 diagnostics records build=malformed")
+        }
     }
 
-    print("  [OK] R25/R26/R27 (C28, C29, C30, C38) disconnect recovery, post-install gating & build identity passed")
+    // R31 (C41): Connected peer stalled in negotiatingV2 (no EOF!) MUST unlock recovery (.reinstall + uninstall) on verify/sync timeout,
+    // keep switches disabled, preserve newer/unknown read-only protections, never auto-reinstall, and recover cleanly on slow response without late Battle.net launch!
+    do {
+        for mode in ["only_ready", "hello_ok_no_snap", "half_frame_stalled"] {
+            var proto = HelperProtocolSession()
+            var daemon = DaemonLifecycleSession()
+            check(daemon.beginInstall(openBattleNetOnReady: true), "R31(\(mode)) beginInstall")
+            let ip = daemon.applyInstallCompletion(ok: true, stderr: "")
+            check(ip.shouldVerifyHandshake, "R31(\(mode)) armed verify")
+
+            proto.resetForHandshake()
+            if case .state(let stR) = proto.ingestLine("READY\tpid=31\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=310\tcaps=inst_v1", now: t0, monoNow: 500).event {
+                let p = daemon.applyReadyState(stR)
+                check(daemon.pendingDaemonVerify && !p.shouldOpenBattleNet, "R31(\(mode)) waits on READY")
+            }
+            if mode == "hello_ok_no_snap" || mode == "half_frame_stalled" {
+                _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=310\tcaps=inst_v1", now: t0, monoNow: 500.1)
+            }
+            if mode == "half_frame_stalled" {
+                _ = proto.ingestLine("SNAP_BEGIN\tepoch=310\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 500.2)
+                _ = proto.ingestLine("INST\tepoch=310\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700200000\tconfirm_ts=1700200001", now: t0, monoNow: 500.2)
+            }
+
+            // At t=5s: verify timeout fires while connection is STILL open -> MUST immediately unlock .reinstall + uninstall!
+            let warn = daemon.handleVerifyTimeout(expectedGen: ip.verifyGen)
+            check(warn != nil && !daemon.pendingDaemonVerify && daemon.isNegotiationSyncTimedOut,
+                  "R31(\(mode)) 5s verify timeout triggers isNegotiationSyncTimedOut")
+            let ctl5 = daemon.controlsState(installed: true)
+            check(ctl5.primaryAction == .reinstall && ctl5.buttonEnabled && !ctl5.menuUninstallHidden && ctl5.menuUninstallEnabled && !daemon.latestState.isControlsEnabled,
+                  "R31(\(mode)) 5s timeout unlocks reinstall+uninstall while toggle stays disabled: \(ctl5)")
+
+            // At t=8s: ping tick marks sync_timeout (connection still open) -> STILL .reinstall + uninstall, switch disabled
+            if let staleSt = proto.onPingTick(now: t0.addingTimeInterval(8), monoNow: 508.0) {
+                let pStale = daemon.applyReadyState(staleSt)
+                check(!pStale.shouldOpenBattleNet && staleSt.staleReason == "sync_timeout",
+                      "R31(\(mode)) 8s ping marks sync_timeout")
+            } else {
+                check(false, "R31(\(mode)) expected sync_timeout state on 8s ping tick")
+            }
+            let ctl8 = daemon.controlsState(installed: true)
+            check(ctl8.primaryAction == .reinstall && ctl8.buttonEnabled && !ctl8.menuUninstallHidden && !daemon.latestState.isControlsEnabled,
+                  "R31(\(mode)) 8s sync_timeout keeps recovery unlocked: \(ctl8)")
+
+            // Slow-response recovery at t=12s: valid first snapshot arrives -> smoothly returns to .uninstall & enables controls,
+            // while timed-out install emits 0 success logs & 0 Battle.net launches!
+            if mode == "only_ready" {
+                _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=310\tcaps=inst_v1", now: t0.addingTimeInterval(12), monoNow: 512.0)
+            }
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=310\tseq=2\tcount=0\tcap_trunc=0\twseq=1\twage_ms=3\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(12), monoNow: 512.1)
+            if case .state(let stRec) = proto.ingestLine("SNAP_END\tepoch=310\tseq=2\tcount=0", now: t0.addingTimeInterval(12), monoNow: 512.1).event {
+                let pRec = daemon.applyReadyState(stRec)
+                check(!pRec.shouldOpenBattleNet && pRec.logs.isEmpty && !daemon.isNegotiationSyncTimedOut && !daemon.daemonHandshakeTimedOut,
+                      "R31(\(mode)) slow recovery clears timeout without late verify success or Battle.net launch")
+                let ctlRec = daemon.controlsState(installed: true)
+                check(ctlRec.primaryAction == .uninstall && ctlRec.buttonEnabled && daemon.latestState.isControlsEnabled,
+                      "R31(\(mode)) slow recovery restores normal .uninstall & controls: \(ctlRec)")
+            } else {
+                check(false, "R31(\(mode)) expected valid slow recovery snapshot")
+            }
+        }
+
+        // R31 version protection: newer or unknown daemon stalling in negotiatingV2 MUST stay strictly read-only (.newerDaemon) even after sync_timeout!
+        for protVer in ["3.1.0", "weird-ver"] {
+            var pProt = HelperProtocolSession()
+            var dProt = DaemonLifecycleSession()
+            pProt.resetForHandshake()
+            if case .state(let stR) = pProt.ingestLine("READY\tpid=32\tsip=1\tdaemon=1\tver=\(protVer)\tenabled=1\tproto=2\tepoch=311\tcaps=inst_v1", now: t0, monoNow: 600).event {
+                _ = dProt.applyReadyState(stR)
+            }
+            if let stStale = pProt.onPingTick(now: t0.addingTimeInterval(8), monoNow: 608.0) {
+                _ = dProt.applyReadyState(stStale)
+            }
+            let ctlProt = dProt.controlsState(installed: true)
+            check(dProt.isNegotiationSyncTimedOut && ctlProt.primaryAction == .newerDaemon && !ctlProt.buttonEnabled && ctlProt.menuUninstallHidden && !dProt.latestState.isControlsEnabled,
+                  "R31(\(protVer)) version protection MUST override sync_timeout recovery: \(ctlProt)")
+        }
+    }
+
+    // C43 (R26): Explicit single-install-transaction 5s semantics across transient disconnect
+    do {
+        // 1. Disconnect during verify + reconnect BEFORE 5s timeout -> opens Battle.net ONCE
+        var proto = HelperProtocolSession()
+        var daemon = DaemonLifecycleSession()
+        _ = daemon.beginInstall(openBattleNetOnReady: true)
+        let ip = daemon.applyInstallCompletion(ok: true, stderr: "")
+        proto.resetForHandshake()
+        if case .state(let st1) = proto.ingestLine("READY\tpid=41\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=430\tcaps=inst_v1", now: t0, monoNow: 700).event {
+            _ = daemon.applyReadyState(st1)
+        }
+        proto.resetForDisconnect()
+        daemon.handleDisconnect()
+        check(daemon.pendingDaemonVerify, "C43-1 single install transaction stays armed across transient launchd disconnect before timeout")
+        proto.resetForHandshake()
+        if case .state(let st2) = proto.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=431\tcaps=inst_v1", now: t0.addingTimeInterval(1), monoNow: 701).event {
+            _ = daemon.applyReadyState(st2)
+        }
+        _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=431\tcaps=inst_v1", now: t0.addingTimeInterval(1), monoNow: 701.1)
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=431\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 701.2)
+        if case .state(let stOk) = proto.ingestLine("SNAP_END\tepoch=431\tseq=1\tcount=0", now: t0.addingTimeInterval(1), monoNow: 701.2).event {
+            let pOk = daemon.applyReadyState(stOk)
+            check(pOk.shouldOpenBattleNet && !daemon.pendingDaemonVerify, "C43-1 reconnect within 5s window opens Battle.net once")
+        } else {
+            check(false, "C43-1 expected snapshot")
+        }
+        check(daemon.handleVerifyTimeout(expectedGen: ip.verifyGen) == nil, "C43-1 expired timer after completion is no-op")
+
+        // 2. Disconnect during verify + 5s timeout fires + late reconnect/snapshot arrives -> 0 Battle.net launches!
+        var dLate = DaemonLifecycleSession()
+        _ = dLate.beginInstall(openBattleNetOnReady: true)
+        let ipLate = dLate.applyInstallCompletion(ok: true, stderr: "")
+        dLate.handleDisconnect()
+        check(dLate.handleVerifyTimeout(expectedGen: ipLate.verifyGen) != nil, "C43-2 timeout fires")
+        var pLate = HelperProtocolSession()
+        pLate.resetForHandshake()
+        _ = pLate.ingestLine("READY\tpid=43\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=432\tcaps=inst_v1", now: t0.addingTimeInterval(6), monoNow: 706)
+        _ = pLate.ingestLine("HELLO_OK\tproto=2\tepoch=432\tcaps=inst_v1", now: t0.addingTimeInterval(6), monoNow: 706.1)
+        _ = pLate.ingestLine("SNAP_BEGIN\tepoch=432\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(6), monoNow: 706.2)
+        if case .state(let stLate) = pLate.ingestLine("SNAP_END\tepoch=432\tseq=1\tcount=0", now: t0.addingTimeInterval(6), monoNow: 706.2).event {
+            let rLate = dLate.applyReadyState(stLate)
+            check(!rLate.shouldOpenBattleNet && rLate.logs.isEmpty, "C43-2 late reconnect after timeout yields 0 launches")
+        }
+
+        // 3. New install transaction starts after prior timeout -> old gen timer & callbacks isolated
+        check(dLate.beginInstall(openBattleNetOnReady: false), "C43-3 second install without auto-bnet")
+        let ip2 = dLate.applyInstallCompletion(ok: true, stderr: "")
+        check(ip2.verifyGen != ipLate.verifyGen && dLate.handleVerifyTimeout(expectedGen: ipLate.verifyGen) == nil,
+              "C43-3 old verifyGen cannot cancel new install transaction")
+    }
+
+    print("  [OK] R25/R26/R27/R31 (C28-C30, C38, C41-C43) disconnect/sync-timeout recovery, post-install gating & build identity passed")
 }
 
 func testR18R19R21HardeningC22ToC36() {

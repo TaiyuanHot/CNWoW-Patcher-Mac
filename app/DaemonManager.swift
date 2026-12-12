@@ -266,7 +266,12 @@ struct DaemonLifecycleSession {
                 armedBattleNetVerifyGen = nil
                 requestedBattleNetForInstall = false
                 daemonHandshakeTimedOut = false
-                let buildSuffix = st.helperBuild.map { " (build \($0))" } ?? ""
+                let buildSuffix: String
+                switch st.helperBuildState {
+                case .valid(let b): buildSuffix = " (build \(b))"
+                case .missing:      buildSuffix = " (build 缺失)"
+                case .malformed:    buildSuffix = " (build 非法)"
+                }
                 let actual = st.daemonMode
                     ? (st.helperVersion.isEmpty ? "未知版本" : "\(st.helperVersion)\(buildSuffix)")
                     : "旧按需模式"
@@ -350,7 +355,9 @@ struct DaemonLifecycleSession {
     }
 
     mutating func handleDisconnect() {
-        // R25 C28: Reset per-connection negotiation & snapshot flags so maintenance controls never stay stuck in .busy
+        // R25 C28: Reset per-connection negotiation & snapshot flags so maintenance controls never stay stuck in .busy.
+        // R26 C43 semantics: A single install/update transaction stays armed across transient launchd handover disconnects
+        // strictly within the 5-second pendingDaemonVerify window (guarded by daemonVerifyGen + hard 5s timeout).
         latestState.phase = .disconnected
         latestState.negotiationState = .unnegotiated
         latestState.negotiatedProto = 1
@@ -376,6 +383,13 @@ struct DaemonLifecycleSession {
         }
     }
 
+    /// R31 (C41): True when connected & negotiating v2, but initial sync/handshake has timed out without a valid first snapshot.
+    var isNegotiationSyncTimedOut: Bool {
+        latestState.isConnected &&
+        latestState.negotiationState == .negotiatingV2 &&
+        (daemonHandshakeTimedOut || (latestState.isStateStale && latestState.staleReason == "sync_timeout"))
+    }
+
     func controlsState(installed: Bool) -> DaemonControlsState {
         if isMaintenanceBusy {
             let btnTitle = daemonOpInProgress ? "处理中…" : "握手校验中…"
@@ -390,8 +404,9 @@ struct DaemonLifecycleSession {
                 menuUninstallEnabled: false
             )
         }
-        // R25 C28: Only mark busy for v2 negotiation while the connection is actually live.
-        if latestState.isConnected && latestState.negotiationState == .negotiatingV2 {
+        // R25 C28 & R31 C41: Only mark busy while live AND negotiating v2 BEFORE sync/verify timeout.
+        // Once sync_timeout or verify timeout hits, fall through to version protections & user recovery (reinstall/uninstall).
+        if latestState.isConnected && latestState.negotiationState == .negotiatingV2 && !isNegotiationSyncTimedOut {
             return DaemonControlsState(
                 primaryAction: .busy,
                 buttonTitle: "状态同步中…",
@@ -460,7 +475,7 @@ struct DaemonLifecycleSession {
                 )
             }
         }
-        if installed && !latestState.isConnected {
+        if installed && (!latestState.isConnected || isNegotiationSyncTimedOut) {
             return DaemonControlsState(
                 primaryAction: .reinstall,
                 buttonTitle: "重装后台服务",
@@ -468,6 +483,17 @@ struct DaemonLifecycleSession {
                 menuDaemonTitle: "重装后台服务 (\(kAppVersion))",
                 menuDaemonEnabled: true,
                 menuUninstallHidden: false,
+                menuUninstallEnabled: true
+            )
+        }
+        if !installed && isNegotiationSyncTimedOut {
+            return DaemonControlsState(
+                primaryAction: .install,
+                buttonTitle: "安装后台服务",
+                buttonEnabled: true,
+                menuDaemonTitle: "安装后台服务（一次授权，后续免密）",
+                menuDaemonEnabled: true,
+                menuUninstallHidden: true,
                 menuUninstallEnabled: true
             )
         }

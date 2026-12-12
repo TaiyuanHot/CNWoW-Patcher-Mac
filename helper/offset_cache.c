@@ -458,7 +458,7 @@ typedef struct {
 } recovery_conflict_t;
 
 
-bool sync_and_persist_offsets_detailed(
+bool sync_and_persist_offsets_checked(
     const char *dir,
     const char *path,
     uid_t required_uid,
@@ -468,6 +468,8 @@ bool sync_and_persist_offsets_detailed(
     const char *uuid,
     uint64_t uncensor_rva,
     uint64_t cvar_ptr_rva,
+    cache_pre_commit_fn_t pre_commit_check_locked,
+    void *pre_commit_ctx,
     cache_sync_result_t *out_res
 ) {
     cache_sync_result_t local_res;
@@ -593,35 +595,44 @@ bool sync_and_persist_offsets_detailed(
 
     bool add_ok = true;
     bool conflict_rejected = false;
+    bool commit_aborted = false;
     if (add_entry) {
-        bool disk_snap_conflict = false;
-        if (did_disk_reload_ok && uuid && uuid[0] && uncensor_rva != 0) {
-            for (int d = 0; d < ndisk; d++) {
-                if (strcmp(disk_staged[d].uuid, uuid) == 0) {
-                    if (disk_staged[d].uncensor_rva != uncensor_rva ||
-                        (cvar_ptr_rva != 0 && disk_staged[d].cvar_ptr_rva != 0 &&
-                         disk_staged[d].cvar_ptr_rva != cvar_ptr_rva)) {
-                        disk_snap_conflict = true;
+        /* C45 (R20): Re-verify caller eligibility INSIDE g_lock right before mutating g_offsets
+         * or formatting/scheduling disk write (closes revocation during disk-read recovery). */
+        if (pre_commit_check_locked && !pre_commit_check_locked(pre_commit_ctx)) {
+            add_ok = false;
+            commit_aborted = true;
+        } else {
+            bool disk_snap_conflict = false;
+            if (did_disk_reload_ok && uuid && uuid[0] && uncensor_rva != 0) {
+                for (int d = 0; d < ndisk; d++) {
+                    if (strcmp(disk_staged[d].uuid, uuid) == 0) {
+                        if (disk_staged[d].uncensor_rva != uncensor_rva ||
+                            (cvar_ptr_rva != 0 && disk_staged[d].cvar_ptr_rva != 0 &&
+                             disk_staged[d].cvar_ptr_rva != cvar_ptr_rva)) {
+                            disk_snap_conflict = true;
+                        }
+                        break;
                     }
-                    break;
                 }
             }
-        }
-        if (disk_snap_conflict) {
-            add_ok = false;
-            conflict_rejected = true;
-        } else {
-            add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, &local_res.evicted_old);
-            if (add_ok) {
-                g_offset_epoch++;
-                g_cache_dirty = true;
-            } else if (uuid && uuid[0] && uncensor_rva != 0) {
+            if (disk_snap_conflict) {
+                add_ok = false;
                 conflict_rejected = true;
+            } else {
+                add_ok = add_offset_locked(uuid, uncensor_rva, cvar_ptr_rva, &local_res.evicted_old);
+                if (add_ok) {
+                    g_offset_epoch++;
+                    g_cache_dirty = true;
+                } else if (uuid && uuid[0] && uncensor_rva != 0) {
+                    conflict_rejected = true;
+                }
             }
         }
     }
     local_res.entry_accepted = add_ok;
     local_res.entry_conflict = conflict_rejected;
+    local_res.commit_aborted = commit_aborted;
 
     if (add_ok && !g_cache_load_degraded) {
         if (g_cache_dirty || g_cache_flushed_epoch < g_offset_epoch) {
@@ -675,6 +686,25 @@ bool sync_and_persist_offsets_detailed(
 
     cache_io_release();
     return persisted;
+}
+
+bool sync_and_persist_offsets_detailed(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    bool add_entry,
+    const char *uuid,
+    uint64_t uncensor_rva,
+    uint64_t cvar_ptr_rva,
+    cache_sync_result_t *out_res
+) {
+    return sync_and_persist_offsets_checked(
+        dir, path, required_uid, read_fn, write_fn,
+        add_entry, uuid, uncensor_rva, cvar_ptr_rva,
+        NULL, NULL, out_res
+    );
 }
 
 bool sync_and_persist_offsets_full(

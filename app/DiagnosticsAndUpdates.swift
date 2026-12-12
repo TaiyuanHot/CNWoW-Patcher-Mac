@@ -26,15 +26,16 @@ enum DiagnosticsBuilder {
     static func sanitizeLogLine(_ line: String) -> String {
         var s = line
         let rules: [(String, String)] = [
-            // Slash-delimited path segments first (handles spaces, apostrophes, quotes, Unicode inside folder/volume names)
+            // 1. Slash-delimited path segments first (handles spaces, apostrophes, quotes, Unicode inside folder/volume names)
             (#"/Users/[^/\r\n]+(?=/)"#, "/Users/<user>"),
             (#"/Volumes/[^/\r\n]+(?=/)"#, "/Volumes/<volume>"),
-            // Standalone /Users/<name> or /Volumes/<name> without trailing slash
-            (#"/Users/[^\s/\r\n"']+"#, "/Users/<user>"),
-            (#"/Volumes/[^\s/\r\n"']+"#, "/Volumes/<volume>"),
-            // Case-insensitive PID with space, '=', or ':' separator (e.g. PID 123, pid=123, PID=123, pid 123, pid:123)
+            // 2. R28 C44 fail-closed standalone /Users/<name> or /Volumes/<name> (no trailing slash):
+            //    consumes spaces, apostrophes, quotes & Unicode up to EOL, structural delimiter, or next key=value token.
+            (#"/Users/(?:(?![,;\|\t\)\]\r\n])(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^/\r\n])+"#, "/Users/<user>"),
+            (#"/Volumes/(?:(?![,;\|\t\)\]\r\n])(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^/\r\n])+"#, "/Volumes/<volume>"),
+            // 3. Case-insensitive PID with space, '=', or ':' separator (e.g. PID 123, pid=123, PID=123, pid 123, pid:123)
             (#"(?i)\bpid\s*[=:]?\s*\d+"#, "PID=<redacted>"),
-            // 9+ hex digits (runtime virtual address like 0x104C40000 or 0x600001234000) -> 0x<addr>
+            // 4. 9+ hex digits (runtime virtual address like 0x104C40000 or 0x600001234000) -> 0x<addr>
             (#"0[xX][0-9a-fA-F]{9,}"#, "0x<addr>")
         ]
         for (pattern, replacement) in rules {
@@ -86,7 +87,7 @@ enum DiagnosticsBuilder {
         case .incompatible:  negDesc = "incompatible"
         }
 
-        let buildSuffix = state.helperBuild.map { " build=\($0)" } ?? ""
+        let buildSuffix = state.isConnected ? " \(state.helperBuildDiagnosticLabel)" : ""
         var lines: [String] = [
             "=== CN-WoW Patcher for macOS · 脱敏诊断报告 ===",
             "Generated: \(ts)",

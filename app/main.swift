@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusMenuLaunchMinItem: NSMenuItem!
     private var statusMenuHideDockItem: NSMenuItem!
     private var statusMenuReleasesItem: NSMenuItem!
+    private var statusMenuReconnectItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
     private var statusMenuUninstallItem: NSMenuItem!
     private var statusMenuDiskPermItem: NSMenuItem!
@@ -341,6 +342,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.addItem(statusMenuReleasesItem)
 
         menu.addItem(.separator())
+        statusMenuReconnectItem = NSMenuItem(title: "重新连接后台", action: #selector(onReconnectDaemon), keyEquivalent: "")
+        statusMenuReconnectItem.target = self
+        statusMenuReconnectItem.image = menuIcon("arrow.clockwise")
+        statusMenuReconnectItem.isHidden = true
+        menu.addItem(statusMenuReconnectItem)
+
         statusMenuDaemonItem = NSMenuItem(title: "安装后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
         statusMenuDaemonItem.target = self
         menu.addItem(statusMenuDaemonItem)
@@ -623,7 +630,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if st.protocolIncompatible {
             helperText = "后台协议不兼容（只读）"
         } else if st.negotiationState == .negotiatingV2 {
-            helperText = "后台服务：同步中…"
+            helperText = (st.isStateStale || daemonSession.daemonHandshakeTimedOut) ? "后台服务：同步超时" : "后台服务：同步中…"
         } else if st.isDaemonNewer {
             helperText = "后台版本较新 (\(st.helperVersion))"
         } else if st.isDaemonVersionUnknown {
@@ -676,6 +683,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuDaemonItem?.isEnabled = ctl.menuDaemonEnabled
         statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
         statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
+        let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
+        statusMenuReconnectItem?.isHidden = !syncTimedOut
+        statusMenuReconnectItem?.isEnabled = syncTimedOut && !daemonOpInProgress && !pendingDaemonVerify
+        if syncTimedOut {
+            viewModel.helperText = "后台服务：同步超时"
+            viewModel.helperTone = .orange
+            viewModel.statusText = (ctl.primaryAction == .newerDaemon)
+                ? "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
+                : "后台同步超时，未收到首份有效状态（可点击「\(ctl.buttonTitle)」或在菜单栏重新连接）"
+            viewModel.statusTone = .orange
+            viewModel.statusPulse = false
+        }
+    }
+
+    @objc private func onReconnectDaemon() {
+        guard !daemonOpInProgress && !pendingDaemonVerify else { return }
+        appendLog("[系统] 正在重新连接后台服务…")
+        client.disconnect()
+        daemonSession.handleDisconnect()
+        refreshLocalIndicators()
+        if client.connect() {
+            appendLog("[系统] 已发起重新连接，等待后台握手与首份状态…")
+        } else {
+            daemonSession.handleReconnectAttemptFailed()
+            appendLog("[警告] 重新连接后台服务失败，请点击「重装后台服务」或卸载")
+            refreshLocalIndicators()
+        }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -842,7 +876,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func onOpenBattleNet() {
-        if !client.isConnected {
+        let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
+        let ctlAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
+        if !client.isConnected || (syncTimedOut && ctlAction != .newerDaemon) {
             NSApp.activate(ignoringOtherApps: true)
             if daemonOpInProgress || pendingDaemonVerify {
                 let alert = NSAlert()
@@ -858,8 +894,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
             let actionTitle = DaemonManager.isLaunchDaemonInstalled ? "重装后台服务" : "安装后台服务"
             let alert = NSAlert()
-            alert.messageText = "后台服务尚未运行"
-            alert.informativeText = "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。"
+            alert.messageText = syncTimedOut ? "后台服务同步超时" : "后台服务尚未运行"
+            alert.informativeText = syncTimedOut
+                ? "当前已连接后台但尚未收到首份有效状态，直接进入游戏可能无法及时生效。建议点击「\(actionTitle)」或在菜单栏尝试重新连接，也可以先打开战网。"
+                : "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。"
             alert.addButton(withTitle: actionTitle)
             alert.addButton(withTitle: "仍打开战网")
             alert.addButton(withTitle: "取消")

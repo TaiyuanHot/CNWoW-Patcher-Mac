@@ -4671,6 +4671,23 @@ static bool stub_c37_cache_write(const char *dir, const char *path, const char *
     g_c37_cache_writes++;
     return atomic_write_file_in_dir(dir, path, content, len, uid);
 }
+static ssize_t stub_c45_read_eio(int fd, void *buf, size_t len) {
+    (void)fd; (void)buf; (void)len;
+    errno = EIO;
+    return -1;
+}
+static bool g_c45_read_revoked_once = false;
+static ssize_t stub_c45_cache_read_revoke(int fd, void *buf, size_t len) {
+    if (!g_c45_read_revoked_once) {
+        g_c45_read_revoked_once = true;
+        pthread_mutex_lock(&g_lock);
+        if (g_proc_count > 0) {
+            revoke_tracked_session_locked(&g_procs[0]);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    return read(fd, buf, len);
+}
 
 static bool log_ring_contains(const char *needle) {
     bool found = false;
@@ -4836,9 +4853,63 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
         assert(system(c37cmd) == 0);
     }
 
+    /* R20 (C45): Revoking instance during degraded cache disk-read recovery MUST abort in-lock before commit (0 writes, 0 cache entry, 0 success log) */
+    {
+        g_c37_cal_mode = 0;
+        g_c37_cache_writes = 0;
+        g_c45_read_revoked_once = false;
+        char c45dir[512], c45file[600], c45cmd[700];
+        snprintf(c45dir, sizeof(c45dir), "%s/cache_c45", tmpdir);
+        snprintf(c45file, sizeof(c45file), "%s/offsets.tsv", c45dir);
+        snprintf(c45cmd, sizeof(c45cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", c45dir, c45dir, c45dir);
+        assert(system(c45cmd) == 0);
+        const char *seed = "C4500000-0000-0000-0000-000000000001\t0x6450000\t0x6450010\n";
+        assert(atomic_write_file_in_dir(c45dir, c45file, seed, strlen(seed), my_uid));
+        bool c45_save_ok = false;
+        assert(load_offsets_at_ex(c45dir, c45file, my_uid, stub_c45_read_eio, &c45_save_ok) == CACHE_LOAD_FAILED);
+
+        pthread_mutex_lock(&g_lock);
+        g_log_ring_head = 0; g_log_ring_count = 0;
+        g_proc_count = 1;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_procs[0].pid = 7245;
+        g_procs[0].start_time_us = 1700000245000000ULL;
+        g_procs[0].instance_id = alloc_instance_id_locked();
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[0].pin_started = true;
+        pthread_mutex_unlock(&g_lock);
+
+        uncensor_target_ops_t c45ops;
+        memset(&c45ops, 0, sizeof(c45ops));
+        c45ops.verify_instance   = stub_r4_verify_true;
+        c45ops.inspect_disk      = stub_c37_inspect_uncached;
+        c45ops.inspect_running   = stub_c37_inspect_running;
+        c45ops.calibrate_running = stub_c37_calibrate;
+        c45ops.cache_read        = stub_c45_cache_read_revoke;
+        c45ops.cache_write       = stub_c37_cache_write;
+
+        run_uncensor_target_with_ops(7245, 1700000245000000ULL, CNWOW_FLAVOR_FOREVER,
+                                     "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft",
+                                     &c45ops, c45dir, c45file, my_uid);
+
+        uint64_t got_u = 0, got_c = 0;
+        pthread_mutex_lock(&g_lock);
+        bool in_cache = lookup_offset_locked("C3700000-0000-0000-0000-000000000001", &got_u, &got_c);
+        bool seed_recovered = lookup_offset_locked("C4500000-0000-0000-0000-000000000001", &got_u, &got_c);
+        assert(g_c45_read_revoked_once);
+        assert(g_c37_cache_writes == 0 && !in_cache && seed_recovered);
+        assert(g_procs[0].session_revoked && !g_procs[0].need_restart && g_procs[0].first_effect == FIRST_EFFECT_FAILED);
+        pthread_mutex_unlock(&g_lock);
+        assert(!log_ring_contains("新版本校准成功"));
+        assert(!log_ring_contains("校准记录未能写入偏移缓存"));
+        snprintf(c45cmd, sizeof(c45cmd), "rm -rf '%s'", c45dir);
+        assert(system(c45cmd) == 0);
+    }
+
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
     assert(system(cmd) == 0);
-    printf("  [OK] R4/R12/R20/C37 per-instance revocation, cache-write gate, wire failed precedence & Forever isolation\n");
+    printf("  [OK] R4/R12/R20/C37/C45 per-instance revocation, in-lock commit gate, wire failed precedence & Forever isolation\n");
 }
 
 static uint64_t g_c21_fake_mono_ms = 50000ULL;

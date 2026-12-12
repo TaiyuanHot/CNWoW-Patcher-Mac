@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-alpha.1.1"
 let kExpectedHelperVer    = "3.0.0-alpha.1.1"
-let kExpectedHelperBuild  = 3002
+let kExpectedHelperBuild  = 3003
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -164,11 +164,37 @@ struct HelperInstanceState: Equatable {
     let confirmEpoch: Int64
 }
 
+enum HelperBuildState: Equatable {
+    case missing
+    case malformed(String)
+    case valid(Int)
+}
+
 struct HelperState: Equatable {
     var phase: ConnectionPhase = .disconnected
     var daemonMode = false
     var helperVersion = ""
-    var helperBuild: Int? = nil // R27: optional build number advertised in READY (e.g. build=3002)
+    var helperBuildState: HelperBuildState = .missing // R27 C42: distinguishes valid / missing / malformed build=
+    var helperBuild: Int? {
+        get {
+            if case .valid(let b) = helperBuildState { return b }
+            return nil
+        }
+        set {
+            if let v = newValue, v > 0 {
+                helperBuildState = .valid(v)
+            } else {
+                helperBuildState = .missing
+            }
+        }
+    }
+    var helperBuildDiagnosticLabel: String {
+        switch helperBuildState {
+        case .valid(let b):    return "build=\(b)"
+        case .missing:         return "build=missing"
+        case .malformed:       return "build=malformed"
+        }
+    }
     var sipStatus: SIPDebugStatus = .unknown
     var bnetRunning = false
     var gameRunning = false
@@ -247,24 +273,26 @@ struct HelperState: Equatable {
     var daemonVersionRelation: DaemonVersionRelation {
         guard phase == .ready else { return .unknown }
         guard daemonMode else { return .legacyOnDemand }
-        if helperVersion == kExpectedHelperVer {
-            if let b = helperBuild {
-                if b < kExpectedHelperBuild { return .older }
-                if b > kExpectedHelperBuild { return .newer }
+        if helperVersion != kExpectedHelperVer {
+            guard let actual = SemVer.parse(helperVersion),
+                  let expected = SemVer.parse(kExpectedHelperVer) else {
+                return .unknown
             }
-            return .exact
+            if actual < expected { return .older }
+            if actual > expected { return .newer }
         }
-        guard let actual = SemVer.parse(helperVersion),
-              let expected = SemVer.parse(kExpectedHelperVer) else {
-            return .unknown
-        }
-        if actual < expected { return .older }
-        if actual > expected { return .newer }
-        if let b = helperBuild {
+        // R27 C42: Same semantic version MUST present a valid positive build number matching kExpectedHelperBuild.
+        // Older/newer SemVer daemons are already classified above without requiring build=.
+        switch helperBuildState {
+        case .valid(let b):
             if b < kExpectedHelperBuild { return .older }
             if b > kExpectedHelperBuild { return .newer }
+            return .exact
+        case .missing:
+            return .older
+        case .malformed:
+            return .unknown
         }
-        return .exact
     }
 
     var isDaemonNewer: Bool {
@@ -647,9 +675,18 @@ enum StatusFormatter {
             let text = "后台协议版本不兼容（只读模式，请使用配套版本）"
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
         }
-        // R17: Never publish legacy summary or green .active while negotiating v2 before first trusted snapshot
+        // R17 / R31: Never publish legacy summary or green .active while negotiating v2 before first trusted snapshot
         if st.negotiationState == .negotiatingV2 {
-            let text = st.isStateStale ? "后台暂未返回首份有效状态，正在等待同步…" : "正在同步后台状态…"
+            let text: String
+            if st.isStateStale {
+                if st.isDaemonNewer || st.isDaemonVersionUnknown {
+                    text = "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
+                } else {
+                    text = "后台同步超时，未收到首份有效状态（可点击「重装后台服务」或在菜单栏重新连接）"
+                }
+            } else {
+                text = "正在同步后台状态…"
+            }
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         }
         if st.isStateStale {

@@ -389,6 +389,26 @@ static bool mark_tracked_pin_failed(pid_t pid, uint64_t start_time_us) {
     return updated;
 }
 
+typedef struct {
+    pid_t pid;
+    uint64_t start_time_us;
+    uint64_t instance_id;
+    uint64_t session_gen;
+} session_cal_commit_ctx_t;
+
+static bool session_cal_commit_eligible_locked(void *raw_ctx) {
+    const session_cal_commit_ctx_t *ctx = (const session_cal_commit_ctx_t *)raw_ctx;
+    if (!ctx) return false;
+    for (int i = 0; i < g_proc_count; i++) {
+        if (proc_matches_session_locked(&g_procs[i], ctx->pid, ctx->start_time_us,
+                                        ctx->instance_id, ctx->session_gen) &&
+            !g_procs[i].session_revoked) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void run_uncensor_target_with_ops(
     pid_t pid,
     uint64_t start_time_us,
@@ -495,13 +515,24 @@ void run_uncensor_target_with_ops(
                 return;
             }
 
+            session_cal_commit_ctx_t commit_ctx = {
+                .pid = pid,
+                .start_time_us = start_time_us,
+                .instance_id = cal_inst_id,
+                .session_gen = cal_gen,
+            };
             cache_sync_result_t sres;
-            cache_saved = sync_and_persist_offsets_detailed(
+            cache_saved = sync_and_persist_offsets_checked(
                 cache_dir, cache_file, cache_uid,
                 ops->cache_read, ops->cache_write,
                 true, bin.uuid_str, cal.uncensor_rva, cal.cvar_ptr_rva,
+                session_cal_commit_eligible_locked, &commit_ctx,
                 &sres
             );
+            if (sres.commit_aborted) {
+                broadcast_state();
+                return;
+            }
             evicted_old = sres.evicted_old;
             if (!sres.entry_accepted) {
                 cal_ok = false;

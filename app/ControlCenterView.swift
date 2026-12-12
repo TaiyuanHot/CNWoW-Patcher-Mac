@@ -309,15 +309,13 @@ struct ControlCenterView: View {
     @ObservedObject var model: PatcherViewModel
 
     private var needsMiddleScroll: Bool {
+        // R29 C32: Always enable middle ScrollView when height budget is tight (< 580pt) or tall content is active,
+        // while keeping 0-2 instances on standard displays (maxWindowHeight >= 580pt) compact without scrollbars.
+        if model.maxWindowHeight < 580 { return true }
         if model.instanceCards.count >= 3 { return true }
         if model.showSIPGuide { return true }
-        if model.instanceCards.count >= 2 && (model.showPermActions || !model.externalWoWVolumes.isEmpty) { return true }
+        if model.instanceCards.count >= 1 && (model.showPermActions || !model.externalWoWVolumes.isEmpty) { return true }
         return false
-    }
-
-    private var middleMaxHeight: CGFloat {
-        let bottomReserve: CGFloat = (model.showPermActions || !model.externalWoWVolumes.isEmpty) ? 248 : 206
-        return max(140, model.maxWindowHeight - bottomReserve)
     }
 
     @ViewBuilder
@@ -521,16 +519,22 @@ struct ControlCenterView: View {
                 Spacer()
             }
             .padding(.top, 2)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
 
-            // Scroll-safe middle section (compact without scrollbars for 0-2 instances; bounded ScrollView for tall states)
+            // Scroll-safe middle section (compact without scrollbars for 0-2 instances on regular screens;
+            // layout-driven ScrollView for low heights / tall states so bottom controls are NEVER clipped, R29 C32)
             if needsMiddleScroll {
                 ScrollView(.vertical, showsIndicators: true) {
                     middleContent
                         .padding(.trailing, 4)
                 }
-                .frame(maxHeight: middleMaxHeight)
+                .frame(minHeight: 60)
+                .layoutPriority(0)
             } else {
                 middleContent
+                    .fixedSize(horizontal: false, vertical: true)
+                    .layoutPriority(0)
             }
 
             // 4. Primary Action Row (Battle.net CTA + Log Button — ALWAYS visible)
@@ -574,6 +578,8 @@ struct ControlCenterView: View {
                 }
                 .buttonStyle(.plain)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
 
             // 5. Dynamic Bottom Hint + External-Drive / TCC Action Buttons (ALWAYS visible)
             VStack(alignment: .leading, spacing: 6) {
@@ -618,46 +624,52 @@ struct ControlCenterView: View {
                     }
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
 
             // 6. Compact Footer (Trust Anchor + Releases Page + Daemon Maintenance Button — ALWAYS visible)
-            Divider().background(Color.white.opacity(0.08))
-            HStack(alignment: .center, spacing: 6) {
-                Text("纯内存生效 · 不改暴雪文件 · 开机静默待命")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.46))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                Spacer(minLength: 4)
-                Button(action: { model.onOpenReleasesPage?() }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 10.5))
-                        Text("打开发布页")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundColor(.white.opacity(0.86))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.07))
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
-                    .cornerRadius(7)
-                }
-                .buttonStyle(.plain)
-                .help("在浏览器中打开 GitHub Releases 发布页查看版本更新")
-
-                Button(action: { model.onToggleDaemon?() }) {
-                    Text(model.controls.buttonTitle)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.88) : .white.opacity(0.40))
-                        .padding(.horizontal, 10)
+            VStack(spacing: 10) {
+                Divider().background(Color.white.opacity(0.08))
+                HStack(alignment: .center, spacing: 6) {
+                    Text("纯内存生效 · 不改暴雪文件 · 开机静默待命")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.46))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    Button(action: { model.onOpenReleasesPage?() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 10.5))
+                            Text("打开发布页")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundColor(.white.opacity(0.86))
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(Color.white.opacity(model.controls.buttonEnabled ? 0.08 : 0.04))
+                        .background(Color.white.opacity(0.07))
                         .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
                         .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .help("在浏览器中打开 GitHub Releases 发布页查看版本更新")
+
+                    Button(action: { model.onToggleDaemon?() }) {
+                        Text(model.controls.buttonTitle)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.88) : .white.opacity(0.40))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(model.controls.buttonEnabled ? 0.08 : 0.04))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                            .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.controls.buttonEnabled)
                 }
-                .buttonStyle(.plain)
-                .disabled(!model.controls.buttonEnabled)
             }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
         }
         .padding(.horizontal, 16)
         .padding(.top, 8)

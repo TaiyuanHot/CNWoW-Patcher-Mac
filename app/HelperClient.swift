@@ -279,7 +279,7 @@ struct HelperProtocolSession {
             state.staleReason = ""
             state.lastPeerResponseAt = now
             state.lastValidSnapshotAt = nil
-            state.helperBuild = kv["build"].flatMap(Int.init)
+            state.helperBuildState = HelperClient.parseBuildState(kv["build"])
 
             if let v = kv["sip"] { state.sipStatus = HelperClient.parseSIPStatusValue(v) }
             if let v = kv["daemon"] { state.daemonMode = (v == "1") }
@@ -1038,6 +1038,17 @@ final class HelperClient {
         }
     }
 
+    /// R27 C42: Strict positive decimal parser for READY build= field (distinguishes missing vs malformed vs valid).
+    static func parseBuildState(_ raw: String?) -> HelperBuildState {
+        guard let raw = raw else { return .missing }
+        guard !raw.isEmpty,
+              raw.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let b = Int(raw), b > 0, String(b) == raw else {
+            return .malformed(raw)
+        }
+        return .valid(b)
+    }
+
     static func parseSIPStatusValue(_ raw: String) -> SIPDebugStatus {
         switch raw {
         case "1": return .allowed
@@ -1140,7 +1151,7 @@ final class HelperClient {
         if tag == "READY" {
             state.phase = .ready
             state.protocolIncompatible = false
-            state.helperBuild = kv["build"].flatMap(Int.init)
+            state.helperBuildState = HelperClient.parseBuildState(kv["build"])
             if let v = kv["sip"] { state.sipStatus = HelperClient.parseSIPStatusValue(v) }
             if let v = kv["daemon"] { state.daemonMode = (v == "1") }
             if let v = kv["ver"] { state.helperVersion = v }

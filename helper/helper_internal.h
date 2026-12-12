@@ -263,9 +263,12 @@ typedef enum {
     CACHE_LOAD_FAILED  = 2,
 } cache_load_status_t;
 
+typedef bool (*cache_pre_commit_fn_t)(void *ctx);
+
 typedef struct {
     bool entry_accepted;    /* true iff !add_entry or add_entry was accepted into in-memory cache */
     bool entry_conflict;    /* true iff add_entry was rejected due to same-UUID conflict */
+    bool commit_aborted;    /* true iff pre_commit_check_locked aborted commit (e.g. C45 session revoked) */
     bool evicted_old;       /* true iff add_entry evicted an oldest dynamic record */
     bool wrote_disk;        /* true iff atomic disk write succeeded */
     bool recovery_conflict; /* true iff degraded-cache recovery discarded >=1 conflicting session record */
@@ -418,6 +421,20 @@ cache_load_status_t read_offsets_stage_from_dir(
     cache_read_fn_t read_fn,
     offset_entry_t *stage,
     int *stage_count
+);
+bool sync_and_persist_offsets_checked(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    bool add_entry,
+    const char *uuid,
+    uint64_t uncensor_rva,
+    uint64_t cvar_ptr_rva,
+    cache_pre_commit_fn_t pre_commit_check_locked,
+    void *pre_commit_ctx,
+    cache_sync_result_t *out_res
 );
 bool sync_and_persist_offsets_detailed(
     const char *dir,
