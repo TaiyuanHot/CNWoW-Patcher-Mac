@@ -247,8 +247,8 @@ cat > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/Info.plist" << 'EOF'
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>stub</string>
   <key>CFBundleIdentifier</key><string>com.cnwow.test.dmg</string>
-  <key>CFBundleShortVersionString</key><string>3.0.0-beta.1</string>
-  <key>CFBundleVersion</key><string>3010</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0-beta.2</string>
+  <key>CFBundleVersion</key><string>3011</string>
 </dict></plist>
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
