@@ -311,6 +311,9 @@ uint32_t cnwow_ctor_find_default_field(const uint32_t *insns, int n);
 uint64_t cnwow_resolve_cvar_slot_addr(uint64_t base, const cnwow_binary_info_t *bin, uint64_t cvar_ptr_rva);
 
 /* Anti-censorship pin loop: writes 0 to (base + rva) for duration_ms, ONLY if rva is inside __DATA */
+#define CNWOW_PIN_CVAR_POLL_MS       2ULL  /* 2B: time-driven recheck interval for verified CVar* in Phase 1 */
+#define CNWOW_PIN_CROSS_PAGE_POLL_MS 1ULL  /* 2B: time-driven pre-init poll interval for cross-page CVar* slot */
+
 typedef struct {
     bool ok;
     bool used_remap;            /* true = mach_vm_remap direct shared-RAM pin (~ns latency) */
@@ -322,9 +325,13 @@ typedef struct {
     uint8_t last_seen_val;
     int32_t cvar_val_after;     /* [cvar_ptr + 0x14] after pin window, or -1 if unknown */
     uint64_t saw_nonzero_cnt;   /* how many times WoW flipped default byte to non-zero during startup */
-    uint64_t late_intercepts;   /* how many times WoW flipped default byte to non-zero during post-startup guard */
+    uint64_t late_intercepts;   /* how many times WoW flipped default byte or CVar* during post-startup guard */
     uint64_t cvar_init_ms;      /* ms when verified overrideArchive CVar* appeared */
     uint64_t elapsed_ms;
+    uint64_t cvar_vm_reads;     /* 2B: Mach VM read calls performed for CVar* polling/verification */
+    uint64_t cvar_zero_writes;  /* 2B: actual 1->0 writes to [CVar* + 0x14] */
+    uint64_t phase1_iters;      /* 2B: Phase 1 spin loop iterations */
+    uint64_t phase1_cpu_us;     /* 2B: Phase 1 worker thread CPU time (CLOCK_THREAD_CPUTIME_ID delta, us) */
     kern_return_t last_kr;
     cnwow_id_fail_t identity_fail; /* structured running-image/instance identity failure reason */
     char error[256];

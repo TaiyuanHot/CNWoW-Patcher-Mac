@@ -374,6 +374,29 @@ static void *wow_sim_thread(void *arg) {
 }
 
 typedef struct {
+    _Atomic uint64_t *wait_p1_ns;
+} test5k_sim_args_t;
+
+static void *test5k_direct_cvar_sim_thread(void *arg) {
+    test5k_sim_args_t *sa = (test5k_sim_args_t *)arg;
+    /* Startup init at t=40ms */
+    usleep(40000);
+    atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
+    atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar, memory_order_release);
+
+    /* Wait strictly until Phase 1 finishes and Phase 2 E-core guard is active */
+    for (int i = 0; i < 4000 && atomic_load_explicit(sa->wait_p1_ns, memory_order_acquire) == 0; i++) {
+        usleep(1000);
+    }
+    usleep(80000);
+    /* Mutate ONLY [CVar* + 0x14] = 1 WITHOUT flipping default_byte (keeps default_byte == 0) */
+    atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
+    return NULL;
+}
+
+typedef struct {
     uint64_t cptr;
     uint32_t fval_init;
     uint32_t val_init;
@@ -1669,6 +1692,47 @@ int main(int argc, char **argv) {
                         printf("[Test 5j TimeCancelR8] P1_lag=%lluus(in_flight=%d) P2_lag=%llums(in_flight=%d)\n",
                                (unsigned long long)lag1_us, p1_in_flight ? 1 : 0,
                                (unsigned long long)lag2_ms, p2_in_flight ? 1 : 0);
+                    }
+
+                    /* 5k (2B): Throttled CVar* polling, zero periodic dirty writes & Phase 2 direct CVar* guard */
+                    {
+                        memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                        memcpy(g_fake_cvar.name, "overrideArchive", 16);
+                        atomic_store(&g_fake_default_byte, 0);
+                        atomic_store(&g_fake_cvar_slot, 0);
+                        atomic_store(&g_fake_cvar.fval, 0);
+                        atomic_store(&g_fake_cvar.val, 0);
+                        _Atomic uint64_t p1_done_ns = 0;
+                        test5k_sim_args_t sa = { &p1_done_ns };
+                        pthread_t sim5k;
+                        pthread_create(&sim5k, NULL, test5k_direct_cvar_sim_thread, &sa);
+                        running = 1;
+                        cnwow_pin_report_t rep5k;
+                        bool ok_5k = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, def_rva, slot_rva,
+                            3000, 900, &running, on_test5j_phase1_done, &p1_done_ns, &rep5k
+                        );
+                        pthread_join(sim5k, NULL);
+
+                        uint32_t final_cvar_5k = atomic_load(&g_fake_cvar.val);
+                        uint8_t final_def_5k = atomic_load(&g_fake_default_byte);
+                        /* Exact real-write accounting: 1 fault-in + saw_nonzero_cnt + cvar_zero_writes (ZERO periodic dirty writes!) */
+                        uint64_t exp_writes_5k = 1ULL + rep5k.saw_nonzero_cnt + rep5k.cvar_zero_writes;
+                        printf("[Test 5k 2BThrottle]   ok=%d vm_reads=%llu writes=%llu(exp=%llu) cvar_zero=%llu late=%llu p1_cpu=%lluus p1_iters=%llu final=%u/%u\n",
+                               ok_5k, (unsigned long long)rep5k.cvar_vm_reads,
+                               (unsigned long long)rep5k.writes_ok, (unsigned long long)exp_writes_5k,
+                               (unsigned long long)rep5k.cvar_zero_writes, (unsigned long long)rep5k.late_intercepts,
+                               (unsigned long long)rep5k.phase1_cpu_us, (unsigned long long)rep5k.phase1_iters,
+                               final_def_5k, final_cvar_5k);
+                        if (!ok_5k || !rep5k.used_remap ||
+                            rep5k.cvar_vm_reads == 0 || rep5k.cvar_vm_reads >= 600ULL ||
+                            rep5k.writes_ok != exp_writes_5k ||
+                            rep5k.cvar_zero_writes < 2ULL || rep5k.late_intercepts < 1ULL ||
+                            rep5k.phase1_iters == 0 || rep5k.phase1_cpu_us == 0 ||
+                            final_def_5k != 0 || final_cvar_5k != 0) {
+                            printf("  FAIL Test 5k 2B throttle / zero dirty writes / Phase 2 direct CVar guard!\n");
+                            fails++;
+                        }
                     }
                 }
             }

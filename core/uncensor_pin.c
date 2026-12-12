@@ -29,6 +29,12 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
 }
 
+static uint64_t thread_cpu_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
 static size_t read_cvar_prefix(mach_port_t task, uint64_t addr, uint8_t *buf, size_t cap) {
     if (!cnwow_int_is_valid_user_ptr(addr) || cap == 0) return 0;
     if (cnwow_vm_read(task, addr, buf, cap)) return cap;
@@ -121,12 +127,14 @@ typedef enum {
 static cvar_guard_res_t try_zero_cvar_val(
     mach_port_t task,
     uint64_t cptr,
-    uint64_t *verified_cptr
+    uint64_t *verified_cptr,
+    uint64_t *io_vm_reads
 ) {
     if (!cnwow_int_is_valid_user_ptr(cptr)) {
         return CVAR_GUARD_UNVERIFIED;
     }
     if (!verified_cptr || *verified_cptr != cptr) {
+        if (io_vm_reads) (*io_vm_reads)++;
         if (!cvar_obj_is_override_archive(task, cptr)) {
             return CVAR_GUARD_UNVERIFIED;
         }
@@ -134,6 +142,7 @@ static cvar_guard_res_t try_zero_cvar_val(
     }
 
     uint32_t pair[2] = {0, 0};
+    if (io_vm_reads) (*io_vm_reads)++;
     if (!cnwow_vm_read(task, cptr + 0x10ULL, pair, sizeof(pair))) {
         return CVAR_GUARD_MISMATCH;
     }
@@ -361,6 +370,7 @@ bool cnwow_pin_uncensor_inst_ex(
     }
 
     uint64_t start_ms = monotonic_ms();
+    uint64_t cpu_start_us = thread_cpu_us();
     uint64_t max_wait_ms = (duration_ms < 8000u) ? 8000ULL : (uint64_t)duration_ms;
     uint64_t hard_end_ms = start_ms + max_wait_ms;
 
@@ -370,12 +380,13 @@ bool cnwow_pin_uncensor_inst_ex(
 
     if (remapped) {
         /*
-         * Phase 1 — Startup Nanosecond Pin (Layer 1 + Layer 2):
-         * - Polls WoW's physical __DATA page directly (~2 ns/iter)
-         * - Immediately zeroes default_ptr whenever WoW flips it to 1
-         * - Detects when verified overrideArchive CVar* (cvar_slot_ptr or cross-page VM read)
-         *   appears and safely zeroes [CVar* + 0x14] (only after verifying object ownership
-         *   + 1 -> 0 bool pair) for 350ms post-init to guarantee StartupService reads 0.
+         * Phase 1 — Startup Nanosecond Pin (2B throttled CVar* governance + zero dirty-store waste):
+         * - Polls WoW's physical __DATA page directly (~2 ns/iter) with ZERO periodic no-op writes
+         *   (writes ONLY on initial pin and actual non-zero flips, preventing cache-line ping-pong).
+         * - Detects brand-new overrideArchive CVar* immediately (nanosecond reaction on same-page slot),
+         *   verifies object ownership + bool pair, and zeroes [CVar* + 0x14].
+         * - Once verified, re-checks [CVar* + 0x14] on a time-driven 2ms cadence (or immediately on
+         *   any default_ptr flip / pointer change), cutting kernel mach_vm_read syscalls by >99.9%.
          */
         default_ptr = (_Atomic uint8_t *)(uintptr_t)(local_addr + (target_addr - map_start));
         cvar_slot_ptr = cvar_same_page
@@ -383,37 +394,47 @@ bool cnwow_pin_uncensor_inst_ex(
             : NULL;
 
         atomic_store_explicit(default_ptr, 0, memory_order_release);
+        if (report->writes_ok == 0) report->writes_ok++;
 
         bool saw_cvar = false;
         uint64_t last_unverified_cptr = 0;
         uint64_t next_cvar_verify_ms = 0;
+        uint64_t next_verified_cvar_ms = 0;
+        uint64_t next_cross_page_ms = 0;
+        bool cross_page_read_once = false;
         uint64_t post_cvar_end_ms = hard_end_ms;
         uint64_t iters = 0;
-        uint64_t last_cvar_check_iter = 0;
         bool cvar_checked_once = false;
 
         uint64_t next_liveness_ms = start_ms + 100ULL;
         uint64_t last_clock_ms = start_ms;
 
         while (is_running_flag(running_flag)) {
+            bool default_flipped = false;
             uint8_t v = atomic_load_explicit(default_ptr, memory_order_acquire);
             if (v != 0) {
                 atomic_store_explicit(default_ptr, 0, memory_order_release);
                 report->saw_nonzero_cnt++;
                 report->writes_ok++;
+                default_flipped = true;
             }
 
-            if (cvar_slot_ptr || (cvar_slot_addr != 0 && (iters & 4095ULL) == 0)) {
+            if (cvar_slot_ptr ||
+                (cvar_slot_addr != 0 &&
+                 (default_flipped || !cross_page_read_once || last_clock_ms >= next_cross_page_ms))) {
                 uint64_t cptr = 0;
                 if (cvar_slot_ptr) {
                     cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
                 } else {
+                    cross_page_read_once = true;
+                    report->cvar_vm_reads++;
                     (void)cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr));
+                    next_cross_page_ms = last_clock_ms + (saw_cvar ? CNWOW_PIN_CVAR_POLL_MS : CNWOW_PIN_CROSS_PAGE_POLL_MS);
                 }
                 if (cnwow_int_is_valid_user_ptr(cptr)) {
                     bool do_check = false;
                     if (cptr == verified_cptr) {
-                        if (!cvar_checked_once || (iters - last_cvar_check_iter) >= 512ULL) {
+                        if (!cvar_checked_once || default_flipped || last_clock_ms >= next_verified_cvar_ms) {
                             do_check = true;
                         }
                     } else if (cptr != last_unverified_cptr) {
@@ -426,23 +447,25 @@ bool cnwow_pin_uncensor_inst_ex(
 
                     if (do_check) {
                         cvar_checked_once = true;
-                        last_cvar_check_iter = iters;
-                        cvar_guard_res_t gres = try_zero_cvar_val(task, cptr, &verified_cptr);
+                        cvar_guard_res_t gres = try_zero_cvar_val(task, cptr, &verified_cptr, &report->cvar_vm_reads);
+                        uint64_t now_chk = monotonic_ms();
+                        last_clock_ms = now_chk;
                         if (gres == CVAR_GUARD_UNVERIFIED) {
                             last_unverified_cptr = cptr;
-                            next_cvar_verify_ms = monotonic_ms() + 20ULL;
+                            next_cvar_verify_ms = now_chk + 20ULL;
                         } else {
                             last_unverified_cptr = 0;
+                            next_verified_cvar_ms = now_chk + CNWOW_PIN_CVAR_POLL_MS;
                             if (!saw_cvar) {
                                 saw_cvar = true;
-                                uint64_t now = monotonic_ms();
-                                report->cvar_init_ms = now - start_ms;
+                                report->cvar_init_ms = now_chk - start_ms;
                                 /* Stay active 350ms past CVar creation so StartupService completes */
-                                post_cvar_end_ms = now + 350ULL;
+                                post_cvar_end_ms = now_chk + 350ULL;
                                 if (post_cvar_end_ms > hard_end_ms) post_cvar_end_ms = hard_end_ms;
                             }
                             if (gres == CVAR_GUARD_ZEROED) {
                                 report->writes_ok++;
+                                report->cvar_zero_writes++;
                             }
                         }
                     }
@@ -450,10 +473,6 @@ bool cnwow_pin_uncensor_inst_ex(
             }
 
             iters++;
-            if ((iters & 4095ULL) == 0) {
-                atomic_store_explicit(default_ptr, 0, memory_order_release);
-                report->writes_ok++;
-            }
             /* R8: Sample monotonic clock in small bounded batches (64 iters) so deadline
              * & liveness checks remain time-driven independent of loop-body latency. */
             if ((iters & 63ULL) == 0) {
@@ -469,6 +488,7 @@ bool cnwow_pin_uncensor_inst_ex(
                 }
             }
         }
+        report->phase1_iters = iters;
     } else {
         /* Fallback: zero-sleep tight mach_vm_write loop (time-driven deadline & liveness) */
         uint64_t end_ms = start_ms + (uint64_t)duration_ms;
@@ -497,9 +517,14 @@ bool cnwow_pin_uncensor_inst_ex(
                 usleep(500);
             }
         }
+        report->phase1_iters = iters;
     }
 
     report->elapsed_ms = monotonic_ms() - start_ms;
+    {
+        uint64_t cpu_end_us = thread_cpu_us();
+        report->phase1_cpu_us = (cpu_end_us >= cpu_start_us) ? (cpu_end_us - cpu_start_us) : 0ULL;
+    }
 
     uint8_t after_val = 0;
     if (cnwow_vm_read(task, target_addr, &after_val, 1)) {
@@ -517,9 +542,9 @@ bool cnwow_pin_uncensor_inst_ex(
 
     /*
      * Phase 2 — Low-Power Login/Hotfix Re-Registration Guard (up to guard_total_ms, e.g. 20s):
-     * Drops to E-core UTILITY QoS and checks shared physical RAM once every 50ms (~0.00% CPU,
-     * zero syscalls unless WoW re-registers overrideArchive=1 during login). Releases task port
-     * and mapping immediately on window end or target exit.
+     * Drops to E-core UTILITY QoS and checks shared physical RAM + CVar* once every 50ms (~0.00% CPU).
+     * Catches both default-byte resets AND direct [CVar* + 0x14] mutations during login/hotfix.
+     * Releases task port and mapping immediately on window end or target exit.
      */
     if (report->ok && guard_total_ms > 0 && is_running_flag(running_flag)) {
         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
@@ -540,24 +565,14 @@ bool cnwow_pin_uncensor_inst_ex(
                 next_liveness_ms = now_after + 1000ULL;
                 if (kill(pid, 0) != 0 && errno == ESRCH) break;
             }
+            bool default_reset = false;
             if (remapped && default_ptr) {
                 uint8_t v = atomic_load_explicit(default_ptr, memory_order_acquire);
                 if (v != 0) {
                     atomic_store_explicit(default_ptr, 0, memory_order_release);
                     report->late_intercepts++;
                     report->writes_ok++;
-                    if (cvar_slot_ptr) {
-                        uint64_t cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
-                        if (try_zero_cvar_val(task, cptr, &verified_cptr) == CVAR_GUARD_ZEROED) {
-                            report->writes_ok++;
-                        }
-                    } else if (cvar_slot_addr != 0) {
-                        uint64_t cptr = 0;
-                        if (cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr)) &&
-                            try_zero_cvar_val(task, cptr, &verified_cptr) == CVAR_GUARD_ZEROED) {
-                            report->writes_ok++;
-                        }
-                    }
+                    default_reset = true;
                 }
             } else {
                 uint8_t v = 0;
@@ -566,13 +581,27 @@ bool cnwow_pin_uncensor_inst_ex(
                     if (mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1) == KERN_SUCCESS) {
                         report->late_intercepts++;
                         report->writes_ok++;
-                        if (cvar_slot_addr != 0) {
-                            uint64_t cptr = 0;
-                            if (cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr)) &&
-                                try_zero_cvar_val(task, cptr, &verified_cptr) == CVAR_GUARD_ZEROED) {
-                                report->writes_ok++;
-                            }
-                        }
+                        default_reset = true;
+                    }
+                }
+            }
+
+            if (cvar_slot_ptr || cvar_slot_addr != 0) {
+                uint64_t cptr = 0;
+                if (cvar_slot_ptr) {
+                    cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
+                } else {
+                    report->cvar_vm_reads++;
+                    if (!cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr))) {
+                        cptr = 0;
+                    }
+                }
+                if (cnwow_int_is_valid_user_ptr(cptr) &&
+                    try_zero_cvar_val(task, cptr, &verified_cptr, &report->cvar_vm_reads) == CVAR_GUARD_ZEROED) {
+                    report->writes_ok++;
+                    report->cvar_zero_writes++;
+                    if (!default_reset) {
+                        report->late_intercepts++;
                     }
                 }
             }
