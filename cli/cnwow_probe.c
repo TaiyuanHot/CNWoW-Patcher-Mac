@@ -254,7 +254,9 @@ static int cmd_calibrate(void) {
     cnwow_calibration_t cal;
     if (cnwow_auto_calibrate(task, base, &bin, &cal)) {
         printf("[闸门 2 自动校准成功!]\n");
-        printf("  ARM64 RET 计数:     %u (__text 已解密)\n", cal.ret_count);
+        printf("  ARM64 RET 计数:     %u (__text 已解密, %u 线程: 读 %.2fms + 扫 %.2fms)\n",
+               cal.ret_count, cal.scan_threads,
+               (double)cal.read_text_us / 1000.0, (double)cal.scan_text_us / 1000.0);
         printf("  字符串引用 RVA:     0x%llX\n", (unsigned long long)cal.str_ref_rva);
         printf("  __cxa_guard RVA:    0x%llX\n", (unsigned long long)cal.guard_rva);
         printf("  CVarBool 对象 RVA:  0x%llX\n", (unsigned long long)cal.obj_rva);
@@ -262,6 +264,10 @@ static int cmd_calibrate(void) {
                (unsigned long long)cal.ctor_rva, cal.field_offset);
         printf("  >>> 反和谐目标 RVA: 0x%llX <<<\n", (unsigned long long)cal.uncensor_rva);
         printf("  CVar* 指针 RVA:     0x%llX\n", (unsigned long long)cal.cvar_ptr_rva);
+        if (cal.locale_db_found) {
+            printf("  g_LocaleDB RVA:     0x%llX (正式服 12.0 静态锚点)\n",
+                   (unsigned long long)cal.locale_db_rva);
+        }
         char def_byte_str[32] = {0};
         format_default_byte_str(&cal, def_byte_str, sizeof(def_byte_str));
         printf("  当前默认值字节:     %s\n", def_byte_str);

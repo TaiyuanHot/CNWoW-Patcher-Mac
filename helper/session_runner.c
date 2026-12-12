@@ -134,8 +134,98 @@ static bool real_calibrate_running_binary(
     const cnwow_binary_info_t *bin,
     cnwow_calibration_t *out
 ) {
+    if (!bin || !out) return false;
+    memset(out, 0, sizeof(*out));
+    out->cur_cvar_val = -1;
+
+    /* Fast path: attach once, poll 4-page __text decryption sentinel every 2ms (instead of
+     * blind 500ms retry sleeps), then immediately launch single-pass 4-thread calibration. */
+    uint64_t deadline_ms = helper_monotonic_ms() + 15000ULL;
+    mach_port_t task = MACH_PORT_NULL;
+    while (helper_is_running() && helper_monotonic_ms() < deadline_ms) {
+        if ((kill(pid, 0) != 0 && errno == ESRCH) ||
+            (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))) {
+            out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+            snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+            return false;
+        }
+        if (cnwow_attach_task(pid, &task) == KERN_SUCCESS && task != MACH_PORT_NULL) {
+            break;
+        }
+        usleep(2000);
+    }
+
+    if (task != MACH_PORT_NULL) {
+        if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+            mach_port_deallocate(mach_task_self(), task);
+            out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+            snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+            return false;
+        }
+        uint64_t base = 0;
+        char m[32] = {0};
+        while (helper_is_running() && helper_monotonic_ms() < deadline_ms) {
+            if (cnwow_get_main_base(task, &base, m, sizeof(m)) && base != 0) break;
+            usleep(1000);
+        }
+        if (base != 0) {
+            cnwow_binary_info_t live_bin;
+            char id_err[192] = {0};
+            if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err))) {
+                out->identity_fail = CNWOW_ID_FAIL_UNREADABLE;
+                snprintf(out->error, sizeof(out->error), "%s",
+                         id_err[0] ? id_err : "无法读取运行中进程镜像身份，已中止校准");
+                mach_port_deallocate(mach_task_self(), task);
+                return false;
+            }
+            if (!cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+                out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+                snprintf(out->error, sizeof(out->error), "%s",
+                         id_err[0] ? id_err : "运行中进程镜像身份与校准目标不一致");
+                mach_port_deallocate(mach_task_self(), task);
+                return false;
+            }
+
+            /* Poll 64 KB 4-page decryption sentinel every 2ms until __text decrypts */
+            uint64_t next_live_ms = helper_monotonic_ms() + 100ULL;
+            bool sentinel_ready = false;
+            while (helper_is_running() && helper_monotonic_ms() < deadline_ms) {
+                uint32_t sample_rets = 0;
+                if (cnwow_is_text_decrypted_sentinel(task, base, bin, &sample_rets)) {
+                    sentinel_ready = true;
+                    break;
+                }
+                uint64_t now_ms = helper_monotonic_ms();
+                if (now_ms >= next_live_ms) {
+                    next_live_ms = now_ms + 100ULL;
+                    if ((kill(pid, 0) != 0 && errno == ESRCH) ||
+                        (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))) {
+                        out->identity_fail = CNWOW_ID_FAIL_MISMATCH;
+                        snprintf(out->error, sizeof(out->error), "目标进程在校准完成前已退出或 PID 已复用");
+                        mach_port_deallocate(mach_task_self(), task);
+                        return false;
+                    }
+                }
+                usleep(2000);
+            }
+
+            if (sentinel_ready) {
+                if (cnwow_auto_calibrate(task, base, bin, out)) {
+                    mach_port_deallocate(mach_task_self(), task);
+                    return true;
+                }
+                if (out->terminal_error || out->identity_fail != CNWOW_ID_FAIL_NONE) {
+                    mach_port_deallocate(mach_task_self(), task);
+                    return false;
+                }
+            }
+        }
+        mach_port_deallocate(mach_task_self(), task);
+    }
+
+    /* Fallback retry loop (50ms cadence, up to 10s) for rare partial-decryption edge cases */
     real_cal_ctx_t ctx = { pid, expected_start_us, bin };
-    return run_calibrate_retry_loop(real_calibrate_attempt, &ctx, 60, 500000, out, NULL);
+    return run_calibrate_retry_loop(real_calibrate_attempt, &ctx, 200, 50000, out, NULL);
 }
 
 bool real_pin_target_binary(
@@ -540,6 +630,27 @@ void run_uncensor_target_with_ops(
                          sres.entry_conflict
                              ? "同 UUID 偏移记录与现有缓存冲突，已保留原有记录并拒绝提交"
                              : "校准记录未能写入偏移缓存");
+            } else if (cache_dir && cache_dir[0]) {
+                uint64_t sc_locale_rva = (flavor == CNWOW_FLAVOR_RETAIL) ? cal.locale_db_rva : 0ULL;
+                if (cal.guard_rva != 0ULL || sc_locale_rva != 0ULL) {
+                    char sidecar_path[1024];
+                    int sn = snprintf(sidecar_path, sizeof(sidecar_path), "%s/%s", cache_dir, SIDECAR_FILENAME);
+                    if (sn > 0 && (size_t)sn < sizeof(sidecar_path)) {
+                        sidecar_offset_entry_t sc;
+                        memset(&sc, 0, sizeof(sc));
+                        sc.schema_ver = SIDECAR_SCHEMA_VER;
+                        snprintf(sc.uuid, sizeof(sc.uuid), "%s", bin.uuid_str);
+                        sc.bound_uncensor_rva = cal.uncensor_rva;
+                        sc.bound_cvar_ptr_rva = cal.cvar_ptr_rva;
+                        sc.cxa_guard_rva = cal.guard_rva;
+                        sc.locale_db_rva = sc_locale_rva;
+                        (void)sync_and_persist_sidecar_at_ex(
+                            cache_dir, sidecar_path, cache_uid,
+                            ops->cache_read, ops->cache_write,
+                            &sc, NULL, NULL
+                        );
+                    }
+                }
             }
         }
 

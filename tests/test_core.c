@@ -130,6 +130,7 @@ typedef struct {
     cnwow_binary_info_t bin;
     uint8_t *text_mem;
     uint8_t *data_mem;
+    uint8_t *dconst_mem;
     bool require_aligned_fallback;
     bool alignment_violated;
     uint32_t aligned_page_reads;
@@ -267,6 +268,14 @@ static bool mock_cal_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
             vm->ok_watch_hits++;
         }
         return true;
+    }
+    if (vm->dconst_mem && vm->bin.data_const_sect_size > 0) {
+        uint64_t dc_lo = vm->base + vm->bin.data_const_sect_rva;
+        uint64_t dc_hi = dc_lo + vm->bin.data_const_sect_size;
+        if (addr >= dc_lo && end <= dc_hi) {
+            memcpy(buf, vm->dconst_mem + (addr - dc_lo), len);
+            return true;
+        }
     }
     return false;
 }
@@ -3249,6 +3258,139 @@ int main(int argc, char **argv) {
                 fails++;
             }
         }
+    }
+
+    /* ---- Test 7b & 7c: 4-Thread Parallel Single-Pass Calibration (overrideArchive + DB2Meta_Locale -> g_LocaleDB)
+     *                    & 4-Page __text Decryption Sentinel ---- */
+    {
+        const size_t BIG_TEXT = 2 * 1024 * 1024; /* 2 MB -> engages 4-thread parallel scanner */
+        const size_t DATA_SZ  = 0x20000;
+        const size_t DC_SZ    = 0x10000;
+        uint8_t *tmem = (uint8_t *)calloc(1, BIG_TEXT);
+        uint8_t *dmem = (uint8_t *)calloc(1, DATA_SZ);
+        uint8_t *dcmem = (uint8_t *)calloc(1, DC_SZ);
+        if (!tmem || !dmem || !dcmem) {
+            printf("  FAIL Test 7b OOM\n");
+            fails++;
+        } else {
+            mock_cal_vm_t vm;
+            memset(&vm, 0, sizeof(vm));
+            vm.base = 0x1024C8000ULL;
+            vm.text_mem = tmem;
+            vm.data_mem = dmem;
+            vm.dconst_mem = dcmem;
+            vm.bin.valid = true;
+            snprintf(vm.bin.uuid_str, sizeof(vm.bin.uuid_str), "AABBCCDD-1122-3344-5566-778899001122");
+            vm.bin.text_vmaddr = 0x100000000ULL;
+            vm.bin.text_vmsize = 0x300000ULL;
+            vm.bin.text_sect_rva = 0x4000ULL;
+            vm.bin.text_sect_size = BIG_TEXT;
+            vm.bin.data_const_start = 0x400000ULL;
+            vm.bin.data_const_end = 0x400000ULL + DC_SZ;
+            vm.bin.data_const_sect_rva = 0x401000ULL;
+            vm.bin.data_const_sect_size = DC_SZ - 0x1000ULL;
+            vm.bin.data_rva_start = 0x500000ULL;
+            vm.bin.data_rva_end = 0x500000ULL + DATA_SZ;
+            vm.bin.has_override_str = true;
+            vm.bin.override_str_rva = 0x280617ULL;
+            vm.bin.has_locale_str = true;
+            vm.bin.locale_str_rva = 0x2812B7ULL;
+
+            /* 7c: Decryption sentinel — 0 RETs -> false; 20 RETs across 4 sample pages -> true */
+            uint32_t s_rets0 = 999u, s_rets1 = 0u;
+            bool sent0 = cnwow_is_text_decrypted_sentinel_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &s_rets0);
+            static const uint32_t kPcts[4] = { 10u, 35u, 60u, 85u };
+            for (int p = 0; p < 4; p++) {
+                uint64_t off = ((vm.bin.text_sect_size / 100ULL) * (uint64_t)kPcts[p]) & ~3ULL;
+                for (int r = 0; r < 5; r++) {
+                    mock_cal_put_insn(&vm, vm.bin.text_sect_rva + off + (uint64_t)r * 4ULL, 0xd65f03c0u);
+                }
+            }
+            bool sent1 = cnwow_is_text_decrypted_sentinel_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &s_rets1);
+            cnwow_binary_info_t tiny_bin = vm.bin;
+            tiny_bin.text_sect_size = 0x4000ULL;
+            bool sent_tiny = cnwow_is_text_decrypted_sentinel_with_reader(mock_cal_vm_read, &vm, vm.base, &tiny_bin, NULL);
+            printf("[Test 7c Sentinel]     enc=%d(rets=%u) dec=%d(rets=%u) tiny=%d\n",
+                   sent0 ? 1 : 0, s_rets0, sent1 ? 1 : 0, s_rets1, sent_tiny ? 1 : 0);
+            if (sent0 || s_rets0 != 0u || !sent1 || s_rets1 < 16u || !sent_tiny) {
+                printf("  FAIL Test 7c decryption sentinel!\n");
+                fails++;
+            }
+
+            /* 7b-1: Valid 4-thread single-pass calibration resolving BOTH overrideArchive & g_LocaleDB */
+            const uint64_t DB2_META_OFF = 0x520ULL; /* inside dconst_sect */
+            const uint64_t DB2_META_RVA = vm.bin.data_const_sect_rva + DB2_META_OFF;
+            const uint64_t LOCALE_DB_RVA = 0x508668ULL;
+            const uint64_t GUARD_RVA = 0x5115D0ULL;
+            const uint64_t CTOR_RVA = 0x10000ULL;
+            const uint64_t DB2_CTOR_RVA = 0x12000ULL;
+            const uint64_t OV_SITE_RVA = 0x180400ULL;  /* in chunk 2 (cross-thread) */
+            const uint64_t LOC_SITE_RVA = 0x050544ULL; /* in chunk 1 (different thread) */
+
+            write_u64(dcmem + DB2_META_OFF + 0x00u, vm.base + vm.bin.locale_str_rva);
+            write_u64(dcmem + DB2_META_OFF + 0x08u, 0x00000007000C3BAAULL); /* fdid=801706, field_cnt=7 */
+            write_u64(dcmem + DB2_META_OFF + 0x58u, 0x3F85ABB700000000ULL); /* table_hash=0x3F85ABB7 */
+
+            mock_cal_emit_simple_ctor(&vm, CTOR_RVA);
+            mock_cal_emit_site(&vm, OV_SITE_RVA, GUARD_RVA, 0x20u, CTOR_RVA);
+
+            /* Emit exact Retail ARM64 DB2Storage::DB2Storage(&g_LocaleDB, &DB2Meta_Locale) global ctor */
+            mock_cal_put_insn(&vm, LOC_SITE_RVA - 4, 0xd65f03c0u); /* preceding function RET */
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 0,  enc_adrp(19, LOC_SITE_RVA + 0, LOCALE_DB_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 4,  enc_add_imm(19, 19, (uint32_t)(LOCALE_DB_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 8,  enc_adrp(1, LOC_SITE_RVA + 8, DB2_META_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 12, enc_add_imm(1, 1, (uint32_t)(DB2_META_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 16, 0xaa1303e0u); /* MOV X0, X19 */
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 20, enc_bl(LOC_SITE_RVA + 20, DB2_CTOR_RVA));
+
+            cnwow_calibration_t cal;
+            bool ok7b = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal);
+            printf("[Test 7b ParallelCal]  ok=%d threads=%u uncensor=0x%llX locale_db=0x%llX(found=%d) read=%lluus scan=%lluus\n",
+                   ok7b ? 1 : 0, cal.scan_threads,
+                   (unsigned long long)cal.uncensor_rva,
+                   (unsigned long long)cal.locale_db_rva, cal.locale_db_found ? 1 : 0,
+                   (unsigned long long)cal.read_text_us, (unsigned long long)cal.scan_text_us);
+            if (!ok7b || cal.scan_threads != 4u ||
+                cal.uncensor_rva != GUARD_RVA + 0x20ULL + 0xC8ULL ||
+                !cal.locale_db_found || cal.locale_db_rva != LOCALE_DB_RVA) {
+                printf("  FAIL Test 7b-1 parallel single-pass calibration!\n");
+                fails++;
+            }
+
+            /* 7b-2: Duplicate DB2Meta_Locale -> locale_db fails closed (=0) WITHOUT breaking overrideArchive! */
+            write_u64(dcmem + DB2_META_OFF + 0x200u + 0x00u, vm.base + vm.bin.locale_str_rva);
+            write_u64(dcmem + DB2_META_OFF + 0x200u + 0x08u, 0x00000007000C3BAAULL);
+            write_u64(dcmem + DB2_META_OFF + 0x200u + 0x58u, 0x3F85ABB700000000ULL);
+            cnwow_calibration_t cal_dup;
+            bool ok7b_dup = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal_dup);
+            if (!ok7b_dup || cal_dup.locale_db_found || cal_dup.locale_db_rva != 0ULL ||
+                cal_dup.uncensor_rva != GUARD_RVA + 0x20ULL + 0xC8ULL) {
+                printf("  FAIL Test 7b-2 duplicate DB2Meta_Locale must fail-closed on locale_db while keeping overrideArchive!\n");
+                fails++;
+            }
+
+            /* 7b-3: Single DB2Meta_Locale but two conflicting g_LocaleDB ctor sites -> locale_db fails closed (=0)! */
+            memset(dcmem + DB2_META_OFF + 0x200u, 0, 0x70u);
+            const uint64_t LOC_SITE2_RVA = 0x1A0544ULL;
+            const uint64_t LOCALE_DB2_RVA = 0x509778ULL;
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA - 4, 0xd65f03c0u);
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 0,  enc_adrp(19, LOC_SITE2_RVA + 0, LOCALE_DB2_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 4,  enc_add_imm(19, 19, (uint32_t)(LOCALE_DB2_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 8,  enc_adrp(1, LOC_SITE2_RVA + 8, DB2_META_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 12, enc_add_imm(1, 1, (uint32_t)(DB2_META_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 16, 0xaa1303e0u);
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 20, enc_bl(LOC_SITE2_RVA + 20, DB2_CTOR_RVA));
+            cnwow_calibration_t cal_amb;
+            bool ok7b_amb = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal_amb);
+            if (!ok7b_amb || cal_amb.locale_db_found || cal_amb.locale_db_rva != 0ULL ||
+                cal_amb.uncensor_rva != GUARD_RVA + 0x20ULL + 0xC8ULL) {
+                printf("  FAIL Test 7b-3 conflicting g_LocaleDB candidates must fail-closed on locale_db!\n");
+                fails++;
+            }
+        }
+        free(tmem);
+        free(dmem);
+        free(dcmem);
     }
 
     printf("\n=== CORE TESTS: %s (fails=%d) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);

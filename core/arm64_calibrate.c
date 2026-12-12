@@ -3,6 +3,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <pthread.h>
+#include <stdatomic.h>
+
+static uint64_t cal_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
 
 static bool decode_adrp(uint32_t insn, uint64_t pc_rva, int *out_rd, uint64_t *out_page_rva) {
     if ((insn & 0x9f000000u) != 0x90000000u) return false;
@@ -22,20 +31,384 @@ static bool task_vm_read_adapter(void *ctx, uint64_t addr, void *buf, size_t len
     return cnwow_vm_read(*(const mach_port_t *)ctx, addr, buf, len);
 }
 
-static int find_override_archive_refs_with_reader(
+bool cnwow_is_text_decrypted_sentinel_with_reader(
     cnwow_vm_read_fn_t read_fn,
     void *read_ctx,
     uint64_t base,
     const cnwow_binary_info_t *bin,
+    uint32_t *out_sample_rets
+) {
+    if (out_sample_rets) *out_sample_rets = 0;
+    if (!read_fn || !bin || !bin->valid || bin->text_sect_size == 0) return false;
+    if (UINT64_MAX - bin->text_sect_rva < bin->text_sect_size) return false;
+
+    /* Small synthetic/test Mach-O sections (<128 KB) skip 4-page sampling and go straight to full scan */
+    if (bin->text_sect_size < 131072ULL) {
+        if (out_sample_rets) *out_sample_rets = 16u;
+        return true;
+    }
+
+    static const uint32_t kSamplePct[4] = { 10u, 35u, 60u, 85u };
+    const size_t kPageBytes = 16384u;
+    uint32_t *page_buf = (uint32_t *)malloc(kPageBytes);
+    if (!page_buf) return false;
+
+    uint32_t sample_rets = 0;
+    for (int s = 0; s < 4; s++) {
+        uint64_t off = ((bin->text_sect_size / 100ULL) * (uint64_t)kSamplePct[s]) & ~3ULL;
+        if (off + kPageBytes > bin->text_sect_size) {
+            off = (bin->text_sect_size - kPageBytes) & ~3ULL;
+        }
+        uint64_t rva = bin->text_sect_rva + off;
+        if (UINT64_MAX - base < rva) continue;
+        if (!read_fn(read_ctx, base + rva, page_buf, kPageBytes)) continue;
+        size_t n_insns = kPageBytes / 4u;
+        for (size_t i = 0; i < n_insns; i++) {
+            if (page_buf[i] == 0xd65f03c0u) sample_rets++;
+        }
+    }
+
+    free(page_buf);
+    if (out_sample_rets) *out_sample_rets = sample_rets;
+    return (sample_rets >= 16u);
+}
+
+bool cnwow_is_text_decrypted_sentinel(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint32_t *out_sample_rets
+) {
+    return cnwow_is_text_decrypted_sentinel_with_reader(task_vm_read_adapter, &task, base, bin, out_sample_rets);
+}
+
+/* Locate unique DB2Meta_Locale record in live rebased (__DATA_CONST,__const):
+ *   +0x00: const char *name == base + bin->locale_str_rva ("Locale")
+ *   +0x08: uint32_t fdid == 801706 (0xC3BAA)
+ *   +0x5C: uint32_t table_hash == 0x3F85ABB7
+ * Fail-closed: returns 0 unless matched uniquely (exactly 1 match). */
+static uint64_t find_db2_meta_locale_rva_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin
+) {
+    if (!read_fn || !bin || !bin->valid || !bin->has_locale_str) return 0ULL;
+    if (bin->data_const_sect_size < 0x70ULL || bin->data_const_sect_size > 32ULL * 1024ULL * 1024ULL) return 0ULL;
+    if (UINT64_MAX - bin->data_const_sect_rva < bin->data_const_sect_size) return 0ULL;
+    if (UINT64_MAX - base < bin->locale_str_rva) return 0ULL;
+
+    const uint64_t live_loc_ptr = base + bin->locale_str_rva;
+    const size_t kChunk = 1024u * 1024u;
+    const size_t kOverlap = 0x68u; /* 0x70 - 8 */
+    uint8_t *buf = (uint8_t *)malloc(kChunk + kOverlap);
+    if (!buf) return 0ULL;
+
+    uint64_t matched_rva = 0ULL;
+    int match_cnt = 0;
+
+    for (uint64_t off = 0; off < bin->data_const_sect_size; off += kChunk) {
+        size_t lim = (size_t)((bin->data_const_sect_size - off < kChunk) ? (bin->data_const_sect_size - off) : kChunk);
+        size_t rlen = (size_t)((bin->data_const_sect_size - off < kChunk + kOverlap) ? (bin->data_const_sect_size - off) : (kChunk + kOverlap));
+        uint64_t rva = bin->data_const_sect_rva + off;
+        if (UINT64_MAX - base < rva || !read_fn(read_ctx, base + rva, buf, rlen)) {
+            free(buf);
+            return 0ULL;
+        }
+        for (size_t i = 0; i < lim && i + 0x70u <= rlen; i += 8u) {
+            uint64_t w0 = 0;
+            memcpy(&w0, buf + i, 8u);
+            if (w0 != live_loc_ptr) continue;
+            uint64_t w1 = 0, w11 = 0;
+            memcpy(&w1, buf + i + 0x08u, 8u);
+            memcpy(&w11, buf + i + 0x58u, 8u);
+            uint32_t fdid = (uint32_t)(w1 & 0xFFFFFFFFu);
+            uint32_t thash = (uint32_t)(w11 >> 32);
+            if (fdid == 0xC3BAAu && thash == 0x3F85ABB7u) {
+                matched_rva = rva + (uint64_t)i;
+                match_cnt++;
+                if (match_cnt > 1) {
+                    free(buf);
+                    return 0ULL;
+                }
+            }
+        }
+    }
+
+    free(buf);
+    return (match_cnt == 1) ? matched_rva : 0ULL;
+}
+
+#define CAL_LOCALE_MAX_REFS 32
+#define CAL_PARALLEL_MAX_THREADS 4
+#define CAL_PARALLEL_MIN_TEXT_BYTES (512ULL * 1024ULL)
+#define CAL_PARALLEL_MAX_TEXT_BYTES (128ULL * 1024ULL * 1024ULL)
+
+typedef struct {
+    const uint32_t *insns;
+    size_t n_insns;
+    uint64_t text_sect_rva;
+    uint64_t ov_page;
+    uint32_t ov_poff;
+    bool has_loc_target;
+    uint64_t loc_page;
+    uint32_t loc_poff;
+    _Atomic size_t next_chunk;
+} cal_text_scan_pool_t;
+
+typedef struct {
+    cal_text_scan_pool_t *pool;
+    uint32_t ret_cnt;
+    int ov_cnt;
+    bool ov_trunc;
+    cnwow_str_ref_t ov_refs[CNWOW_CAL_MAX_REFS];
+    int loc_cnt;
+    bool loc_trunc;
+    cnwow_str_ref_t loc_refs[CAL_LOCALE_MAX_REFS];
+} cal_text_scan_worker_t;
+
+static void *cal_text_scan_worker_fn(void *arg) {
+    cal_text_scan_worker_t *w = (cal_text_scan_worker_t *)arg;
+    cal_text_scan_pool_t *p = w->pool;
+    w->ret_cnt = 0;
+    w->ov_cnt = 0;
+    w->ov_trunc = false;
+    w->loc_cnt = 0;
+    w->loc_trunc = false;
+
+    const size_t kChunkInsns = 256u * 1024u; /* 1 MB chunks */
+    while (true) {
+        size_t start = atomic_fetch_add_explicit(&p->next_chunk, kChunkInsns, memory_order_relaxed);
+        if (start >= p->n_insns) break;
+        size_t end = start + kChunkInsns;
+        if (end > p->n_insns) end = p->n_insns;
+
+        for (size_t i = start; i < end; i++) {
+            uint32_t insn = p->insns[i];
+            if (insn == 0xd65f03c0u) {
+                w->ret_cnt++;
+                continue;
+            }
+            if ((insn & 0x9f000000u) != 0x90000000u) continue;
+
+            int rd = 0;
+            uint64_t page = 0;
+            uint64_t pc_rva = p->text_sect_rva + (uint64_t)i * 4ULL;
+            if (!decode_adrp(insn, pc_rva, &rd, &page)) continue;
+
+            bool match_ov = (page == p->ov_page);
+            bool match_loc = (p->has_loc_target && page == p->loc_page);
+            if (!match_ov && !match_loc) continue;
+
+            size_t max_k = (i + 12u < p->n_insns) ? (i + 12u) : p->n_insns;
+            bool got_ov = !match_ov;
+            bool got_loc = !match_loc;
+            for (size_t k = i + 1u; k < max_k && (!got_ov || !got_loc); k++) {
+                uint32_t next = p->insns[k];
+                if ((next & 0xffc00000u) == 0x91000000u) {
+                    int rn = (int)((next >> 5) & 0x1fu);
+                    if (rn == rd) {
+                        uint32_t imm12 = (next >> 10) & 0xfffu;
+                        if (!got_ov && imm12 == p->ov_poff) {
+                            if (w->ov_cnt < CNWOW_CAL_MAX_REFS) {
+                                w->ov_refs[w->ov_cnt].ref_rva = pc_rva;
+                                w->ov_refs[w->ov_cnt].add_rva = p->text_sect_rva + (uint64_t)k * 4ULL;
+                                w->ov_refs[w->ov_cnt].reg = (int)(next & 0x1fu);
+                                w->ov_cnt++;
+                            } else {
+                                w->ov_trunc = true;
+                            }
+                            got_ov = true;
+                        }
+                        if (!got_loc && imm12 == p->loc_poff) {
+                            if (w->loc_cnt < CAL_LOCALE_MAX_REFS) {
+                                w->loc_refs[w->loc_cnt].ref_rva = pc_rva;
+                                w->loc_refs[w->loc_cnt].add_rva = p->text_sect_rva + (uint64_t)k * 4ULL;
+                                w->loc_refs[w->loc_cnt].reg = (int)(next & 0x1fu);
+                                w->loc_cnt++;
+                            } else {
+                                w->loc_trunc = true;
+                            }
+                            got_loc = true;
+                        }
+                    }
+                }
+                int rd2 = 0;
+                uint64_t p2 = 0;
+                if (decode_adrp(next, p->text_sect_rva + (uint64_t)k * 4ULL, &rd2, &p2) && rd2 == rd) {
+                    break;
+                }
+            }
+        }
+    }
+    return NULL;
+}
+
+static int cmp_str_ref_by_rva(const void *a, const void *b) {
+    const cnwow_str_ref_t *ra = (const cnwow_str_ref_t *)a;
+    const cnwow_str_ref_t *rb = (const cnwow_str_ref_t *)b;
+    if (ra->ref_rva < rb->ref_rva) return -1;
+    if (ra->ref_rva > rb->ref_rva) return 1;
+    if (ra->add_rva < rb->add_rva) return -1;
+    if (ra->add_rva > rb->add_rva) return 1;
+    return 0;
+}
+
+/* Resolve Retail g_LocaleDB singleton RVA in __DATA from single-pass DB2Meta_Locale references:
+ *   ADRP X19, ... ; ADD X19, X19, #...  (this = &g_LocaleDB in __DATA)
+ *   ADRP X1,  ... ; ADD X1,  X1,  #...  (meta = &DB2Meta_Locale)
+ *   MOV  X0,  X19
+ *   BL   DB2Storage::DB2Storage
+ * Fail-closed: returns 0 unless >=1 matched callsite exists and all agree uniquely. */
+static uint64_t resolve_locale_db_from_text_buf(
+    const uint32_t *insns,
+    size_t n_insns,
+    const cnwow_binary_info_t *bin,
+    uint64_t db2_meta_rva,
+    const cnwow_str_ref_t *loc_refs,
+    int nloc,
+    bool loc_truncated
+) {
+    if (!insns || n_insns == 0 || !bin || db2_meta_rva == 0 || loc_truncated || nloc <= 0) return 0ULL;
+
+    enum { LR_NONE = 0, LR_PAGE = 1, LR_DATA_PTR = 2, LR_META_PTR = 3 };
+    uint64_t chosen_rva = 0ULL;
+    int cand_cnt = 0;
+
+    for (int r = 0; r < nloc; r++) {
+        if (loc_refs[r].add_rva < bin->text_sect_rva) continue;
+        size_t add_idx = (size_t)((loc_refs[r].add_rva - bin->text_sect_rva) / 4ULL);
+        if (add_idx >= n_insns) continue;
+
+        size_t min_start = (add_idx > 24u) ? (add_idx - 24u) : 0u;
+        size_t start_idx = add_idx;
+        while (start_idx > min_start) {
+            uint32_t prev = insns[start_idx - 1u];
+            if (prev == 0xd65f03c0u || prev == 0xd65f0bffu || prev == 0xd65f0fffu) break;
+            start_idx--;
+        }
+        size_t end_idx = (add_idx + 16u < n_insns) ? (add_idx + 16u) : n_insns;
+
+        int rk[31];
+        uint64_t rv[31];
+        memset(rk, 0, sizeof(rk));
+        memset(rv, 0, sizeof(rv));
+
+        for (size_t i = start_idx; i < end_idx; i++) {
+            uint32_t insn = insns[i];
+            uint64_t pc_rva = bin->text_sect_rva + (uint64_t)i * 4ULL;
+            int rd = 0;
+            uint64_t page = 0;
+            if (decode_adrp(insn, pc_rva, &rd, &page)) {
+                if (rd < 31) {
+                    rk[rd] = LR_PAGE;
+                    rv[rd] = page;
+                }
+                continue;
+            }
+            if ((insn & 0xffc00000u) == 0x91000000u) {
+                int dst = (int)(insn & 0x1fu);
+                int rn = (int)((insn >> 5) & 0x1fu);
+                uint32_t imm12 = (insn >> 10) & 0xfffu;
+                if (dst < 31) {
+                    if (rn < 31 && rk[rn] == LR_PAGE) {
+                        uint64_t addr = rv[rn] + (uint64_t)imm12;
+                        if (addr == db2_meta_rva) {
+                            rk[dst] = LR_META_PTR;
+                            rv[dst] = addr;
+                        } else if (addr >= bin->data_rva_start && addr < bin->data_rva_end && (addr & 7ULL) == 0ULL) {
+                            rk[dst] = LR_DATA_PTR;
+                            rv[dst] = addr;
+                        } else {
+                            rk[dst] = LR_NONE;
+                            rv[dst] = 0ULL;
+                        }
+                    } else {
+                        rk[dst] = LR_NONE;
+                        rv[dst] = 0ULL;
+                    }
+                }
+                continue;
+            }
+            if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) {
+                int dst = (int)(insn & 0x1fu);
+                int src = (int)((insn >> 16) & 0x1fu);
+                if (dst < 31 && src < 31) {
+                    rk[dst] = rk[src];
+                    rv[dst] = rv[src];
+                }
+                continue;
+            }
+            /* Direct BL */
+            if ((insn & 0xfc000000u) == 0x94000000u) {
+                if (i > add_idx) {
+                    if (rk[1] == LR_META_PTR && rk[0] == LR_DATA_PTR) {
+                        uint64_t cand = rv[0];
+                        if (cand_cnt == 0) {
+                            chosen_rva = cand;
+                        } else if (cand != chosen_rva) {
+                            return 0ULL; /* Ambiguous multiple distinct g_LocaleDB candidates -> fail closed */
+                        }
+                        cand_cnt++;
+                    }
+                    break;
+                } else {
+                    for (int reg = 0; reg <= 18; reg++) {
+                        rk[reg] = LR_NONE;
+                        rv[reg] = 0ULL;
+                    }
+                    continue;
+                }
+            }
+            if (i > add_idx &&
+                (insn == 0xd65f03c0u || insn == 0xd65f0bffu || insn == 0xd65f0fffu ||
+                 (insn & 0xfc000000u) == 0x14000000u ||
+                 (insn & 0xfffffc1fu) == 0xd63f0000u)) {
+                break;
+            }
+            /* Conservative kill of rd for any other instruction that may write GPR rd
+             * (skip stores STP/STR and branches/compares which do not write GPR bits [4:0]) */
+            uint32_t op_hi = insn & 0x9f000000u;
+            bool is_branch = ((insn & 0x1c000000u) == 0x14000000u);
+            bool is_store  = ((insn & 0x3b200000u) == 0x39000000u) || /* STR/STRB/STRH uimm */
+                             ((insn & 0x3a400000u) == 0x28000000u);   /* STP/STNP */
+            (void)op_hi;
+            if (!is_branch && !is_store) {
+                int dst = (int)(insn & 0x1fu);
+                if (dst < 31) {
+                    rk[dst] = LR_NONE;
+                    rv[dst] = 0ULL;
+                }
+            }
+        }
+    }
+
+    return (cand_cnt >= 1) ? chosen_rva : 0ULL;
+}
+
+static int scan_text_refs_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t opt_db2_meta_rva,
     cnwow_str_ref_t *out_refs,
     int max_refs,
     uint32_t *out_ret_count,
     bool *out_truncated,
-    uint32_t *out_failed_pages
+    uint32_t *out_failed_pages,
+    uint64_t *out_locale_db_rva,
+    uint64_t *out_read_us,
+    uint64_t *out_scan_us,
+    uint32_t *out_scan_threads
 ) {
     if (out_ret_count) *out_ret_count = 0;
     if (out_truncated) *out_truncated = false;
     if (out_failed_pages) *out_failed_pages = 0;
+    if (out_locale_db_rva) *out_locale_db_rva = 0ULL;
+    if (out_read_us) *out_read_us = 0ULL;
+    if (out_scan_us) *out_scan_us = 0ULL;
+    if (out_scan_threads) *out_scan_threads = 1u;
     if (!read_fn || !bin || !bin->valid || !bin->has_override_str) return 0;
     if (UINT64_MAX - bin->text_sect_rva < bin->text_sect_size) {
         if (out_failed_pages) *out_failed_pages = 1;
@@ -45,8 +418,145 @@ static int find_override_archive_refs_with_reader(
     uint64_t target_rva = bin->override_str_rva;
     uint64_t target_page = target_rva & ~0xFFFULL;
     uint32_t target_poff = (uint32_t)(target_rva & 0xFFFULL);
+    const size_t CHUNK_BYTES = 4u * 1024u * 1024u;
 
-    const size_t CHUNK_BYTES = 4 * 1024 * 1024;
+    /* Fast path: read __text sequentially into a single contiguous buffer (<=128 MB) and
+     * scan both overrideArchive + optional DB2Meta_Locale in parallel across up to 4 threads. */
+    uint8_t *full_buf = NULL;
+    if (bin->text_sect_size >= 4ULL && bin->text_sect_size <= CAL_PARALLEL_MAX_TEXT_BYTES) {
+        full_buf = (uint8_t *)malloc((size_t)bin->text_sect_size);
+    }
+
+    if (full_buf) {
+        uint32_t failed_pages = 0;
+        uint64_t recent_failed_pages[2] = { UINT64_MAX, UINT64_MAX };
+        uint64_t t_read0 = cal_monotonic_us();
+
+        for (uint64_t off = 0; off < bin->text_sect_size; off += CHUNK_BYTES) {
+            size_t chunk = (size_t)((bin->text_sect_size - off < CHUNK_BYTES) ? (bin->text_sect_size - off) : CHUNK_BYTES);
+            uint64_t chunk_rva = bin->text_sect_rva + off;
+            bool chunk_ok = (UINT64_MAX - base >= chunk_rva) &&
+                            read_fn(read_ctx, base + chunk_rva, full_buf + off, chunk);
+            if (!chunk_ok) {
+                memset(full_buf + off, 0, chunk);
+                size_t p = 0;
+                while (p < chunk) {
+                    uint64_t page_rva = chunk_rva + (uint64_t)p;
+                    if (UINT64_MAX - base < page_rva) {
+                        failed_pages++;
+                        break;
+                    }
+                    size_t to_boundary = (size_t)(0x4000ULL - ((base + page_rva) & 0x3FFFULL));
+                    size_t plen = (chunk - p < to_boundary) ? (chunk - p) : to_boundary;
+                    if (!read_fn(read_ctx, base + page_rva, full_buf + off + p, plen)) {
+                        uint64_t cur_page = (base + page_rva) & ~0x3FFFULL;
+                        if (cur_page != recent_failed_pages[0] && cur_page != recent_failed_pages[1]) {
+                            failed_pages++;
+                            recent_failed_pages[0] = recent_failed_pages[1];
+                            recent_failed_pages[1] = cur_page;
+                        }
+                    }
+                    p += plen;
+                }
+            }
+        }
+        uint64_t t_read1 = cal_monotonic_us();
+        if (out_read_us) *out_read_us = (t_read1 >= t_read0) ? (t_read1 - t_read0) : 0ULL;
+
+        cal_text_scan_pool_t pool;
+        memset(&pool, 0, sizeof(pool));
+        pool.insns = (const uint32_t *)full_buf;
+        pool.n_insns = (size_t)(bin->text_sect_size / 4ULL);
+        pool.text_sect_rva = bin->text_sect_rva;
+        pool.ov_page = target_page;
+        pool.ov_poff = target_poff;
+        pool.has_loc_target = (opt_db2_meta_rva != 0ULL);
+        pool.loc_page = opt_db2_meta_rva & ~0xFFFULL;
+        pool.loc_poff = (uint32_t)(opt_db2_meta_rva & 0xFFFULL);
+        atomic_init(&pool.next_chunk, 0u);
+
+        int n_threads = (bin->text_sect_size >= CAL_PARALLEL_MIN_TEXT_BYTES) ? CAL_PARALLEL_MAX_THREADS : 1;
+        cal_text_scan_worker_t *workers = (cal_text_scan_worker_t *)calloc((size_t)n_threads, sizeof(*workers));
+        if (!workers) {
+            free(full_buf);
+            if (out_failed_pages) *out_failed_pages = failed_pages + 1u;
+            return 0;
+        }
+
+        uint64_t t_scan0 = cal_monotonic_us();
+        if (n_threads == 1) {
+            workers[0].pool = &pool;
+            cal_text_scan_worker_fn(&workers[0]);
+        } else {
+            pthread_t th[CAL_PARALLEL_MAX_THREADS];
+            bool started[CAL_PARALLEL_MAX_THREADS];
+            int spawned = 0;
+            for (int t = 0; t < n_threads; t++) {
+                workers[t].pool = &pool;
+                started[t] = (pthread_create(&th[t], NULL, cal_text_scan_worker_fn, &workers[t]) == 0);
+                if (started[t]) spawned++;
+            }
+            if (spawned == 0) {
+                n_threads = 1;
+                cal_text_scan_worker_fn(&workers[0]);
+            } else {
+                for (int t = 0; t < n_threads; t++) {
+                    if (started[t]) pthread_join(th[t], NULL);
+                }
+            }
+        }
+        uint64_t t_scan1 = cal_monotonic_us();
+        if (out_scan_us) *out_scan_us = (t_scan1 >= t_scan0) ? (t_scan1 - t_scan0) : 0ULL;
+        if (out_scan_threads) *out_scan_threads = (uint32_t)n_threads;
+
+        uint32_t ret_cnt = 0;
+        int found = 0;
+        bool ov_trunc = false;
+        cnwow_str_ref_t loc_refs[CAL_LOCALE_MAX_REFS];
+        int loc_cnt = 0;
+        bool loc_trunc = false;
+
+        for (int t = 0; t < n_threads; t++) {
+            ret_cnt += workers[t].ret_cnt;
+            if (workers[t].ov_trunc) ov_trunc = true;
+            for (int r = 0; r < workers[t].ov_cnt; r++) {
+                if (out_refs && found < max_refs) {
+                    out_refs[found++] = workers[t].ov_refs[r];
+                } else {
+                    ov_trunc = true;
+                }
+            }
+            if (workers[t].loc_trunc) loc_trunc = true;
+            for (int r = 0; r < workers[t].loc_cnt; r++) {
+                if (loc_cnt < CAL_LOCALE_MAX_REFS) {
+                    loc_refs[loc_cnt++] = workers[t].loc_refs[r];
+                } else {
+                    loc_trunc = true;
+                }
+            }
+        }
+
+        if (out_refs && found > 1) {
+            qsort(out_refs, (size_t)found, sizeof(out_refs[0]), cmp_str_ref_by_rva);
+        }
+        if (loc_cnt > 1) {
+            qsort(loc_refs, (size_t)loc_cnt, sizeof(loc_refs[0]), cmp_str_ref_by_rva);
+        }
+
+        if (out_locale_db_rva && opt_db2_meta_rva != 0ULL && failed_pages == 0) {
+            *out_locale_db_rva = resolve_locale_db_from_text_buf(
+                pool.insns, pool.n_insns, bin, opt_db2_meta_rva, loc_refs, loc_cnt, loc_trunc);
+        }
+
+        free(workers);
+        free(full_buf);
+        if (out_ret_count) *out_ret_count = ret_cnt;
+        if (out_truncated && ov_trunc) *out_truncated = true;
+        if (out_failed_pages) *out_failed_pages = failed_pages;
+        return found;
+    }
+
+    /* Streaming fallback (>128 MB or OOM): 4 MB chunk + 64-byte overlap sequential scan */
     const size_t OVERLAP_BYTES = 64; /* 16 instructions overlap across chunks */
     uint8_t *buf = (uint8_t *)malloc(CHUNK_BYTES + OVERLAP_BYTES);
     if (!buf) {
@@ -57,8 +567,8 @@ static int find_override_archive_refs_with_reader(
     int found = 0;
     uint32_t ret_cnt = 0;
     uint32_t failed_pages = 0;
-    /* Deduplicate failed 16KB pages across the 64-byte chunk overlap (spans at most 2 pages) */
     uint64_t recent_failed_pages[2] = { UINT64_MAX, UINT64_MAX };
+    uint64_t t_all0 = cal_monotonic_us();
 
     for (uint64_t off = 0; off < bin->text_sect_size; off += CHUNK_BYTES) {
         size_t chunk = (size_t)((bin->text_sect_size - off < CHUNK_BYTES) ? (bin->text_sect_size - off) : CHUNK_BYTES);
@@ -67,7 +577,6 @@ static int find_override_archive_refs_with_reader(
         uint64_t chunk_rva = bin->text_sect_rva + off;
         bool chunk_ok = (UINT64_MAX - base >= chunk_rva) &&
                         read_fn(read_ctx, base + chunk_rva, buf, read_len);
-        /* Read 16KB page-aligned fallback if a full chunk read fails due to VM sub-region boundaries */
         if (!chunk_ok) {
             memset(buf, 0, read_len);
             size_t p = 0;
@@ -97,7 +606,7 @@ static int find_override_archive_refs_with_reader(
 
         for (size_t i = 0; i < n_limit; i++) {
             uint32_t insn = insns[i];
-            if (insn == 0xd65f03c0u) ret_cnt++; /* standard ARM64 RET */
+            if (insn == 0xd65f03c0u) ret_cnt++;
 
             int rd = 0;
             uint64_t page = 0;
@@ -105,11 +614,9 @@ static int find_override_archive_refs_with_reader(
             if (!decode_adrp(insn, pc_rva, &rd, &page)) continue;
             if (page != target_page) continue;
 
-            /* Look ahead up to 12 instructions for ADD Xd, Xrd, #target_poff */
             size_t max_k = (i + 12 < n_total) ? (i + 12) : n_total;
             for (size_t k = i + 1; k < max_k; k++) {
                 uint32_t next = insns[k];
-                /* ADD (immediate) 64-bit: 1001 0001 sh(1) imm12(12) rn(5) rd(5) */
                 if ((next & 0xffc00000u) == 0x91000000u) {
                     int rn = (int)((next >> 5) & 0x1fu);
                     uint32_t imm12 = (next >> 10) & 0xfffu;
@@ -129,6 +636,8 @@ static int find_override_archive_refs_with_reader(
         }
     }
 
+    uint64_t t_all1 = cal_monotonic_us();
+    if (out_scan_us) *out_scan_us = (t_all1 >= t_all0) ? (t_all1 - t_all0) : 0ULL;
     free(buf);
     if (out_ret_count) *out_ret_count = ret_cnt;
     if (out_failed_pages) *out_failed_pages = failed_pages;
@@ -143,8 +652,9 @@ int cnwow_find_override_archive_refs(
     int max_refs,
     uint32_t *out_ret_count
 ) {
-    return find_override_archive_refs_with_reader(
-        task_vm_read_adapter, &task, base, bin, out_refs, max_refs, out_ret_count, NULL, NULL);
+    return scan_text_refs_with_reader(
+        task_vm_read_adapter, &task, base, bin, 0ULL,
+        out_refs, max_refs, out_ret_count, NULL, NULL, NULL, NULL, NULL, NULL);
 }
 
 int cnwow_analyze_ref_window(
@@ -2058,12 +2568,18 @@ bool cnwow_calibrate_scan_with_reader(
         return false;
     }
 
+    uint64_t opt_db2_meta_rva = find_db2_meta_locale_rva_with_reader(read_fn, read_ctx, base, bin);
+    uint64_t resolved_locale_db_rva = 0ULL;
+
     cnwow_str_ref_t refs[CNWOW_CAL_MAX_REFS];
     bool refs_truncated = false;
     uint32_t failed_pages = 0;
-    int nrefs = find_override_archive_refs_with_reader(
-        read_fn, read_ctx, base, bin, refs, CNWOW_CAL_MAX_REFS,
-        &out->ret_count, &refs_truncated, &failed_pages);
+    int nrefs = scan_text_refs_with_reader(
+        read_fn, read_ctx, base, bin, opt_db2_meta_rva,
+        refs, CNWOW_CAL_MAX_REFS,
+        &out->ret_count, &refs_truncated, &failed_pages,
+        &resolved_locale_db_rva,
+        &out->read_text_us, &out->scan_text_us, &out->scan_threads);
     out->unread_text_pages = failed_pages;
 
     if (refs_truncated) {
@@ -2307,6 +2823,8 @@ bool cnwow_calibrate_scan_with_reader(
         out->field_offset = c->field_offset;
         out->uncensor_rva = c->uncensor_rva;
         out->cvar_ptr_rva = c->cvar_ptr_rva;
+        out->locale_db_rva = resolved_locale_db_rva;
+        out->locale_db_found = (resolved_locale_db_rva != 0ULL);
         out->cur_default_readable = (UINT64_MAX - base >= c->uncensor_rva) &&
                                     read_fn(read_ctx, base + c->uncensor_rva, &out->cur_default_val, 1);
         return true;

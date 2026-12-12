@@ -52,10 +52,14 @@ typedef struct {
     uint64_t text_sect_size;
     uint64_t data_rva_start;    /* __DATA RVA start relative to text_vmaddr */
     uint64_t data_rva_end;      /* __DATA RVA end relative to text_vmaddr */
-    uint64_t data_const_start;  /* __DATA_CONST RVA start */
-    uint64_t data_const_end;    /* __DATA_CONST RVA end */
-    uint64_t override_str_rva;  /* RVA of "overrideArchive" in __TEXT,__cstring */
+    uint64_t data_const_start;     /* __DATA_CONST RVA start */
+    uint64_t data_const_end;       /* __DATA_CONST RVA end */
+    uint64_t data_const_sect_rva;  /* (__DATA_CONST,__const) RVA relative to text_vmaddr */
+    uint64_t data_const_sect_size; /* (__DATA_CONST,__const) size */
+    uint64_t override_str_rva;     /* RVA of "overrideArchive" in __TEXT,__cstring */
     bool has_override_str;
+    uint64_t locale_str_rva;       /* RVA of exact NUL-delimited "Locale" in __TEXT,__cstring */
+    bool has_locale_str;
 } cnwow_binary_info_t;
 
 typedef struct {
@@ -233,11 +237,16 @@ typedef struct {
     uint32_t field_offset;      /* Byte offset inside CVarBool (e.g. 0xC8) */
     uint64_t uncensor_rva;      /* Final RVA to pin to 0 (obj_rva + field_offset) */
     uint64_t cvar_ptr_rva;      /* RVA of CVar* pointer (obj_rva + 0x10) for verification */
+    uint64_t locale_db_rva;     /* Optional Retail g_LocaleDB singleton RVA in __DATA (0 if absent/not applicable) */
+    bool locale_db_found;       /* true iff DB2Meta_Locale -> g_LocaleDB resolved uniquely in single pass */
     uint8_t cur_default_val;    /* Live byte at base + uncensor_rva (valid only if cur_default_readable) */
     bool cur_default_readable;  /* true iff cnwow_vm_read succeeded for cur_default_val */
     int32_t cur_cvar_val;       /* Live CVar int value at [cvar_ptr + 0x14], or -1 if unreadable */
     uint32_t ret_count;         /* Decrypted ARM64 RET count sanity metric */
     uint32_t unread_text_pages; /* Unique unreadable 16KB pages in __text fallback scan (0 on success) */
+    uint64_t read_text_us;      /* Wall-clock us spent reading __text during single-pass calibration */
+    uint64_t scan_text_us;      /* Wall-clock us spent scanning __text (parallel or sequential) */
+    uint32_t scan_threads;      /* Worker thread count used for __text scan (1 or 4) */
     bool terminal_error;        /* true ONLY for deterministic structural rejections (conflict / unproven callsite / >256 refs) */
     cnwow_id_fail_t identity_fail; /* structured running-image identity failure reason (NONE on normal business errors) */
     char error[256];
@@ -246,6 +255,21 @@ typedef struct {
 /* Pure read callback used by cnwow_calibrate_scan_with_reader() (called by cnwow_auto_calibrate()
  * after running-image identity verification, and directly testable with controlled memory fixtures). */
 typedef bool (*cnwow_vm_read_fn_t)(void *ctx, uint64_t addr, void *buf, size_t len);
+
+/* Lightweight 4-page (64 KB) read-only __text decryption sentinel (returns true once >= 16 ARM64 RETs appear). */
+bool cnwow_is_text_decrypted_sentinel_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint32_t *out_sample_rets
+);
+bool cnwow_is_text_decrypted_sentinel(
+    mach_port_t task,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint32_t *out_sample_rets
+);
 
 bool cnwow_calibrate_scan_with_reader(
     cnwow_vm_read_fn_t read_fn,
