@@ -3,7 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
-APP="$BUILD/CN-WoW Patcher.app"
+APP="${CNWOW_DMG_APP:-$BUILD/CN-WoW Patcher.app}"
+HDIUTIL="${CNWOW_HDIUTIL:-hdiutil}"
 
 if [ ! -d "$APP" ]; then
     echo "error: $APP not found; run ./scripts/build_app.sh first" >&2
@@ -19,10 +20,13 @@ if [ -z "$APP_VER" ]; then
 fi
 
 OUT_DMG="${1:-$BUILD/CN-WoW-Patcher-Mac-${APP_VER}-arm64.dmg}"
-mkdir -p "$(dirname "$OUT_DMG")"
+OUT_DIR="$(dirname "$OUT_DMG")"
+mkdir -p "$OUT_DIR"
 
+# R30 (C40): Create & verify in a same-filesystem temp file so failures never clobber an existing DMG!
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/cnwow-dmg-stage.XXXXXX")"
-trap 'rm -rf "$STAGE"' EXIT
+TMP_DMG="${OUT_DIR}/.$(basename "$OUT_DMG").tmp.$$.dmg"
+trap 'rm -rf "$STAGE" "$TMP_DMG"' EXIT
 
 echo "[1/3] Staging CN-WoW Patcher ${APP_VER} for DMG..."
 ditto "$APP" "$STAGE/CN-WoW Patcher.app"
@@ -55,17 +59,19 @@ CN-WoW Patcher for macOS (${APP_VER}) 安装说明
 EOF
 
 echo "[2/3] Creating compressed UDZO disk image..."
-rm -f "$OUT_DMG"
-hdiutil create \
+rm -f "$TMP_DMG"
+"$HDIUTIL" create \
     -volname "CN-WoW Patcher ${APP_VER}" \
     -srcfolder "$STAGE" \
     -ov \
     -format UDZO \
     -imagekey zlib-level=9 \
-    "$OUT_DMG" >/dev/null
+    "$TMP_DMG" >/dev/null
 
-echo "[3/3] Verifying DMG checksum & integrity..."
-hdiutil verify "$OUT_DMG" >/dev/null
+echo "[3/3] Verifying DMG checksum & atomic replace..."
+"$HDIUTIL" verify "$TMP_DMG" >/dev/null
+mv -f "$TMP_DMG" "$OUT_DMG"
+
 DMG_SHA256="$(shasum -a 256 "$OUT_DMG" | awk '{print $1}')"
 DMG_SIZE="$(du -h "$OUT_DMG" | awk '{print $1}')"
 

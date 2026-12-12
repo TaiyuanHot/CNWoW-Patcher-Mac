@@ -16,7 +16,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusMenuEnableItem: NSMenuItem!
     private var statusMenuLaunchMinItem: NSMenuItem!
     private var statusMenuHideDockItem: NSMenuItem!
-    private var statusMenuCheckUpdateItem: NSMenuItem!
+    private var statusMenuReleasesItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
     private var statusMenuUninstallItem: NSMenuItem!
     private var statusMenuDiskPermItem: NSMenuItem!
@@ -53,9 +53,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var probingLocalSIP = false
     private var didAutoExpandSIPGuide = false
     private var uncensorEnabled = true
-    private var checkingUpdate = false
     private var pollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
+    private var mountObserver: NSObjectProtocol?
+    private var unmountObserver: NSObjectProtocol?
 
     private var bundledHelperPath: String {
         let bundled = Bundle.main.bundlePath + "/Contents/Helpers/cnwow-helper"
@@ -124,6 +125,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         ) { [weak self] _ in
             self?.client.markWakeFromSleep()
         }
+        // C34: Automatically refresh external-volume WoW precheck when drives are mounted/unmounted
+        mountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.probeExternalWoWVolumesAsync()
+        }
+        unmountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didUnmountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.probeExternalWoWVolumesAsync()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -139,6 +155,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        resizeMainWindowToFit()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        resizeMainWindowToFit()
+    }
+
     private func applyDockPolicy() {
         let policy: NSApplication.ActivationPolicy = hideDockIcon ? .accessory : .regular
         NSApp.setActivationPolicy(policy)
@@ -149,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.onToggleEnable = { [weak self] next in self?.applyUserToggleEnable(next) }
         viewModel.onOpenBattleNet = { [weak self] in self?.onOpenBattleNet() }
         viewModel.onToggleDaemon = { [weak self] in self?.onToggleDaemon() }
+        viewModel.onOpenReleasesPage = { [weak self] in self?.onOpenReleasesPage() }
         viewModel.onOpenLogWindow = { [weak self] in self?.onOpenLogWindow() }
         viewModel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess() }
         viewModel.onRevealHelperInFinder = { [weak self] in self?.onRevealHelperInFinder() }
@@ -167,9 +192,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "CN-WoW Patcher")
-        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(onCheckForUpdates), keyEquivalent: "")
-        updateItem.target = self
-        appMenu.addItem(updateItem)
+        let relItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
+        relItem.target = self
+        appMenu.addItem(relItem)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 CN-WoW Patcher", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
@@ -236,9 +261,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func resizeMainWindowToFit(centerWindow: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self, let win = self.mainWindow, let host = self.hostingView else { return }
+            let visH = (win.screen ?? NSScreen.main)?.visibleFrame.height ?? 900
+            let screenCap = min(680, max(360, floor(visH - 80)))
+            if abs(self.viewModel.maxWindowHeight - screenCap) > 1.0 {
+                self.viewModel.maxWindowHeight = screenCap
+            }
             host.layoutSubtreeIfNeeded()
             let fit = host.fittingSize
-            let targetH = min(max(ceil(fit.height), 290), 680)
+            let targetH = min(max(ceil(fit.height), 290), screenCap)
             let targetW: CGFloat = 444
             var frame = win.frame
             let newRect = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: targetW, height: targetH))
@@ -305,10 +335,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuHideDockItem.state = hideDockIcon ? .on : .off
         menu.addItem(statusMenuHideDockItem)
 
-        statusMenuCheckUpdateItem = NSMenuItem(title: "检查更新…", action: #selector(onCheckForUpdates), keyEquivalent: "")
-        statusMenuCheckUpdateItem.target = self
-        statusMenuCheckUpdateItem.image = menuIcon("arrow.triangle.2.circlepath")
-        menu.addItem(statusMenuCheckUpdateItem)
+        statusMenuReleasesItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
+        statusMenuReleasesItem.target = self
+        statusMenuReleasesItem.image = menuIcon("arrow.up.right.square")
+        menu.addItem(statusMenuReleasesItem)
 
         menu.addItem(.separator())
         statusMenuDaemonItem = NSMenuItem(title: "安装后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
@@ -339,51 +369,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateDaemonButtonTitle()
     }
 
-    /// Crisp vector shield + W glyph with corner status dot for Retina macOS menu bar.
+    /// T1 refined vector linear shield + W glyph with transparent-cutout corner status dot for Dark & Light Retina menu bars.
     private func makeTrayImage(mode: TrayMode) -> NSImage {
         let sz = NSSize(width: 18, height: 18)
-        let img = NSImage(size: sz, flipped: false) { rect in
-            // Shield outline
+        let img = NSImage(size: sz, flipped: false) { _ in
+            let inkAlpha: CGFloat = (mode == .paused) ? 0.56 : 0.94
+            let ink = NSColor.labelColor.withAlphaComponent(inkAlpha)
+
+            // Crisp heraldic shield outline
             let shield = NSBezierPath()
-            shield.move(to: NSPoint(x: 9.0, y: 16.5))
-            shield.line(to: NSPoint(x: 15.2, y: 14.0))
-            shield.line(to: NSPoint(x: 15.2, y: 9.2))
-            shield.curve(to: NSPoint(x: 9.0, y: 2.0), controlPoint1: NSPoint(x: 15.2, y: 5.4), controlPoint2: NSPoint(x: 12.2, y: 3.1))
-            shield.curve(to: NSPoint(x: 2.8, y: 9.2), controlPoint1: NSPoint(x: 5.8, y: 3.1), controlPoint2: NSPoint(x: 2.8, y: 5.4))
-            shield.line(to: NSPoint(x: 2.8, y: 14.0))
+            shield.move(to: NSPoint(x: 9.0, y: 16.6))
+            shield.line(to: NSPoint(x: 15.1, y: 14.1))
+            shield.line(to: NSPoint(x: 15.1, y: 9.0))
+            shield.curve(to: NSPoint(x: 9.0, y: 1.7), controlPoint1: NSPoint(x: 15.1, y: 5.1), controlPoint2: NSPoint(x: 12.1, y: 2.9))
+            shield.curve(to: NSPoint(x: 2.9, y: 9.0), controlPoint1: NSPoint(x: 5.9, y: 2.9), controlPoint2: NSPoint(x: 2.9, y: 5.1))
+            shield.line(to: NSPoint(x: 2.9, y: 14.1))
             shield.close()
 
-            NSColor.labelColor.withAlphaComponent(0.14).setFill()
+            NSColor.labelColor.withAlphaComponent(mode == .paused ? 0.08 : 0.13).setFill()
             shield.fill()
-            NSColor.labelColor.withAlphaComponent(0.92).setStroke()
+            ink.setStroke()
             shield.lineWidth = 1.35
             shield.lineJoinStyle = .round
             shield.stroke()
 
             // Crisp vector W inside shield
             let wPath = NSBezierPath()
-            wPath.move(to: NSPoint(x: 5.7, y: 11.6))
-            wPath.line(to: NSPoint(x: 7.0, y: 6.8))
+            wPath.move(to: NSPoint(x: 5.6, y: 11.7))
+            wPath.line(to: NSPoint(x: 6.95, y: 6.7))
             wPath.line(to: NSPoint(x: 9.0, y: 10.2))
-            wPath.line(to: NSPoint(x: 11.0, y: 6.8))
-            wPath.line(to: NSPoint(x: 12.3, y: 11.6))
-            wPath.lineWidth = 1.4
+            wPath.line(to: NSPoint(x: 11.05, y: 6.7))
+            wPath.line(to: NSPoint(x: 12.4, y: 11.7))
+            wPath.lineWidth = 1.45
             wPath.lineCapStyle = .round
             wPath.lineJoinStyle = .round
-            NSColor.labelColor.withAlphaComponent(0.95).setStroke()
+            ink.setStroke()
             wPath.stroke()
 
-            // Corner status indicator dot
-            let dotRect = NSRect(x: 11.8, y: 1.4, width: 5.4, height: 5.4)
-            let dotBg = NSBezierPath(ovalIn: dotRect.insetBy(dx: -0.9, dy: -0.9))
-            NSColor.black.withAlphaComponent(0.55).setFill()
-            dotBg.fill()
+            // Clean transparent cutout ring around corner status dot (adapts cleanly to Dark & Light macOS menu bars)
+            let dotRect = NSRect(x: 12.0, y: 1.3, width: 5.0, height: 5.0)
+            if let ctx = NSGraphicsContext.current {
+                ctx.saveGraphicsState()
+                ctx.compositingOperation = .copy
+                NSColor.clear.setFill()
+                NSBezierPath(ovalIn: dotRect.insetBy(dx: -1.0, dy: -1.0)).fill()
+                ctx.restoreGraphicsState()
+            }
 
             let dotColor: NSColor
             switch mode {
-            case .active: dotColor = NSColor(srgbRed: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0, alpha: 1)
-            case .ready:  dotColor = NSColor(srgbRed: 0x29/255.0, green: 0x97/255.0, blue: 0xFF/255.0, alpha: 1)
-            case .paused: dotColor = NSColor(srgbRed: 0x8E/255.0, green: 0x95/255.0, blue: 0xA2/255.0, alpha: 1)
+            case .active: dotColor = NSColor(srgbRed: 0x35/255.0, green: 0xD4/255.0, blue: 0x7E/255.0, alpha: 1.0)
+            case .ready:  dotColor = NSColor(srgbRed: 0x38/255.0, green: 0xA3/255.0, blue: 0xFF/255.0, alpha: 1.0)
+            case .paused: dotColor = NSColor(srgbRed: 0x8E/255.0, green: 0x95/255.0, blue: 0xA2/255.0, alpha: 0.85)
             }
             dotColor.setFill()
             NSBezierPath(ovalIn: dotRect).fill()
@@ -642,9 +679,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        if menuItem.action == #selector(onCheckForUpdates) {
-            return !checkingUpdate
-        }
         return validateTrayMenuItem(
             menuItem,
             enableItem: statusMenuEnableItem,
@@ -800,41 +834,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    @objc private func onCheckForUpdates() {
-        guard !checkingUpdate else { return }
-        checkingUpdate = true
-        appendLog("[更新] 正在检查 GitHub 最新版本…")
-        UpdateChecker.checkLatestRelease { [weak self] result in
-            guard let self = self else { return }
-            self.checkingUpdate = false
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            switch result {
-            case .upToDate(let current, let latestTag):
-                self.appendLog("[更新] 当前已是最新（本地 v\(current)，远端 \(latestTag)）")
-                alert.messageText = "当前已是最新版本"
-                alert.informativeText = "本地版本：v\(current)\nGitHub 最新发布：\(latestTag)"
-                alert.addButton(withTitle: "好")
-                alert.runModal()
-            case .updateAvailable(let info):
-                self.appendLog("[更新] 发现新版本 \(info.tag)")
-                alert.messageText = "发现新版本 \(info.tag)"
-                alert.informativeText = "\(info.name)\n\n\(info.notesSummary)"
-                alert.addButton(withTitle: "前往下载页面")
-                alert.addButton(withTitle: "稍后再说")
-                if alert.runModal() == .alertFirstButtonReturn, let url = URL(string: info.htmlURL) {
-                    NSWorkspace.shared.open(url)
-                }
-            case .failed(let reason):
-                self.appendLog("[警告] 检查更新失败：\(reason)")
-                alert.messageText = "无法检查更新"
-                alert.informativeText = "\(reason)\n\n你也可以手动打开 GitHub Releases 查看最新版本。"
-                alert.addButton(withTitle: "打开发布页")
-                alert.addButton(withTitle: "关闭")
-                if alert.runModal() == .alertFirstButtonReturn, let url = URL(string: UpdateChecker.releasesPageURL) {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+    @objc private func onOpenReleasesPage() {
+        if let url = URL(string: ReleaseLinks.releasesPageURL) {
+            NSWorkspace.shared.open(url)
+            appendLog("[系统] 已在浏览器打开发布页：\(ReleaseLinks.releasesPageURL)")
         }
     }
 

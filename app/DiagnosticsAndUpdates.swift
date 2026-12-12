@@ -1,5 +1,10 @@
 import Foundation
 
+// MARK: - Official Release Links (Zero Outbound Network / Zero URLSession)
+enum ReleaseLinks {
+    static let releasesPageURL = "https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/releases"
+}
+
 // MARK: - Apple Silicon SIP Recovery Guide (Pure Data)
 enum SIPGuide {
     static let enableDebugCommand = "csrutil enable --without debug"
@@ -13,20 +18,22 @@ enum SIPGuide {
     ]
 }
 
-// MARK: - Anonymized Diagnostics Builder (Privacy-First, Strictly Unit-Tested)
+// MARK: - Anonymized Diagnostics Builder (Privacy-First, R28 C31/C35 Hardened)
 enum DiagnosticsBuilder {
-    /// Redacts user home paths, external volume names, raw PIDs, and absolute 64-bit virtual addresses
-    /// while preserving safe build UUID prefixes, small RVAs, error codes, and timestamps.
+    /// Redacts user home paths (including spaces/apostrophes/Unicode), external volume names,
+    /// all case/delimiter PID formats, and absolute 64-bit virtual addresses while preserving
+    /// safe build UUID prefixes, small RVAs, error codes, and timestamps.
     static func sanitizeLogLine(_ line: String) -> String {
         var s = line
         let rules: [(String, String)] = [
-            // /Users/<username>/... -> /Users/<user>/...
-            (#"/Users/[^/\s"']+"#, "/Users/<user>"),
-            // /Volumes/<volume>/... -> /Volumes/<volume>/...
-            (#"/Volumes/[^/\s"']+"#, "/Volumes/<volume>"),
-            // PID 12345 / pid=12345 / (PID 12345) -> redacted
-            (#"\bPID\s+\d+"#, "PID <redacted>"),
-            (#"\bpid=\d+"#, "pid=<redacted>"),
+            // Slash-delimited path segments first (handles spaces, apostrophes, quotes, Unicode inside folder/volume names)
+            (#"/Users/[^/\r\n]+(?=/)"#, "/Users/<user>"),
+            (#"/Volumes/[^/\r\n]+(?=/)"#, "/Volumes/<volume>"),
+            // Standalone /Users/<name> or /Volumes/<name> without trailing slash
+            (#"/Users/[^\s/\r\n"']+"#, "/Users/<user>"),
+            (#"/Volumes/[^\s/\r\n"']+"#, "/Volumes/<volume>"),
+            // Case-insensitive PID with space, '=', or ':' separator (e.g. PID 123, pid=123, PID=123, pid 123, pid:123)
+            (#"(?i)\bpid\s*[=:]?\s*\d+"#, "PID=<redacted>"),
             // 9+ hex digits (runtime virtual address like 0x104C40000 or 0x600001234000) -> 0x<addr>
             (#"0[xX][0-9a-fA-F]{9,}"#, "0x<addr>")
         ]
@@ -79,25 +86,51 @@ enum DiagnosticsBuilder {
         case .incompatible:  negDesc = "incompatible"
         }
 
+        let buildSuffix = state.helperBuild.map { " build=\($0)" } ?? ""
         var lines: [String] = [
             "=== CN-WoW Patcher for macOS · 脱敏诊断报告 ===",
             "Generated: \(ts)",
-            "App Version: \(kAppVersion) (expected helper \(kExpectedHelperVer))",
+            "App Version: \(kAppVersion) (expected helper \(kExpectedHelperVer) build \(kExpectedHelperBuild))",
             "macOS: \(macOSVersion)",
             "LaunchDaemon Installed: \(daemonInstalled ? "yes" : "no")",
-            "External Volume WoW Precheck: \(externalWoWDetected ? "detected" : "none")",
+            "External Volume WoW Precheck (standard paths): \(externalWoWDetected ? "detected" : "none")",
             "Connection: phase=\(phaseDesc) | negotiation=\(negDesc) | proto=\(state.negotiatedProto) | daemon_mode=\(state.daemonMode ? 1 : 0)",
-            "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion) (relation=\(state.daemonVersionRelation))",
+            "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))",
             "SIP Debug: \(sipDesc) | Enabled: \(state.enabled ? "on" : "off") | Battle.net: \(state.bnetRunning ? "running" : "stopped")",
             "Freshness: stale=\(state.isStateStale ? "yes" : "no")\(state.staleReason.isEmpty ? "" : " (\(state.staleReason))") | wseq=\(state.workerTickSeq) | wage_ms=\(state.workerAgeMs)",
             "Summary: \(StatusFormatter.format(state, timeZone: timeZone).text)"
         ]
 
-        let instLines = StatusFormatter.formatInstanceLines(state, timeZone: timeZone)
-        if !instLines.isEmpty {
-            lines.append("Instances (\(instLines.count)):")
-            for il in instLines {
-                lines.append("  - \(sanitizeLogLine(il))")
+        // R28 C35: Report exact state.instances.count separately from capTruncated (never inflate count to 17)
+        if state.phase == .ready && state.hasInstanceSnapshots && state.negotiationState != .negotiatingV2 && !state.instances.isEmpty {
+            var minuteCounts: [Int64: Int] = [:]
+            for inst in state.instances where inst.launchEpoch > 0 {
+                minuteCounts[inst.launchEpoch / 60, default: 0] += 1
+            }
+            let showSeconds = minuteCounts.values.contains(where: { $0 >= 2 })
+            let truncTag = state.capTruncated ? ", truncated" : ""
+            lines.append("Instances (\(state.instances.count)\(truncTag)):")
+            var fallbackOrd: [String: Int] = [:]
+            for inst in state.instances {
+                let ord: Int
+                if let stable = state.instanceOrdinals[inst.id] {
+                    ord = stable
+                } else {
+                    let n = (fallbackOrd[inst.flavor] ?? 0) + 1
+                    fallbackOrd[inst.flavor] = n
+                    ord = n
+                }
+                let formatted = StatusFormatter.formatInstanceLine(
+                    inst,
+                    index: ord,
+                    includeSeconds: showSeconds,
+                    isStale: state.isStateStale,
+                    timeZone: timeZone
+                )
+                lines.append("  - \(sanitizeLogLine(formatted))")
+            }
+            if state.capTruncated {
+                lines.append("Instances Truncated: yes (tracking cap reached; additional windows may exist)")
             }
         } else if state.isLegacySummaryOnly && state.gameRunning {
             lines.append("Instances: legacy_summary_only (procs=\(state.procCount))")
@@ -116,10 +149,11 @@ enum DiagnosticsBuilder {
     }
 }
 
-// MARK: - External Drive Precheck (Proactive TCC Guidance, Pure & Read-Only)
+// MARK: - External Drive Precheck (Standard-Path Read-Only Hint; Refreshed on Mount/Unmount)
 enum ExternalDrivePrecheck {
-    /// Detects whether any non-root mounted volume under `volumesRoot` contains a World of Warcraft installation.
+    /// Checks standard World of Warcraft directories on non-root mounted volumes under `volumesRoot`.
     /// Skips symlinks (such as `/Volumes/Macintosh HD -> /`) so internal system volumes are never flagged.
+    /// Note: Custom arbitrary subdirectories are not exhaustively walked to avoid slow I/O on large external disks.
     static func detectExternalWoWVolumes(
         volumesRoot: String = "/Volumes",
         fileManager: FileManager = .default
@@ -154,91 +188,5 @@ enum ExternalDrivePrecheck {
             }
         }
         return found
-    }
-}
-
-// MARK: - User-Initiated Manual Update Checker (Zero Background Network)
-struct ReleaseInfo: Equatable {
-    let tag: String
-    let version: SemVer
-    let name: String
-    let notesSummary: String
-    let htmlURL: String
-}
-
-enum UpdateCheckResult: Equatable {
-    case upToDate(current: String, latestTag: String)
-    case updateAvailable(ReleaseInfo)
-    case failed(String)
-}
-
-enum UpdateChecker {
-    static let latestReleaseEndpoint = "https://api.github.com/repos/vecelli12/CN_WoW_Uncensor_Patch_macOS/releases/latest"
-    static let releasesPageURL = "https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/releases"
-
-    /// Pure JSON parser comparing GitHub release `tag_name` against `currentVersion` using `SemVer`.
-    /// Never recommends downgrading a newer prerelease/build to an older stable release.
-    static func parseGitHubReleaseJSON(_ data: Data, currentVersion: String = kExpectedHelperVer) -> UpdateCheckResult {
-        guard let curSemVer = SemVer.parse(currentVersion) else {
-            return .failed("本地版本号无法解析")
-        }
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return .failed("返回数据格式无法解析")
-        }
-        if let draft = obj["draft"] as? Bool, draft {
-            return .upToDate(current: currentVersion, latestTag: "v\(currentVersion)")
-        }
-        guard let tag = obj["tag_name"] as? String, !tag.isEmpty else {
-            return .failed("未找到有效发布标签")
-        }
-        guard let remoteSemVer = SemVer.parse(tag) else {
-            return .failed("远端版本号无法解析 (\(tag))")
-        }
-        guard remoteSemVer > curSemVer else {
-            return .upToDate(current: currentVersion, latestTag: tag)
-        }
-        let name = (obj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? tag
-        let rawBody = (obj["body"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let summary: String
-        if rawBody.count > 280 {
-            summary = String(rawBody.prefix(280)) + "…"
-        } else {
-            summary = rawBody.isEmpty ? "请前往 GitHub Releases 查看完整更新说明。" : rawBody
-        }
-        let htmlURL = (obj["html_url"] as? String) ?? releasesPageURL
-        return .updateAvailable(ReleaseInfo(
-            tag: tag,
-            version: remoteSemVer,
-            name: name.isEmpty ? tag : name,
-            notesSummary: summary,
-            htmlURL: htmlURL
-        ))
-    }
-
-    /// Invoked strictly on explicit user click; never called automatically on startup or timers.
-    static func checkLatestRelease(
-        currentVersion: String = kExpectedHelperVer,
-        completion: @escaping (UpdateCheckResult) -> Void
-    ) {
-        guard let url = URL(string: latestReleaseEndpoint) else {
-            DispatchQueue.main.async { completion(.failed("更新地址无效")) }
-            return
-        }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8.0)
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("CN-WoW-Patcher-Mac/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { data, resp, err in
-            let result: UpdateCheckResult
-            if let err = err {
-                result = .failed("网络请求失败：\(err.localizedDescription)")
-            } else if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
-                result = .failed("GitHub API 返回 HTTP \(http.statusCode)")
-            } else if let data = data {
-                result = parseGitHubReleaseJSON(data, currentVersion: currentVersion)
-            } else {
-                result = .failed("未收到服务器响应数据")
-            }
-            DispatchQueue.main.async { completion(result) }
-        }.resume()
     }
 }

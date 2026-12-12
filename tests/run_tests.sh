@@ -233,5 +233,75 @@ if [ -n "$BAD_RV_GLOBS" ] || [ -n "$BAD_RV_IO" ]; then
 fi
 echo "  [OK] helper 6-module boundary gate: -Wshadow, pure result_verifier (0 Mach/IO/pthread/core deps)"
 
+# R30 (C40): Atomic DMG failure-injection check (create fail & verify fail MUST preserve existing DMG byte-for-byte!)
+DMG_TEST_DIR="$TMP/dmg_r30"
+mkdir -p "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS"
+cat > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/Info.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>stub</string>
+  <key>CFBundleIdentifier</key><string>com.cnwow.test.dmg</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0-alpha.1.1</string>
+  <key>CFBundleVersion</key><string>3002</string>
+</dict></plist>
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
+chmod +x "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
+codesign --force --sign - "$DMG_TEST_DIR/CN-WoW Patcher.app" >/dev/null 2>&1
+
+OUT_R30="$DMG_TEST_DIR/existing.dmg"
+printf 'PREVIOUS_GOOD_DMG_PAYLOAD' > "$OUT_R30"
+ORIG_SHA="$(shasum -a 256 "$OUT_R30" | awk '{print $1}')"
+
+MOCK_HDI="$DMG_TEST_DIR/mock_hdiutil.sh"
+cat > "$MOCK_HDI" << 'EOF'
+#!/usr/bin/env bash
+cmd="$1"; shift
+out="${@: -1}"
+if [ "$cmd" = "create" ]; then
+    if [ "${MOCK_FAIL_CREATE:-0}" = "1" ]; then exit 42; fi
+    printf 'NEW_GOOD_DMG_PAYLOAD' > "$out"
+    exit 0
+fi
+if [ "$cmd" = "verify" ]; then
+    if [ "${MOCK_FAIL_VERIFY:-0}" = "1" ]; then exit 43; fi
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$MOCK_HDI"
+
+# 1. Create failure MUST preserve existing DMG and leave zero temp artifacts
+set +e
+CNWOW_DMG_APP="$DMG_TEST_DIR/CN-WoW Patcher.app" CNWOW_HDIUTIL="$MOCK_HDI" MOCK_FAIL_CREATE=1 \
+    "$ROOT/scripts/build_dmg.sh" "$OUT_R30" >/dev/null 2>&1
+RC_DMG_C=$?
+set -e
+if [ "$RC_DMG_C" -eq 0 ] || [ "$(shasum -a 256 "$OUT_R30" | awk '{print $1}')" != "$ORIG_SHA" ]; then
+    echo "FAIL: R30 build_dmg create failure clobbered existing DMG!" >&2
+    exit 1
+fi
+
+# 2. Verify failure MUST preserve existing DMG and clean temp file
+set +e
+CNWOW_DMG_APP="$DMG_TEST_DIR/CN-WoW Patcher.app" CNWOW_HDIUTIL="$MOCK_HDI" MOCK_FAIL_VERIFY=1 \
+    "$ROOT/scripts/build_dmg.sh" "$OUT_R30" >/dev/null 2>&1
+RC_DMG_V=$?
+set -e
+if [ "$RC_DMG_V" -eq 0 ] || [ "$(shasum -a 256 "$OUT_R30" | awk '{print $1}')" != "$ORIG_SHA" ] || ls "$DMG_TEST_DIR"/.*.tmp.*.dmg >/dev/null 2>&1; then
+    echo "FAIL: R30 build_dmg verify failure clobbered existing DMG or leaked temp!" >&2
+    exit 1
+fi
+
+# 3. Clean success atomically replaces existing DMG
+CNWOW_DMG_APP="$DMG_TEST_DIR/CN-WoW Patcher.app" CNWOW_HDIUTIL="$MOCK_HDI" \
+    "$ROOT/scripts/build_dmg.sh" "$OUT_R30" >/dev/null 2>&1
+if [ "$(cat "$OUT_R30")" != "NEW_GOOD_DMG_PAYLOAD" ] || ls "$DMG_TEST_DIR"/.*.tmp.*.dmg >/dev/null 2>&1; then
+    echo "FAIL: R30 build_dmg atomic replace did not commit cleanly!" >&2
+    exit 1
+fi
+echo "  [OK] R30 (C40) atomic build_dmg: create-fail & verify-fail preserve prior DMG, success atomically replaces"
+
 echo ""
 echo "ALL AUTOMATED TESTS PASSED!"

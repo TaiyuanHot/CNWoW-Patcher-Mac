@@ -48,11 +48,13 @@ final class PatcherViewModel: ObservableObject {
     @Published var logQuery = ""
     @Published var copiedDiag = false
     @Published var logLines: [String] = []
+    @Published var maxWindowHeight: CGFloat = 680 // R29 C32: updated dynamically from screen visibleFrame
 
     // Action closures wired by AppDelegate
     var onToggleEnable: ((Bool) -> Void)?
     var onOpenBattleNet: (() -> Void)?
     var onToggleDaemon: (() -> Void)?
+    var onOpenReleasesPage: (() -> Void)?
     var onOpenLogWindow: (() -> Void)?
     var onOpenFullDiskAccess: (() -> Void)?
     var onRevealHelperInFinder: (() -> Void)?
@@ -302,29 +304,25 @@ private struct PulsingDotView: NSViewRepresentable {
     }
 }
 
-// MARK: - Scheme C Compact Control Center Main View (444pt Native macOS 14 Vibrancy)
+// MARK: - Scheme C Compact Control Center Main View (444pt Native macOS 14 Vibrancy, R29 Scroll-Safe)
 struct ControlCenterView: View {
     @ObservedObject var model: PatcherViewModel
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Compact Top Header (below transparent macOS traffic lights)
-            HStack(spacing: 6) {
-                Spacer()
-                Text("CN-WoW Patcher")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.90))
-                Text(kAppVersion)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.65))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 1.5)
-                    .background(Color.white.opacity(0.08))
-                    .clipShape(Capsule())
-                Spacer()
-            }
-            .padding(.top, 2)
+    private var needsMiddleScroll: Bool {
+        if model.instanceCards.count >= 3 { return true }
+        if model.showSIPGuide { return true }
+        if model.instanceCards.count >= 2 && (model.showPermActions || !model.externalWoWVolumes.isEmpty) { return true }
+        return false
+    }
 
+    private var middleMaxHeight: CGFloat {
+        let bottomReserve: CGFloat = (model.showPermActions || !model.externalWoWVolumes.isEmpty) ? 248 : 206
+        return max(140, model.maxWindowHeight - bottomReserve)
+    }
+
+    @ViewBuilder
+    private var middleContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
             // 1. Master Control Hero Card (Status + Master Switch + Dynamic Per-Instance Cards)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(alignment: .center, spacing: 8) {
@@ -502,8 +500,40 @@ struct ControlCenterView: View {
                 .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.cRed.opacity(0.28), lineWidth: 1))
                 .cornerRadius(11)
             }
+        }
+    }
 
-            // 4. Primary Action Row (Battle.net CTA + Log Button)
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Compact Top Header (below transparent macOS traffic lights)
+            HStack(spacing: 6) {
+                Spacer()
+                Text("CN-WoW Patcher")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.90))
+                Text(kAppVersion)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.65))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Capsule())
+                Spacer()
+            }
+            .padding(.top, 2)
+
+            // Scroll-safe middle section (compact without scrollbars for 0-2 instances; bounded ScrollView for tall states)
+            if needsMiddleScroll {
+                ScrollView(.vertical, showsIndicators: true) {
+                    middleContent
+                        .padding(.trailing, 4)
+                }
+                .frame(maxHeight: middleMaxHeight)
+            } else {
+                middleContent
+            }
+
+            // 4. Primary Action Row (Battle.net CTA + Log Button — ALWAYS visible)
             HStack(spacing: 8) {
                 Button(action: { model.onOpenBattleNet?() }) {
                     HStack(spacing: 6) {
@@ -545,7 +575,7 @@ struct ControlCenterView: View {
                 .buttonStyle(.plain)
             }
 
-            // 5. Dynamic Bottom Hint + External-Drive / TCC Action Buttons
+            // 5. Dynamic Bottom Hint + External-Drive / TCC Action Buttons (ALWAYS visible)
             VStack(alignment: .leading, spacing: 6) {
                 Text(model.hintText)
                     .font(.system(size: 11.5))
@@ -555,7 +585,7 @@ struct ControlCenterView: View {
                 if model.showPermActions || !model.externalWoWVolumes.isEmpty {
                     VStack(alignment: .leading, spacing: 5) {
                         if !model.showPermActions && !model.externalWoWVolumes.isEmpty {
-                            Text("检测到外置盘游戏，如遇权限拦截可按需放行：")
+                            Text("检测到外置盘常见目录游戏，如遇权限拦截可按需放行：")
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.55))
                         }
@@ -589,14 +619,32 @@ struct ControlCenterView: View {
                 }
             }
 
-            // 6. Compact Footer (Trust Anchor + Daemon Maintenance Button)
+            // 6. Compact Footer (Trust Anchor + Releases Page + Daemon Maintenance Button — ALWAYS visible)
             Divider().background(Color.white.opacity(0.08))
-            HStack(alignment: .center, spacing: 8) {
+            HStack(alignment: .center, spacing: 6) {
                 Text("纯内存生效 · 不改暴雪文件 · 开机静默待命")
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(.white.opacity(0.46))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
                 Spacer(minLength: 4)
+                Button(action: { model.onOpenReleasesPage?() }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.up.right.square")
+                            .font(.system(size: 10.5))
+                        Text("打开发布页")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(.white.opacity(0.86))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(Color.white.opacity(0.07))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                    .cornerRadius(7)
+                }
+                .buttonStyle(.plain)
+                .help("在浏览器中打开 GitHub Releases 发布页查看版本更新")
+
                 Button(action: { model.onToggleDaemon?() }) {
                     Text(model.controls.buttonTitle)
                         .font(.system(size: 11.5, weight: .medium))
@@ -615,6 +663,7 @@ struct ControlCenterView: View {
         .padding(.top, 8)
         .padding(.bottom, 14)
         .frame(width: 444)
+        .frame(maxHeight: model.maxWindowHeight)
     }
 
     private var statusBorderColor: Color {

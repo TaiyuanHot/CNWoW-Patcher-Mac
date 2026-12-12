@@ -1,5 +1,6 @@
 import Cocoa
 import Foundation
+import SwiftUI
 
 // Test-only placeholder (production build generates build/HelperDigest.swift from real cnwow-helper)
 let kExpectedHelperSHA256 = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -4106,59 +4107,59 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
     print("  [OK] R10/R11/R16/R17-R21 Protocol v2 snapshots, handshake isolation, monotonic freshness, C01-C21 & EOF safety passed")
 }
 
-func testDiagnosticsUpdateCheckerAndExternalDrivePrecheck() {
-    // 1. DiagnosticsBuilder privacy sanitization (strictly redacts user home, volume name, PID, 64-bit VA; preserves small RVA)
-    let dirtyLog = "[系统] PID 53279 pid=53279 path=/Users/alice/Games/WoW vol=/Volumes/MySecretSSD/World of Warcraft base=0x104C40000 rva=0x63616B8"
-    let cleanLog = DiagnosticsBuilder.sanitizeLogLine(dirtyLog)
-    check(!cleanLog.contains("53279"), "PID must be redacted: \(cleanLog)")
-    check(!cleanLog.contains("alice"), "username must be redacted: \(cleanLog)")
-    check(!cleanLog.contains("MySecretSSD"), "external volume name must be redacted: \(cleanLog)")
-    check(!cleanLog.contains("0x104C40000"), "64-bit runtime VA must be redacted: \(cleanLog)")
-    check(cleanLog.contains("0x63616B8"), "small offset RVA preserved: \(cleanLog)")
-    check(cleanLog.contains("/Users/<user>") && cleanLog.contains("/Volumes/<volume>"), "redaction tokens present: \(cleanLog)")
+func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
+    // 1. DiagnosticsBuilder privacy sanitization (R28 C31: spaces, apostrophes, quotes, all PID formats, 64-bit VA; preserves small RVA)
+    let dirtyLogs = [
+        "[系统] PID 53279 pid=53279 path=/Users/alice/Games/WoW vol=/Volumes/MySecretSSD/World of Warcraft base=0x104C40000 rva=0x63616B8",
+        "[系统] /Volumes/Lab EvidenceSeaglass/World of Warcraft/_retail_",
+        "[系统] /Volumes/O'ExampleDisk/World of Warcraft/_forever_",
+        "[系统] /Users/Fake TestLocal/Library/Application Support",
+        "[系统] PID=24680 pid 13579 pid:99887"
+    ]
+    for dl in dirtyLogs {
+        let cl = DiagnosticsBuilder.sanitizeLogLine(dl)
+        for forbidden in ["53279", "alice", "MySecretSSD", "0x104C40000", "Lab EvidenceSeaglass", "EvidenceSeaglass", "O'ExampleDisk", "ExampleDisk", "Fake TestLocal", "TestLocal", "24680", "13579", "99887"] {
+            check(!cl.contains(forbidden), "C31 forbidden token '\(forbidden)' leaked in: \(cl)")
+        }
+    }
+    let clean0 = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[0])
+    check(clean0.contains("0x63616B8") && clean0.contains("/Users/<user>") && clean0.contains("/Volumes/<volume>"),
+          "R28 preserves small RVA & redaction tokens: \(clean0)")
 
+    // R28 C35: 16 instances + capTruncated MUST report "Instances (16, truncated):" (NOT 17)
     var st = HelperState()
-    st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.sipOK = true
+    st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.helperBuild = kExpectedHelperBuild; st.sipOK = true
     st.negotiationState = .v2Ready; st.negotiatedProto = 2; st.hasInstanceSnapshots = true
-    st.gameRunning = true; st.hasForever = true; st.procCount = 1; st.uncensorState = "active"
-    st.instances = [HelperInstanceState(id: 1, flavor: "forever", state: "active", needRestart: false, restartReason: "none", persisted: false, firstEffect: "verified", retailPatch: nil, retailCoverage: "na", retailStability: "na", launchEpoch: 1700000100, confirmEpoch: 1700000102)]
-    st.instanceOrdinals = [1: 1]
+    st.gameRunning = true; st.hasForever = true; st.procCount = 16; st.uncensorState = "active"; st.capTruncated = true
+    st.instances = []
+    for i in 1...16 {
+        let baseTs: Int64 = 1700000100 + Int64(i) * 60
+        st.instances.append(HelperInstanceState(
+            id: UInt64(i), flavor: "forever", state: "active",
+            needRestart: false, restartReason: "none", persisted: false,
+            firstEffect: "verified", retailPatch: nil,
+            retailCoverage: "na", retailStability: "na",
+            launchEpoch: baseTs, confirmEpoch: baseTs + 2
+        ))
+        st.instanceOrdinals[UInt64(i)] = i
+    }
     let report = DiagnosticsBuilder.buildReport(
         state: st, cachedLocalSIP: .allowed, daemonInstalled: true,
         macOSVersion: "15.2.0", externalWoWDetected: true,
-        recentLogs: [dirtyLog], now: Date(timeIntervalSince1970: 1700000200),
+        recentLogs: dirtyLogs, now: Date(timeIntervalSince1970: 1700000200),
         timeZone: TimeZone(secondsFromGMT: 0)!
     )
     check(report.contains(kAppVersion) && report.contains("15.2.0") && report.contains("v2_ready") &&
-          !report.contains("53279") && !report.contains("alice") && !report.contains("MySecretSSD") && !report.contains("0x104C40000"),
-          "full diagnostics report sanitized cleanly")
-
-    // 2. UpdateChecker SemVer comparison (newer -> updateAvailable; older stable vs prerelease -> upToDate, zero downgrade!)
-    let newerJSON = #"{"tag_name":"v3.1.0","name":"v3.1.0 Release","body":"Fast g_LocaleDB","html_url":"https://github.com/example/r","draft":false}"#.data(using: .utf8)!
-    if case .updateAvailable(let info) = UpdateChecker.parseGitHubReleaseJSON(newerJSON, currentVersion: "3.0.0-alpha.1") {
-        check(info.tag == "v3.1.0" && info.notesSummary.contains("Fast g_LocaleDB"), "newer release detected")
-    } else {
-        check(false, "expected updateAvailable for v3.1.0 > 3.0.0-alpha.1")
+          report.contains("Instances (16, truncated):") && !report.contains("Instances (17):") &&
+          report.contains("Instances Truncated: yes"),
+          "R28 C35 exact instance count & separate truncation line")
+    for forbidden in ["53279", "alice", "MySecretSSD", "0x104C40000", "EvidenceSeaglass", "ExampleDisk", "TestLocal", "24680", "13579", "99887"] {
+        check(!report.contains(forbidden), "C31 full report leaked '\(forbidden)'")
     }
 
-    let olderJSON = #"{"tag_name":"v2.4.7","name":"v2.4.7","body":"Old stable","html_url":"https://github.com/example/r","draft":false}"#.data(using: .utf8)!
-    if case .upToDate(let cur, let latest) = UpdateChecker.parseGitHubReleaseJSON(olderJSON, currentVersion: "3.0.0-alpha.1") {
-        check(cur == "3.0.0-alpha.1" && latest == "v2.4.7", "older v2.4.7 MUST NOT suggest downgrade for 3.0.0-alpha.1")
-    } else {
-        check(false, "expected upToDate when remote v2.4.7 < current 3.0.0-alpha.1")
-    }
-
-    let draftJSON = #"{"tag_name":"v9.9.9","draft":true}"#.data(using: .utf8)!
-    if case .upToDate = UpdateChecker.parseGitHubReleaseJSON(draftJSON, currentVersion: "3.0.0-alpha.1") {
-    } else {
-        check(false, "draft release must be ignored")
-    }
-
-    let badJSON = Data("not json".utf8)
-    if case .failed = UpdateChecker.parseGitHubReleaseJSON(badJSON, currentVersion: "3.0.0-alpha.1") {
-    } else {
-        check(false, "corrupt JSON must fail cleanly")
-    }
+    // 2. Static ReleaseLinks (zero URLSession / zero outbound API fetch)
+    check(ReleaseLinks.releasesPageURL == "https://github.com/vecelli12/CN_WoW_Uncensor_Patch_macOS/releases",
+          "static GitHub releases page constant verified")
 
     // 3. ExternalDrivePrecheck: skips symlinked root volume, detects real external WoW volume
     let fm = FileManager.default
@@ -4177,7 +4178,7 @@ func testDiagnosticsUpdateCheckerAndExternalDrivePrecheck() {
           SIPGuide.restoreDefaultCommand == "csrutil enable" &&
           SIPGuide.appleSiliconSteps.count == 4, "SIPGuide data verified")
 
-    print("  [OK] Diagnostics privacy sanitization, manual SemVer UpdateChecker, ExternalDrivePrecheck & SIPGuide passed")
+    print("  [OK] R28 (C31/C35) Diagnostics sanitization, static ReleaseLinks, ExternalDrivePrecheck & SIPGuide passed")
 }
 
 func testControlCenterViewModel() {
@@ -4210,7 +4211,73 @@ func testControlCenterViewModel() {
     check(cards[1].extraBadge == "未落盘" && cards[1].extraTone == .orange,
           "new_build_calibrated unpersisted renders orange 未落盘 badge")
 
-    print("  [OK] Scheme C ControlCenterViewModel card mapping passed")
+    // R29 (C32): Hidden NSWindow + 4-edge NSHostingView layout height MUST stay bounded <= maxWindowHeight even with 16 instances + SIP guide + external drive!
+    do {
+        _ = NSApplication.shared
+        let vm = PatcherViewModel()
+        vm.maxWindowHeight = 680
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 444, height: 356),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: ControlCenterView(model: vm))
+        host.translatesAutoresizingMaskIntoConstraints = false
+        let content = win.contentView!
+        content.addSubview(host)
+        NSLayoutConstraint.activate([
+            host.topAnchor.constraint(equalTo: content.topAnchor),
+            host.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            host.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            host.trailingAnchor.constraint(equalTo: content.trailingAnchor)
+        ])
+
+        func measureHeight() -> CGFloat {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            host.layoutSubtreeIfNeeded()
+            let targetH = min(max(ceil(host.fittingSize.height), 290), vm.maxWindowHeight)
+            win.setContentSize(NSSize(width: 444, height: targetH))
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+            host.layoutSubtreeIfNeeded()
+            return content.bounds.height
+        }
+
+        // Case 1: 2 instances (compact, no scroll)
+        vm.instanceCards = cards
+        let h2 = measureHeight()
+        check(h2 <= 600, "R29(2 inst) stays compact: \(h2)")
+
+        // Case 2: 2 instances + SIP guide + external drive
+        vm.showSIPGuide = true
+        vm.externalWoWVolumes = ["GameSSD"]
+        let h2Sip = measureHeight()
+        check(h2Sip <= 680.5, "R29(2 inst + SIP + external) MUST NOT exceed 680pt: got \(h2Sip)")
+
+        // Case 3: 16 instances + capTruncated + SIP guide + external drive
+        vm.state.capTruncated = true
+        var cards16: [InstanceCardItem] = []
+        for i in 1...16 {
+            cards16.append(InstanceCardItem(
+                id: UInt64(i), ordinal: i, flavor: "retail", flavorLabel: "正式服",
+                launchTime: "14:00:0\(i % 10)", stateBadge: "反和谐已验证", stateTone: .green,
+                extraBadge: "12.0 已确认", extraTone: .green, detail: "确认于 14:00:10", isStale: false
+            ))
+        }
+        vm.instanceCards = cards16
+        let h16 = measureHeight()
+        check(h16 <= 680.5, "R29(16 inst + cap_trunc + SIP + external) MUST stay <= 680pt via ScrollView: got \(h16)")
+
+        // Case 4: Collapse back -> shrinks cleanly
+        vm.showSIPGuide = false
+        vm.externalWoWVolumes = []
+        vm.state.capTruncated = false
+        vm.instanceCards = []
+        let hCollapsed = measureHeight()
+        check(hCollapsed < 460, "R29 collapse shrinks cleanly: got \(hCollapsed)")
+    }
+
+    print("  [OK] Scheme C ControlCenterViewModel card mapping & R29(C32) bounded layout height passed")
 }
 
 func testR25R26R27LifecycleAndBuildIdentity() {
@@ -4517,7 +4584,7 @@ struct SwiftTestRunner {
         testReadyAndUpgradeDetection()
         testStatusFormatterMatrix()
         testProtocolV2SnapshotsFreshnessAndR10R11R16()
-        testDiagnosticsUpdateCheckerAndExternalDrivePrecheck()
+        testDiagnosticsReleaseLinksAndExternalDrivePrecheck()
         testControlCenterViewModel()
         testR25R26R27LifecycleAndBuildIdentity()
         testR18R19R21HardeningC22ToC36()
