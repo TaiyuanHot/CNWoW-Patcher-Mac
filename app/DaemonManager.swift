@@ -117,7 +117,14 @@ struct ToggleFeedbackSession: Equatable {
             seq: UInt64
         )
         case confirmed(value: Bool, confirmEpoch: UInt64, seq: UInt64)
-        case timedOut(seq: UInt64, lastEpoch: UInt64, lastSnapshotSeq: UInt64, lastPeerCount: UInt64)
+        case timedOut(
+            seq: UInt64,
+            lastEpoch: UInt64,
+            lastSnapshotSeq: UInt64,
+            lastPeerCount: UInt64,
+            unsentReverseTarget: Bool?
+        )
+        case lateMismatch(expectedTarget: Bool, confirmEpoch: UInt64)
     }
 
     private(set) var phase: Phase = .idle
@@ -130,7 +137,7 @@ struct ToggleFeedbackSession: Equatable {
         switch phase {
         case .pending(_, let desiredTarget, _, _, _, _, _):
             return !desiredTarget
-        case .idle, .confirmed, .timedOut:
+        case .idle, .confirmed, .timedOut, .lateMismatch:
             return !confirmedEnabled
         }
     }
@@ -255,13 +262,31 @@ struct ToggleFeedbackSession: Equatable {
             }
             return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: nil)
 
-        case .timedOut(_, let lastEpoch, let lastSeq, let lastPeerCount):
-            let hasNewPeerState =
-                !st.isControlsEnabled ||
-                st.serverEpoch != lastEpoch ||
-                st.snapshotSeq > lastSeq ||
-                st.peerSnapshotCount > lastPeerCount
+        case .timedOut(_, let lastEpoch, let lastSeq, let lastPeerCount, let unsentReverse):
+            if !st.isControlsEnabled || st.serverEpoch != lastEpoch {
+                phase = .idle
+                bannerText = nil
+                return ToggleStateApplyPlan(bannerText: nil, scheduleAutoDismissSeq: nil)
+            }
+            let hasNewPeerState = (st.snapshotSeq > lastSeq) || (st.peerSnapshotCount > lastPeerCount)
             if hasNewPeerState {
+                // R38 timeout-with-queued-reverse: if the late reply contradicts the cancelled reverse intent,
+                // keep an explicit retry hint visible until the user acts or daemon reaches expectedTarget!
+                if let expectedTarget = unsentReverse, st.enabled != expectedTarget {
+                    phase = .lateMismatch(expectedTarget: expectedTarget, confirmEpoch: st.serverEpoch)
+                    bannerText = expectedTarget
+                        ? "收到延迟回复：当前已暂停，请重新开启反和谐以恢复预期状态"
+                        : "收到延迟回复：当前已开启，请重新暂停反和谐以恢复预期状态"
+                    return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: nil)
+                }
+                phase = .idle
+                bannerText = nil
+                return ToggleStateApplyPlan(bannerText: nil, scheduleAutoDismissSeq: nil)
+            }
+            return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: nil)
+
+        case .lateMismatch(let expectedTarget, let confEpoch):
+            if !st.isControlsEnabled || st.serverEpoch != confEpoch || st.enabled == expectedTarget {
                 phase = .idle
                 bannerText = nil
                 return ToggleStateApplyPlan(bannerText: nil, scheduleAutoDismissSeq: nil)
@@ -279,14 +304,20 @@ struct ToggleFeedbackSession: Equatable {
 
     /// Fires after pending timeout (e.g. 3.0s) if the daemon still has not confirmed `expectedSeq`.
     mutating func handlePendingTimeout(expectedSeq: UInt64, currentState: HelperState) -> ToggleStateApplyPlan? {
-        guard case .pending(_, _, _, _, _, _, let seq) = phase, seq == expectedSeq else { return nil }
+        guard case .pending(let inFlight, let desired, _, _, _, _, let seq) = phase, seq == expectedSeq else { return nil }
+        let unsentReverse: Bool? = (desired != inFlight) ? desired : nil
         phase = .timedOut(
             seq: seq,
             lastEpoch: currentState.serverEpoch,
             lastSnapshotSeq: currentState.snapshotSeq,
-            lastPeerCount: currentState.peerSnapshotCount
+            lastPeerCount: currentState.peerSnapshotCount,
+            unsentReverseTarget: unsentReverse
         )
-        bannerText = "后台暂未确认本次开关变更，请以当前开关状态为准"
+        if unsentReverse != nil {
+            bannerText = "后台回复超时，最后一次切换尚未发送，状态更新后请核对开关"
+        } else {
+            bannerText = "后台暂未确认本次开关变更，请以当前开关状态为准"
+        }
         return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: seq)
     }
 
@@ -295,7 +326,7 @@ struct ToggleFeedbackSession: Equatable {
     mutating func handleAutoDismiss(expectedSeq: UInt64) -> Bool {
         switch phase {
         case .confirmed(_, _, let seq) where seq == expectedSeq,
-             .timedOut(let seq, _, _, _) where seq == expectedSeq:
+             .timedOut(let seq, _, _, _, _) where seq == expectedSeq:
             phase = .idle
             bannerText = nil
             return true

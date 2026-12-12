@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-alpha.1.1"
 let kExpectedHelperVer    = "3.0.0-alpha.1.1"
-let kExpectedHelperBuild  = 3006
+let kExpectedHelperBuild  = 3007
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -919,6 +919,13 @@ enum StatusFormatter {
                 tone: .orange
             )
         }
+        if st.isDaemonVersionUnknown {
+            // R43: Unknown / empty / malformed-build daemon is strict read-only; never suggest toggling a disabled switch.
+            return BottomHint(
+                text: "后台版本无法识别（已只读保护），请核对版本并使用配套应用",
+                tone: .orange
+            )
+        }
         if st.negotiationState == .negotiatingV2 {
             return BottomHint(
                 text: "正在与后台协商协议并同步首份状态，请稍候…",
@@ -928,6 +935,13 @@ enum StatusFormatter {
         if st.negotiationState == .v2Ready && !st.hasCompletedInitialScan {
             return BottomHint(
                 text: "后台已完成连接，正在执行首次进程扫描，请稍候…",
+                tone: .muted
+            )
+        }
+        if st.negotiationState == .v1Settled && !st.hasReceivedLegacyState {
+            // R43: Before first valid legacy STATE arrives, never contradict local Battle.net status or suggest toggling a disabled switch.
+            return BottomHint(
+                text: "后台已连接，正在等待首份业务状态，请稍候…",
                 tone: .muted
             )
         }
@@ -944,8 +958,14 @@ enum StatusFormatter {
             )
         }
         if !st.enabled {
+            if st.isControlsEnabled {
+                return BottomHint(
+                    text: "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效",
+                    tone: .muted
+                )
+            }
             return BottomHint(
-                text: "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效",
+                text: "当前后台处于暂停状态（开关暂不可操作，请以当前状态为准）",
                 tone: .muted
             )
         }

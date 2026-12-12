@@ -5632,7 +5632,88 @@ func testR38V2R41R42AndUnifiedGates() {
               "R39 empty-ver + valid-build preserved in BOTH UI indicator and diagnostics: ind=\(ind.statusText), diag=\(diag)")
     }
 
-    print("  [OK] R38(v2 coalescing+priorPing) + R41(incompatible read-only+uninstall guard) + R42(wseq=0 bnet) + R33-busy + empty-ver diag passed")
+    // 6. R43 (P3): Bottom hint consistency (v1 READY pre-STATE enabled on/off, unknown/empty/malformed build paused, compatible newer control)
+    do {
+        // Sample 1: v1 (2.4.7) READY before first STATE (both enabled=1 and enabled=0) -> waiting hint (NEVER "战网未运行" or "开启右侧开关")
+        for enInt in [1, 0] {
+            var ps = HelperProtocolSession()
+            ps.resetForHandshake()
+            _ = ps.ingestLine("READY\tpid=70\tsip=1\tdaemon=1\tver=2.4.7\tenabled=\(enInt)", now: t0, monoNow: 500.0)
+            let h = StatusFormatter.bottomHint(ps.state)
+            check(h.text.contains("等待首份业务状态") && !h.text.contains("战网未运行") && !h.text.contains("开启右侧开关"),
+                  "R43 v1 READY pre-STATE (enabled=\(enInt)) gives honest waiting hint: \(h.text)")
+            // Once first STATE arrives with enabled=0, switch IS enabled and hint may recommend toggling
+            _ = ps.ingestLine("STATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=paused\tenabled=0", now: t0, monoNow: 500.1)
+            let hAfter = StatusFormatter.bottomHint(ps.state)
+            check(ps.state.isControlsEnabled && hAfter.text.contains("开启右侧开关"),
+                  "R43 v1 post-STATE paused allows toggling hint: \(hAfter.text)")
+        }
+
+        // Sample 2: Unknown / empty / malformed-build daemon in paused state -> strict read-only hint (NEVER "开启右侧开关")
+        let badHints: [(String, String)] = [
+            ("weird-ver", ""),
+            ("", "\tbuild=\(kExpectedHelperBuild)"),
+            (kExpectedHelperVer, "\tbuild=abc")
+        ]
+        for (ver, barg) in badHints {
+            var ps = HelperProtocolSession()
+            ps.resetForHandshake()
+            _ = ps.ingestLine("READY\tpid=71\tsip=1\tdaemon=1\tver=\(ver)\(barg)\tenabled=0\tproto=2\tepoch=710\tcaps=inst_v1", now: t0, monoNow: 510.0)
+            _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=710\tcaps=inst_v1", now: t0, monoNow: 510.1)
+            _ = ps.ingestLine("SNAP_BEGIN\tepoch=710\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=paused\tfstate=idle\trstate=idle\tenabled=0\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 510.2)
+            _ = ps.ingestLine("SNAP_END\tepoch=710\tseq=1\tcount=0", now: t0, monoNow: 510.2)
+            let h = StatusFormatter.bottomHint(ps.state)
+            check(!ps.state.isControlsEnabled && h.text.contains("只读保护") && !h.text.contains("开启右侧开关"),
+                  "R43 unknown/malformed paused (\(ver)\(barg)) never recommends disabled switch: \(h.text)")
+        }
+
+        // Control: Compatible newer daemon (3.1.0) post-first-scan paused -> controls enabled, toggle hint allowed
+        var psNew = HelperProtocolSession()
+        psNew.resetForHandshake()
+        _ = psNew.ingestLine("READY\tpid=72\tsip=1\tdaemon=1\tver=3.1.0\tenabled=0\tproto=2\tepoch=720\tcaps=inst_v1", now: t0, monoNow: 520.0)
+        _ = psNew.ingestLine("HELLO_OK\tproto=2\tepoch=720\tcaps=inst_v1", now: t0, monoNow: 520.1)
+        _ = psNew.ingestLine("SNAP_BEGIN\tepoch=720\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=paused\tfstate=idle\trstate=idle\tenabled=0\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 520.2)
+        _ = psNew.ingestLine("SNAP_END\tepoch=720\tseq=1\tcount=0", now: t0, monoNow: 520.2)
+        let hNew = StatusFormatter.bottomHint(psNew.state)
+        check(psNew.state.isControlsEnabled && hNew.text.contains("开启右侧开关"),
+              "R43 compatible newer daemon post-first-scan keeps toggle hint: \(hNew.text)")
+    }
+
+    // 7. R38 Supplementary: 3s timeout with queued reverse intent warns unsent switch & preserves retry hint on late contradicting reply
+    do {
+        var st = HelperState()
+        st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.helperBuild = kExpectedHelperBuild
+        st.sipOK = true; st.enabled = true; st.gameRunning = true; st.negotiationState = .v2Ready
+        st.hasInstanceSnapshots = true; st.hasCompletedInitialScan = true; st.serverEpoch = 730; st.snapshotSeq = 1; st.peerSnapshotCount = 1
+
+        var tf = ToggleFeedbackSession()
+        _ = tf.beginToggle(target: false, currentState: st)
+        guard let reqRev = tf.beginToggle(target: true, currentState: st) else { check(false, "R38-tmo reqRev"); return }
+        guard let tmo = tf.handlePendingTimeout(expectedSeq: reqRev.pendingSeq, currentState: st) else { check(false, "R38-tmo expected timeout"); return }
+        check(tmo.bannerText?.contains("最后一次切换尚未发送") == true,
+              "R38-tmo warns that queued reverse switch was not sent: \(String(describing: tmo.bannerText))")
+
+        // Late contradicting pause reply arrives -> keeps explicit retry banner visible until user acts!
+        var stLatePause = st; stLatePause.enabled = false; stLatePause.snapshotSeq = 2; stLatePause.peerSnapshotCount = 2
+        let pLate = tf.applyAuthoritativeState(stLatePause)
+        check(pLate.scheduleAutoDismissSeq == nil && (pLate.bannerText?.contains("收到延迟回复") == true) && (pLate.bannerText?.contains("重新开启") == true),
+              "R38-tmo late contradicting reply keeps visible retry hint: \(String(describing: pLate.bannerText))")
+        // Stale auto-dismiss timer MUST NOT wipe .lateMismatch
+        check(!tf.handleAutoDismiss(expectedSeq: reqRev.pendingSeq) && tf.bannerText != nil,
+              "R38-tmo auto-dismiss does not wipe lateMismatch retry hint")
+
+        // User clicks toggle once -> nextToggleTarget(false) == true -> sends ENABLED 1 & confirms cleanly!
+        let nextT = tf.nextToggleTarget(confirmedEnabled: stLatePause.enabled)
+        check(nextT == true, "R38-tmo nextToggleTarget recovers expected true")
+        guard let reqRetry = tf.beginToggle(target: nextT, currentState: stLatePause) else { check(false, "R38-tmo retry"); return }
+        check(reqRetry.commands == ["ENABLED\t1", "STATUS"], "R38-tmo retry sends ENABLED 1 + STATUS")
+        var stRecovered = stLatePause; stRecovered.enabled = true; stRecovered.snapshotSeq = 3; stRecovered.peerSnapshotCount = 3
+        let pRec = tf.applyAuthoritativeState(stRecovered)
+        check(pRec.bannerText?.contains("已开启：") == true && pRec.scheduleAutoDismissSeq == reqRetry.pendingSeq,
+              "R38-tmo user retry recovers & confirms cleanly")
+    }
+
+    print("  [OK] R38(v2 coalescing+priorPing+late-tmo) + R41(incompatible read-only+uninstall guard) + R42(wseq=0 bnet) + R43(bottomHint) + R33-busy + empty-ver diag passed")
 }
 
 @main
