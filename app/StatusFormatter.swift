@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-alpha.1.1"
 let kExpectedHelperVer    = "3.0.0-alpha.1.1"
-let kExpectedHelperBuild  = 3005
+let kExpectedHelperBuild  = 3006
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -263,12 +263,29 @@ struct HelperState: Equatable {
         }
     }
 
-    /// Controls (toggle / WAKE) are disabled while negotiating v2, incompatible, unknown version (§4), or before first scan (R18 C22).
+    /// R42: True only when the helper has delivered an actual observed process-scan state for Battle.net
+    /// (v2 requires a completed initial scan wseq > 0; v1 requires a received legacy STATE).
+    /// Before that, bnet=0 in wseq=0 snapshots is merely the helper's uninitialized default.
+    var hasAuthoritativeHelperBattleNet: Bool {
+        guard phase == .ready && !protocolIncompatible else { return false }
+        switch negotiationState {
+        case .v2Ready:
+            return hasInstanceSnapshots && hasCompletedInitialScan
+        case .v1Settled:
+            return hasReceivedLegacyState
+        case .unnegotiated, .negotiatingV2, .incompatible:
+            return false
+        }
+    }
+
+    /// Controls (toggle / WAKE) are disabled while negotiating v2, incompatible, unknown version (§4),
+    /// or before first actual business state (v2 initial scan / v1 first legacy STATE).
     var isControlsEnabled: Bool {
         guard phase == .ready else { return false }
         if negotiationState == .negotiatingV2 || negotiationState == .incompatible { return false }
         if daemonVersionRelation == .unknown { return false }
         if negotiationState == .v2Ready && !hasCompletedInitialScan { return false }
+        if negotiationState == .v1Settled && !hasReceivedLegacyState { return false }
         return true
     }
 
@@ -905,6 +922,12 @@ enum StatusFormatter {
         if st.negotiationState == .negotiatingV2 {
             return BottomHint(
                 text: "正在与后台协商协议并同步首份状态，请稍候…",
+                tone: .muted
+            )
+        }
+        if st.negotiationState == .v2Ready && !st.hasCompletedInitialScan {
+            return BottomHint(
+                text: "后台已完成连接，正在执行首次进程扫描，请稍候…",
                 tone: .muted
             )
         }

@@ -120,7 +120,14 @@ enum DiagnosticsBuilder {
         if state.isConnected && !awaitingFirstBusinessSnapshot {
             let buildSuffix = " \(state.helperBuildDiagnosticLabel)"
             helperVerLine = "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))"
-            statusFactsLine = "SIP Debug: \(sipDesc) (helper) | Enabled: \(state.enabled ? "on" : "off") | Battle.net (helper): \(state.bnetRunning ? "running" : "stopped")"
+            // R42: Before v2 initial scan completes (wseq=0), bnet=0 is the helper's uninitialized default; report local detection explicitly.
+            let bnetFact: String
+            if state.hasAuthoritativeHelperBattleNet {
+                bnetFact = "Battle.net (helper): \(state.bnetRunning ? "running" : "stopped")"
+            } else {
+                bnetFact = "Battle.net (local, awaiting initial scan): \(localBnetStr)"
+            }
+            statusFactsLine = "SIP Debug: \(sipDesc) (helper) | Enabled: \(state.enabled ? "on" : "off") | \(bnetFact)"
             let syncTag = state.initialSyncTimedOut ? " | initial_sync_timed_out=yes" : ""
             freshnessLine = "Freshness: stale=\(state.isStateStale ? "yes" : "no")\(state.staleReason.isEmpty ? "" : " (\(state.staleReason))")\(syncTag) | wseq=\(state.workerTickSeq) | wage_ms=\(state.workerAgeMs)"
             summaryText = StatusFormatter.format(state, timeZone: timeZone).text
@@ -142,7 +149,11 @@ enum DiagnosticsBuilder {
             summaryText = StatusFormatter.format(state, timeZone: timeZone).text
         } else {
             let lastSeenTag: String
-            if !lastSeenHelperVersion.isEmpty {
+            let hasExplicitLastSeen = !lastSeenHelperVersion.isEmpty ||
+                lastSeenVersionRelation != nil ||
+                (lastSeenHelperBuildState != nil && lastSeenHelperBuildState != .missing)
+            if hasExplicitLastSeen {
+                let verStr = lastSeenHelperVersion.isEmpty ? "unknown_empty" : lastSeenHelperVersion
                 let buildStr: String
                 switch lastSeenHelperBuildState {
                 case .valid(let b):  buildStr = " build=\(b)"
@@ -150,7 +161,7 @@ enum DiagnosticsBuilder {
                 case .missing, nil:  buildStr = ""
                 }
                 let relStr = lastSeenVersionRelation.map { " (\($0))" } ?? ""
-                lastSeenTag = " | last_seen=\(lastSeenHelperVersion)\(buildStr)\(relStr)"
+                lastSeenTag = " | last_seen=\(verStr)\(buildStr)\(relStr)"
             } else if !state.helperVersion.isEmpty {
                 lastSeenTag = " | last_seen=\(state.helperVersion)"
             } else {

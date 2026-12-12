@@ -5,6 +5,7 @@ import AppKit
 
 enum DaemonTrayMenuRole: Equatable {
     case toggleEnable
+    case reconnectDaemon
     case maintenancePrimary
     case maintenanceUninstall
     case alwaysEnabled
@@ -80,17 +81,35 @@ struct ToggleRequestPlan: Equatable {
 struct ToggleStateApplyPlan: Equatable {
     let bannerText: String?
     let scheduleAutoDismissSeq: UInt64?
+    let outgoingCommands: [String]
+    let schedulePendingTimeoutSeq: UInt64?
+
+    init(
+        bannerText: String?,
+        scheduleAutoDismissSeq: UInt64?,
+        outgoingCommands: [String] = [],
+        schedulePendingTimeoutSeq: UInt64? = nil
+    ) {
+        self.bannerText = bannerText
+        self.scheduleAutoDismissSeq = scheduleAutoDismissSeq
+        self.outgoingCommands = outgoingCommands
+        self.schedulePendingTimeoutSeq = schedulePendingTimeoutSeq
+    }
 }
 
-/// R38: Confirmation-driven state machine for the master enable/pause switch.
-/// Never claims "已暂停"/"已开启" before an authoritative daemon reply confirms the target state;
-/// clears/replaces stale feedback immediately on disconnect, epoch switch, opposite daemon state,
-/// rapid reverse toggle, or pending timeout.
+/// R38: Confirmation-driven, single-in-flight coalescing state machine for the master enable/pause switch.
+/// - Never optimistically mutates UI toggle/menu checkmarks (UI always renders daemon-confirmed `state.enabled`).
+/// - Keeps at most ONE toggle transition in flight on the wire (`inFlightTarget`) while tracking the user's latest
+///   intent (`desiredTarget`): rapid reverse clicks (menu or panel) invert `desiredTarget` cleanly and wait for
+///   `inFlightTarget` to land before sending the follow-up command, preventing pre-request PING/stale snapshots from
+///   prematurely confirming a reversed target.
+/// - Clears/replaces stale feedback immediately on disconnect, epoch switch, opposite daemon state, game exit, or timeout.
 struct ToggleFeedbackSession: Equatable {
     enum Phase: Equatable {
         case idle
         case pending(
-            target: Bool,
+            inFlightTarget: Bool,
+            desiredTarget: Bool,
             requestEpoch: UInt64,
             requestSnapshotSeq: UInt64,
             requestPeerCount: UInt64,
@@ -105,25 +124,57 @@ struct ToggleFeedbackSession: Equatable {
     private(set) var bannerText: String? = nil
     private var seqCounter: UInt64 = 0
 
-    /// Initiates a toggle request without optimistically mutating UI toggle/menu checkmarks.
-    /// Sends both `ENABLED\t<0|1>` and `STATUS` so even if the daemon already holds `target`
-    /// (when `ipc_server.c` suppresses a change broadcast), an authoritative state frame is returned.
+    /// Shared next-target computation for BOTH tray menu clicks and panel Toggle clicks:
+    /// while a toggle is pending, flips `desiredTarget` (e.g., 关 → 开 → 关); otherwise flips daemon-confirmed state.
+    func nextToggleTarget(confirmedEnabled: Bool) -> Bool {
+        switch phase {
+        case .pending(_, let desiredTarget, _, _, _, _, _):
+            return !desiredTarget
+        case .idle, .confirmed, .timedOut:
+            return !confirmedEnabled
+        }
+    }
+
+    /// Initiates or updates a toggle request without optimistically mutating UI toggle/menu checkmarks.
+    /// When idle, sends `ENABLED\t<0|1>` + `STATUS` (so already-at-target values still get an authoritative reply).
+    /// When a transition on the same epoch is already in flight, coalesces `desiredTarget` without sending a concurrent
+    /// competing command onto the wire until `inFlightTarget` is acknowledged.
     mutating func beginToggle(target: Bool, currentState: HelperState) -> ToggleRequestPlan? {
         guard currentState.isControlsEnabled else { return nil }
         seqCounter &+= 1
         let seq = seqCounter
+        let msg = target
+            ? "正在开启反和谐，等待后台确认…"
+            : "正在暂停反和谐，等待后台确认…"
+        bannerText = msg
+
+        if case .pending(let inFlight, _, let reqEpoch, let reqSeq, let reqPeerCount, let initEnabled, _) = phase,
+           reqEpoch == currentState.serverEpoch {
+            phase = .pending(
+                inFlightTarget: inFlight,
+                desiredTarget: target,
+                requestEpoch: reqEpoch,
+                requestSnapshotSeq: reqSeq,
+                requestPeerCount: reqPeerCount,
+                initialEnabled: initEnabled,
+                seq: seq
+            )
+            return ToggleRequestPlan(
+                commands: [],
+                bannerText: msg,
+                pendingSeq: seq
+            )
+        }
+
         phase = .pending(
-            target: target,
+            inFlightTarget: target,
+            desiredTarget: target,
             requestEpoch: currentState.serverEpoch,
             requestSnapshotSeq: currentState.snapshotSeq,
             requestPeerCount: currentState.peerSnapshotCount,
             initialEnabled: currentState.enabled,
             seq: seq
         )
-        let msg = target
-            ? "正在开启反和谐，等待后台确认…"
-            : "正在暂停反和谐，等待后台确认…"
-        bannerText = msg
         return ToggleRequestPlan(
             commands: ["ENABLED\t\(target ? 1 : 0)", "STATUS"],
             bannerText: msg,
@@ -142,7 +193,7 @@ struct ToggleFeedbackSession: Equatable {
         case .idle:
             return ToggleStateApplyPlan(bannerText: nil, scheduleAutoDismissSeq: nil)
 
-        case .pending(let target, let reqEpoch, let reqSeq, let reqPeerCount, let initEnabled, let seq):
+        case .pending(let inFlight, let desired, let reqEpoch, let reqSeq, let reqPeerCount, let initEnabled, let seq):
             if !st.isControlsEnabled || st.serverEpoch != reqEpoch {
                 phase = .idle
                 bannerText = nil
@@ -155,19 +206,45 @@ struct ToggleFeedbackSession: Equatable {
             guard hasPeerUpdate && st.staleReason != "resync" else {
                 return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: nil)
             }
-            if st.enabled == target {
-                if st.gameRunning {
-                    phase = .confirmed(value: target, confirmEpoch: st.serverEpoch, seq: seq)
-                    bannerText = target
-                        ? "已开启：将作用于后续新启动的游戏窗口（已运行窗口保持现状）"
-                        : "已暂停：后续新启动的游戏将保持原版（已运行窗口不受影响）"
-                    return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: seq)
+            if st.enabled == inFlight {
+                if desired == inFlight {
+                    if st.gameRunning {
+                        phase = .confirmed(value: inFlight, confirmEpoch: st.serverEpoch, seq: seq)
+                        bannerText = inFlight
+                            ? "已开启：将作用于后续新启动的游戏窗口（已运行窗口保持现状）"
+                            : "已暂停：后续新启动的游戏将保持原版（已运行窗口不受影响）"
+                        return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: seq)
+                    } else {
+                        phase = .idle
+                        bannerText = nil
+                        return ToggleStateApplyPlan(bannerText: nil, scheduleAutoDismissSeq: nil)
+                    }
                 } else {
-                    phase = .idle
-                    bannerText = nil
-                    return ToggleStateApplyPlan(bannerText: nil, scheduleAutoDismissSeq: nil)
+                    // First in-flight transition landed; now dispatch the coalesced reverse intent cleanly!
+                    seqCounter &+= 1
+                    let nextSeq = seqCounter
+                    let msg = desired
+                        ? "正在开启反和谐，等待后台确认…"
+                        : "正在暂停反和谐，等待后台确认…"
+                    bannerText = msg
+                    phase = .pending(
+                        inFlightTarget: desired,
+                        desiredTarget: desired,
+                        requestEpoch: st.serverEpoch,
+                        requestSnapshotSeq: st.snapshotSeq,
+                        requestPeerCount: st.peerSnapshotCount,
+                        initialEnabled: st.enabled,
+                        seq: nextSeq
+                    )
+                    return ToggleStateApplyPlan(
+                        bannerText: msg,
+                        scheduleAutoDismissSeq: nil,
+                        outgoingCommands: ["ENABLED\t\(desired ? 1 : 0)", "STATUS"],
+                        schedulePendingTimeoutSeq: nextSeq
+                    )
                 }
             }
+            // Pre-request PING / intermediate snapshot with old enabled != inFlight: keep waiting!
             return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: nil)
 
         case .confirmed(let confirmedVal, let confEpoch, _):
@@ -202,7 +279,7 @@ struct ToggleFeedbackSession: Equatable {
 
     /// Fires after pending timeout (e.g. 3.0s) if the daemon still has not confirmed `expectedSeq`.
     mutating func handlePendingTimeout(expectedSeq: UInt64, currentState: HelperState) -> ToggleStateApplyPlan? {
-        guard case .pending(_, _, _, _, _, let seq) = phase, seq == expectedSeq else { return nil }
+        guard case .pending(_, _, _, _, _, _, let seq) = phase, seq == expectedSeq else { return nil }
         phase = .timedOut(
             seq: seq,
             lastEpoch: currentState.serverEpoch,
@@ -261,6 +338,8 @@ extension DaemonMaintenanceHost {
         switch role {
         case .toggleEnable:
             return daemonSession.latestState.isControlsEnabled
+        case .reconnectDaemon:
+            return daemonSession.canExecuteTrayReconnect
         case .maintenancePrimary:
             return daemonSession.controlsState(installed: isDaemonInstalled()).menuDaemonEnabled
         case .maintenanceUninstall:
@@ -276,10 +355,16 @@ extension DaemonMaintenanceHost {
         _ menuItem: NSMenuItem,
         enableItem: NSMenuItem?,
         daemonItem: NSMenuItem?,
-        uninstallItem: NSMenuItem?
+        uninstallItem: NSMenuItem?,
+        reconnectItem: NSMenuItem? = nil
     ) -> Bool {
         if let enableItem = enableItem, menuItem === enableItem {
             return isTrayMenuRoleEnabled(.toggleEnable)
+        }
+        if let reconnectItem = reconnectItem, menuItem === reconnectItem {
+            let canReconnect = isTrayMenuRoleEnabled(.reconnectDaemon)
+            menuItem.isHidden = !canReconnect
+            return canReconnect
         }
         if let daemonItem = daemonItem, menuItem === daemonItem {
             let ctl = daemonSession.controlsState(installed: isDaemonInstalled())
@@ -327,21 +412,40 @@ struct DaemonLifecycleSession {
         }
     }
 
-    /// Unified busy predicate shared by UI controls, install entry, and uninstall entry.
+    /// Unified busy predicate shared by UI controls, install entry, uninstall entry, and tray reconnect.
     var isMaintenanceBusy: Bool {
         daemonOpInProgress || pendingDaemonVerify
     }
 
-    /// True if currently connected to a newer, unknown, or incompatible daemon that must not be overwritten.
+    /// True while connected and negotiating v2 before timeout (maintenance actions locked until first snapshot or timeout).
+    var isNegotiationSyncBusy: Bool {
+        latestState.isConnected &&
+        latestState.negotiationState == .negotiatingV2 &&
+        !isNegotiationSyncTimedOut
+    }
+
+    /// R41: Single source of truth for connected read-only / non-replaceable protection.
+    /// Strictly includes ALL live `.incompatible` connections (regardless of SemVer/build) so UI "只读"
+    /// and action gates never contradict; compatible older daemons remain upgradeable, and disconnect unlocks repair.
     var isProtectedNonReplaceableConnected: Bool {
         latestState.isConnected &&
         (latestState.isDaemonNewer ||
          latestState.isDaemonVersionUnknown ||
-         (latestState.protocolIncompatible && !latestState.isDaemonOutdated))
+         latestState.protocolIncompatible)
+    }
+
+    /// Single source of truth authorizing install / update / reinstall entry.
+    var canStartInstall: Bool {
+        !isMaintenanceBusy && !isNegotiationSyncBusy && !isProtectedNonReplaceableConnected
+    }
+
+    /// Single source of truth authorizing uninstall entry (R41 hardening: unified with UI & menu gates).
+    var canStartUninstall: Bool {
+        !isMaintenanceBusy && !isNegotiationSyncBusy && !isProtectedNonReplaceableConnected
     }
 
     mutating func beginInstall(openBattleNetOnReady: Bool) -> Bool {
-        guard !isMaintenanceBusy && !isProtectedNonReplaceableConnected else { return false }
+        guard canStartInstall else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
         requestedBattleNetForInstall = openBattleNetOnReady
@@ -526,7 +630,7 @@ struct DaemonLifecycleSession {
     }
 
     mutating func beginUninstall() -> Bool {
-        guard !isMaintenanceBusy else { return false }
+        guard canStartUninstall else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
         requestedBattleNetForInstall = false
@@ -646,13 +750,22 @@ struct DaemonLifecycleSession {
         (currentConnectionVerifyTimedOut || latestState.isStateStale)
     }
 
-    /// Unified predicate for exposing zero-password "重新连接后台" in the tray menu (R32 & R33).
-    var shouldOfferTrayReconnect: Bool {
-        isNegotiationSyncTimedOut || isInitialScanPendingTimedOutOrStale
+    /// Single source of truth for exposing & authorizing zero-password "重新连接后台" (R32, R33 & R33-P3 busy).
+    var canExecuteTrayReconnect: Bool {
+        !isMaintenanceBusy && (isNegotiationSyncTimedOut || isInitialScanPendingTimedOutOrStale)
     }
 
-    /// R33-P3: Accurate status guidance during initial-scan-pending, listing ONLY actions enabled for the current connection.
+    /// Unified predicate for exposing zero-password "重新连接后台" in the tray menu (alias of `canExecuteTrayReconnect`).
+    var shouldOfferTrayReconnect: Bool {
+        canExecuteTrayReconnect
+    }
+
+    /// R33-P3: Accurate status guidance during initial-scan-pending, listing ONLY actions enabled right now
+    /// (busy verify -> wait only; protected newer/unknown/incompatible -> wait/reconnect; matching -> wait/reconnect/uninstall).
     func initialScanPendingStatusText(controls: DaemonControlsState) -> String {
+        if isMaintenanceBusy || controls.primaryAction == .busy {
+            return "后台服务已连接，正在等待首次扫描与握手校验，请稍候…"
+        }
         if controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
             return "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」）"
         }
@@ -675,12 +788,24 @@ struct DaemonLifecycleSession {
         }
         // R25 C28 & R31 C41: Only mark busy while live AND negotiating v2 BEFORE sync/verify timeout.
         // Once sync_timeout or verify timeout hits, fall through to version protections & user recovery (reinstall/uninstall).
-        if latestState.isConnected && latestState.negotiationState == .negotiatingV2 && !isNegotiationSyncTimedOut {
+        if isNegotiationSyncBusy {
             return DaemonControlsState(
                 primaryAction: .busy,
                 buttonTitle: "状态同步中…",
                 buttonEnabled: false,
                 menuDaemonTitle: "后台状态同步中…",
+                menuDaemonEnabled: false,
+                menuUninstallHidden: true,
+                menuUninstallEnabled: false
+            )
+        }
+        if latestState.protocolIncompatible {
+            // R41: ALL live protocol-incompatible connections enter strict read-only protection (matches UI "只读" & action gates).
+            return DaemonControlsState(
+                primaryAction: .newerDaemon,
+                buttonTitle: "协议不兼容",
+                buttonEnabled: false,
+                menuDaemonTitle: "后台协议不兼容（只读），请使用配套版本",
                 menuDaemonEnabled: false,
                 menuUninstallHidden: true,
                 menuUninstallEnabled: false
@@ -705,17 +830,6 @@ struct DaemonLifecycleSession {
                 buttonTitle: "请核对版本",
                 buttonEnabled: false,
                 menuDaemonTitle: "后台版本无法识别 (\(v))，已只读保护（请核对版本）",
-                menuDaemonEnabled: false,
-                menuUninstallHidden: true,
-                menuUninstallEnabled: false
-            )
-        }
-        if latestState.protocolIncompatible && !latestState.isDaemonOutdated {
-            return DaemonControlsState(
-                primaryAction: .newerDaemon,
-                buttonTitle: "协议不兼容",
-                buttonEnabled: false,
-                menuDaemonTitle: "后台协议不兼容（只读），请使用配套版本",
                 menuDaemonEnabled: false,
                 menuUninstallHidden: true,
                 menuUninstallEnabled: false

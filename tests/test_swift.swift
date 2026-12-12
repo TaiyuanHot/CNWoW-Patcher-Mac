@@ -5088,25 +5088,26 @@ func testR38ToR40AndR33R36Polish() {
         check(pNewSrv.bannerText == nil && tf.phase == .idle,
               "R38 new daemon reporting enabled=1 MUST immediately clear old 已暂停 banner")
 
-        // 4. Rapid reverse click (Pause -> Enable before reply): old enabled=0 reply must NOT confirm Enable; enabled=1 confirms Enable!
+        // 4. Rapid reverse click (Pause -> Enable before reply): single-in-flight coalescing dispatches Enable ONLY after Pause lands!
         proto.state.enabled = true
         guard let reqPause = tf.beginToggle(target: false, currentState: proto.state) else { check(false, "R38 reqPause"); return }
         guard let reqEnable = tf.beginToggle(target: true, currentState: proto.state) else { check(false, "R38 reqEnable"); return }
-        check(reqEnable.bannerText?.contains("正在开启") == true, "R38 rapid reverse replaces pending banner")
+        check(reqPause.commands == ["ENABLED\t0", "STATUS"] && reqEnable.commands.isEmpty && (reqEnable.bannerText?.contains("正在开启") == true),
+              "R38 rapid reverse coalesces without sending concurrent competing command")
         _ = proto.ingestLine("SNAP_BEGIN\tepoch=381\tseq=3\tcount=1\tcap_trunc=0\twseq=2\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=0\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(3), monoNow: 13.0)
         _ = proto.ingestLine("INST\tepoch=381\tseq=3\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700399900\tconfirm_ts=1700399901", now: t0.addingTimeInterval(3), monoNow: 13.0)
         _ = proto.ingestLine("SNAP_END\tepoch=381\tseq=3\tcount=1", now: t0.addingTimeInterval(3), monoNow: 13.0)
         let pMid = tf.applyAuthoritativeState(proto.state)
-        check(pMid.scheduleAutoDismissSeq == nil && (pMid.bannerText?.contains("正在开启") == true),
-              "R38 intermediate enabled=0 does not falsely confirm Enable")
+        check(pMid.scheduleAutoDismissSeq == nil && pMid.outgoingCommands == ["ENABLED\t1", "STATUS"] && pMid.schedulePendingTimeoutSeq != nil && (pMid.bannerText?.contains("正在开启") == true),
+              "R38 intermediate enabled=0 dispatches follow-up ENABLED 1 + STATUS instead of falsely confirming")
         _ = proto.ingestLine("SNAP_BEGIN\tepoch=381\tseq=4\tcount=1\tcap_trunc=0\twseq=3\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(4), monoNow: 14.0)
         _ = proto.ingestLine("INST\tepoch=381\tseq=4\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700399900\tconfirm_ts=1700399901", now: t0.addingTimeInterval(4), monoNow: 14.0)
         _ = proto.ingestLine("SNAP_END\tepoch=381\tseq=4\tcount=1", now: t0.addingTimeInterval(4), monoNow: 14.0)
         let pFinal = tf.applyAuthoritativeState(proto.state)
-        check(pFinal.scheduleAutoDismissSeq == reqEnable.pendingSeq && (pFinal.bannerText?.contains("已开启：") == true),
+        check(pFinal.scheduleAutoDismissSeq == pMid.schedulePendingTimeoutSeq && (pFinal.bannerText?.contains("已开启：") == true),
               "R38 rapid reverse confirms 已开启 on enabled=1")
-        check(!tf.handleAutoDismiss(expectedSeq: reqPause.pendingSeq) && tf.bannerText != nil,
-              "R38 stale seq timer MUST NOT dismiss newer confirmed banner")
+        check(!tf.handleAutoDismiss(expectedSeq: reqPause.pendingSeq) && !tf.handleAutoDismiss(expectedSeq: reqEnable.pendingSeq) && tf.bannerText != nil,
+              "R38 stale seq timers MUST NOT dismiss newer confirmed banner")
 
         // 5. Already-at-target value confirmed via STATUS reply (both v2 SNAP and legacy v1 STATE)
         guard let reqSame = tf.beginToggle(target: true, currentState: proto.state) else { check(false, "R38 reqSame"); return }
@@ -5344,6 +5345,296 @@ func testR38ToR40AndR33R36Polish() {
     print("  [OK] R38-R40 + R33-P3 + R36-P3 (toggle confirmation, timeout scope, cross-tx launch, protected wseq=0 copy, 4-state diag) passed")
 }
 
+func testR38V2R41R42AndUnifiedGates() {
+    let t0 = Date(timeIntervalSince1970: 1_700_500_000)
+    let utc = TimeZone(secondsFromGMT: 0)!
+
+    // 1. R38 (P2): Menu/Panel rapid double-flip (from BOTH ON and OFF) + pre-request priorPing MUST NOT prematurely confirm!
+    do {
+        for startEnabled in [true, false] {
+            var proto = HelperProtocolSession()
+            var tf = ToggleFeedbackSession()
+            let startEnInt = startEnabled ? 1 : 0
+            let flipEnInt = startEnabled ? 0 : 1
+            let ep: UInt64 = startEnabled ? 501 : 502
+
+            proto.resetForHandshake()
+            _ = proto.ingestLine("READY\tpid=50\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=\(startEnInt)\tproto=2\tepoch=\(ep)\tcaps=inst_v1", now: t0, monoNow: 10.0)
+            _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=\(ep)\tcaps=inst_v1", now: t0, monoNow: 10.1)
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=\(ep)\tseq=2\tcount=1\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(startEnInt)\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 10.2)
+            _ = proto.ingestLine("INST\tepoch=\(ep)\tseq=2\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700499900\tconfirm_ts=1700499901", now: t0, monoNow: 10.2)
+            _ = proto.ingestLine("SNAP_END\tepoch=\(ep)\tseq=2\tcount=1", now: t0, monoNow: 10.2)
+
+            // Rapid menu/panel flip #1 (no reply yet)
+            let target1 = tf.nextToggleTarget(confirmedEnabled: proto.state.enabled)
+            check(target1 == !startEnabled, "R38(\(startEnabled)) flip #1 targets \(!startEnabled)")
+            guard let req1 = tf.beginToggle(target: target1, currentState: proto.state) else { check(false, "R38 req1"); return }
+            check(req1.commands == ["ENABLED\t\(flipEnInt)", "STATUS"], "R38(\(startEnabled)) flip #1 sends ENABLED \(flipEnInt) + STATUS")
+
+            // Rapid menu/panel flip #2 BEFORE reply arrives -> MUST invert desiredTarget back to startEnabled (NOT duplicate target1!),
+            // and MUST NOT send a competing wire command yet!
+            let target2 = tf.nextToggleTarget(confirmedEnabled: proto.state.enabled)
+            check(target2 == startEnabled, "R38(\(startEnabled)) flip #2 via menu/panel reverses back to \(startEnabled)")
+            guard let req2 = tf.beginToggle(target: target2, currentState: proto.state) else { check(false, "R38 req2"); return }
+            check(req2.commands.isEmpty && (req2.bannerText?.contains(startEnabled ? "正在开启" : "正在暂停") == true),
+                  "R38(\(startEnabled)) flip #2 coalesces desiredTarget cleanly with 0 competing wire send")
+
+            // Pre-request priorPing arrives (seq=3, enabled=startEnInt) -> MUST NOT prematurely declare confirmed!
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=\(ep)\tseq=3\tcount=1\tcap_trunc=0\twseq=2\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(startEnInt)\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(0.1), monoNow: 10.3)
+            _ = proto.ingestLine("INST\tepoch=\(ep)\tseq=3\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700499900\tconfirm_ts=1700499901", now: t0.addingTimeInterval(0.1), monoNow: 10.3)
+            _ = proto.ingestLine("SNAP_END\tepoch=\(ep)\tseq=3\tcount=1", now: t0.addingTimeInterval(0.1), monoNow: 10.3)
+            let pPing = tf.applyAuthoritativeState(proto.state)
+            check(pPing.scheduleAutoDismissSeq == nil && pPing.outgoingCommands.isEmpty &&
+                  (pPing.bannerText?.contains(startEnabled ? "正在开启" : "正在暂停") == true) &&
+                  !(pPing.bannerText?.contains(startEnabled ? "已开启" : "已暂停") == true),
+                  "R38(\(startEnabled)) pre-request priorPing MUST NOT prematurely confirm reversed target: \(String(describing: pPing.bannerText))")
+
+            // Now flip #1 lands on daemon (seq=4, enabled=flipEnInt) -> dispatches follow-up ENABLED startEnInt + STATUS!
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=\(ep)\tseq=4\tcount=1\tcap_trunc=0\twseq=3\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(flipEnInt)\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(0.2), monoNow: 10.4)
+            _ = proto.ingestLine("INST\tepoch=\(ep)\tseq=4\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700499900\tconfirm_ts=1700499901", now: t0.addingTimeInterval(0.2), monoNow: 10.4)
+            _ = proto.ingestLine("SNAP_END\tepoch=\(ep)\tseq=4\tcount=1", now: t0.addingTimeInterval(0.2), monoNow: 10.4)
+            let pFlip1 = tf.applyAuthoritativeState(proto.state)
+            check(pFlip1.outgoingCommands == ["ENABLED\t\(startEnInt)", "STATUS"] &&
+                  pFlip1.schedulePendingTimeoutSeq != nil &&
+                  pFlip1.scheduleAutoDismissSeq == nil &&
+                  (pFlip1.bannerText?.contains(startEnabled ? "正在开启" : "正在暂停") == true),
+                  "R38(\(startEnabled)) landing of flip #1 dispatches follow-up command with fresh timeout seq")
+
+            // Leftover STATUS from flip #1 (seq=5, enabled=flipEnInt) -> stays pending waiting for flip #2
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=\(ep)\tseq=5\tcount=1\tcap_trunc=0\twseq=3\twage_ms=3\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(flipEnInt)\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(0.25), monoNow: 10.45)
+            _ = proto.ingestLine("INST\tepoch=\(ep)\tseq=5\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700499900\tconfirm_ts=1700499901", now: t0.addingTimeInterval(0.25), monoNow: 10.45)
+            _ = proto.ingestLine("SNAP_END\tepoch=\(ep)\tseq=5\tcount=1", now: t0.addingTimeInterval(0.25), monoNow: 10.45)
+            let pLeftover = tf.applyAuthoritativeState(proto.state)
+            check(pLeftover.scheduleAutoDismissSeq == nil && pLeftover.outgoingCommands.isEmpty,
+                  "R38(\(startEnabled)) leftover flip #1 STATUS does not falsely confirm flip #2")
+
+            // Flip #2 lands on daemon (seq=6, enabled=startEnInt) -> NOW confirms final state cleanly!
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=\(ep)\tseq=6\tcount=1\tcap_trunc=0\twseq=4\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(startEnInt)\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(0.3), monoNow: 10.5)
+            _ = proto.ingestLine("INST\tepoch=\(ep)\tseq=6\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700499900\tconfirm_ts=1700499901", now: t0.addingTimeInterval(0.3), monoNow: 10.5)
+            _ = proto.ingestLine("SNAP_END\tepoch=\(ep)\tseq=6\tcount=1", now: t0.addingTimeInterval(0.3), monoNow: 10.5)
+            let pDone = tf.applyAuthoritativeState(proto.state)
+            check(pDone.scheduleAutoDismissSeq == pFlip1.schedulePendingTimeoutSeq &&
+                  pDone.outgoingCommands.isEmpty &&
+                  (pDone.bannerText?.contains(startEnabled ? "已开启：" : "已暂停：") == true) &&
+                  proto.state.enabled == startEnabled,
+                  "R38(\(startEnabled)) flip #2 reply confirms final banner matching daemon state: \(String(describing: pDone.bannerText))")
+        }
+
+        // Triple rapid flip (ON -> false -> true -> false before any reply) coalesces into ONE round trip!
+        var st3 = HelperState()
+        st3.phase = .ready; st3.daemonMode = true; st3.helperVersion = kExpectedHelperVer; st3.helperBuild = kExpectedHelperBuild
+        st3.sipOK = true; st3.enabled = true; st3.gameRunning = true; st3.negotiationState = .v2Ready
+        st3.hasInstanceSnapshots = true; st3.hasCompletedInitialScan = true; st3.serverEpoch = 503; st3.snapshotSeq = 1; st3.peerSnapshotCount = 1
+        var tf3 = ToggleFeedbackSession()
+        let f1 = tf3.nextToggleTarget(confirmedEnabled: st3.enabled)
+        _ = tf3.beginToggle(target: f1, currentState: st3) // false
+        let f2 = tf3.nextToggleTarget(confirmedEnabled: st3.enabled)
+        let r2 = tf3.beginToggle(target: f2, currentState: st3) // true
+        let f3 = tf3.nextToggleTarget(confirmedEnabled: st3.enabled)
+        let r3 = tf3.beginToggle(target: f3, currentState: st3) // false
+        check(f1 == false && f2 == true && f3 == false && r2?.commands.isEmpty == true && r3?.commands.isEmpty == true,
+              "R38 triple flip alternates false -> true -> false with 0 extra wire sends")
+        var st3Done = st3; st3Done.enabled = false; st3Done.snapshotSeq = 2; st3Done.peerSnapshotCount = 2
+        let p3 = tf3.applyAuthoritativeState(st3Done)
+        check(p3.outgoingCommands.isEmpty && p3.scheduleAutoDismissSeq == r3?.pendingSeq && (p3.bannerText?.contains("已暂停：") == true),
+              "R38 triple flip finishes in single round trip once ENABLED 0 lands")
+    }
+
+    // 2. R41 (P2) + beginUninstall Hardening + v1 Pre-STATE Toggle Symmetry: Unified read-only & action matrix
+    do {
+        func makeV2Ready(ver: String, buildArg: String, epoch: UInt64) -> HelperState {
+            var ps = HelperProtocolSession()
+            ps.resetForHandshake()
+            _ = ps.ingestLine("READY\tpid=60\tsip=1\tdaemon=1\tver=\(ver)\(buildArg)\tenabled=1\tproto=2\tepoch=\(epoch)\tcaps=inst_v1", now: t0, monoNow: 100.0)
+            _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=\(epoch)\tcaps=inst_v1", now: t0, monoNow: 100.1)
+            _ = ps.ingestLine("SNAP_BEGIN\tepoch=\(epoch)\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 100.2)
+            _ = ps.ingestLine("SNAP_END\tepoch=\(epoch)\tseq=1\tcount=0", now: t0, monoNow: 100.2)
+            return ps.state
+        }
+        func makeIncompatible(ver: String, buildArg: String, epoch: UInt64) -> HelperState {
+            var ps = HelperProtocolSession()
+            ps.resetForHandshake()
+            _ = ps.ingestLine("READY\tpid=61\tsip=1\tdaemon=1\tver=\(ver)\(buildArg)\tenabled=1\tproto=3\tepoch=\(epoch)\tcaps=inst_v2", now: t0, monoNow: 110.0)
+            _ = ps.ingestLine("HELLO_ERR\treason=unsupported_proto\tmin_proto=3\tmax_proto=3", now: t0, monoNow: 110.1)
+            return ps.state
+        }
+
+        // Compatible older build (kExpectedHelperBuild - 1) -> toggle ON, .update + uninstall, install & uninstall accepted
+        var dOldOk = DaemonLifecycleSession()
+        _ = dOldOk.applyReadyState(makeV2Ready(ver: kExpectedHelperVer, buildArg: "\tbuild=\(kExpectedHelperBuild - 1)", epoch: 601))
+        let ctlOldOk = dOldOk.controlsState(installed: true)
+        check(dOldOk.latestState.isControlsEnabled && ctlOldOk.primaryAction == .update && !ctlOldOk.menuUninstallHidden &&
+              dOldOk.canStartInstall && dOldOk.canStartUninstall,
+              "R41 compatible older build remains upgradeable & uninstallable")
+
+        // Incompatible older build, older SemVer (2.4.7), missing build, current build, newer build, unknown -> ALL STRICT READ-ONLY!
+        let incompCases: [(String, String, UInt64)] = [
+            (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild - 1)", 602),
+            ("2.4.7", "", 603),
+            (kExpectedHelperVer, "", 604),
+            (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild)", 605),
+            (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild + 1)", 606),
+            ("weird-ver", "", 607)
+        ]
+        for (ver, barg, ep) in incompCases {
+            var d = DaemonLifecycleSession()
+            _ = d.applyReadyState(makeIncompatible(ver: ver, buildArg: barg, epoch: ep))
+            let ctl = d.controlsState(installed: true)
+            check(!d.latestState.isControlsEnabled &&
+                  ctl.primaryAction == .newerDaemon && !ctl.buttonEnabled && ctl.menuUninstallHidden &&
+                  !d.beginInstall(openBattleNetOnReady: false) && !d.beginUninstall(),
+                  "R41 incompatible (\(ver)\(barg)) MUST reject toggle, UI controls, beginInstall & beginUninstall: \(ctl)")
+            // True disconnect unlocks deliberate repair (.reinstall + uninstall)
+            d.handleDisconnect()
+            let ctlDisc = d.controlsState(installed: true)
+            check(ctlDisc.primaryAction == .reinstall && ctlDisc.buttonEnabled && !ctlDisc.menuUninstallHidden &&
+                  d.canStartInstall && d.canStartUninstall,
+                  "R41(\(ver)\(barg)) true disconnect restores deliberate reinstall & uninstall")
+        }
+
+        // Compatible newer build / SemVer & unknown -> beginUninstall() ALSO rejected directly on state machine!
+        for (ver, barg, ep, expectToggle) in [
+            (kExpectedHelperVer, "\tbuild=\(kExpectedHelperBuild + 1)", UInt64(608), true),
+            ("3.1.0", "", UInt64(609), true),
+            ("weird-ver", "", UInt64(610), false),
+            (kExpectedHelperVer, "\tbuild=abc", UInt64(611), false)
+        ] {
+            var d = DaemonLifecycleSession()
+            _ = d.applyReadyState(makeV2Ready(ver: ver, buildArg: barg, epoch: ep))
+            let ctl = d.controlsState(installed: true)
+            check(d.latestState.isControlsEnabled == expectToggle &&
+                  ctl.primaryAction == .newerDaemon && ctl.menuUninstallHidden &&
+                  !d.beginInstall(openBattleNetOnReady: false) && !d.beginUninstall(),
+                  "R41 hardening (\(ver)\(barg)) rejects direct beginInstall & beginUninstall")
+        }
+
+        // v1 (2.4.7) pre-STATE vs post-STATE toggle symmetry
+        var psV1 = HelperProtocolSession()
+        psV1.resetForHandshake()
+        _ = psV1.ingestLine("READY\tpid=62\tsip=1\tdaemon=1\tver=2.4.7\tenabled=1", now: t0, monoNow: 120.0)
+        check(psV1.state.negotiationState == .v1Settled && !psV1.state.hasReceivedLegacyState &&
+              !psV1.state.isControlsEnabled && !psV1.state.hasAuthoritativeHelperBattleNet,
+              "v1 READY before first STATE keeps toggle disabled & bnet non-authoritative")
+        _ = psV1.ingestLine("STATE\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tenabled=1", now: t0, monoNow: 120.1)
+        check(psV1.state.isControlsEnabled && psV1.state.hasAuthoritativeHelperBattleNet && psV1.state.bnetRunning,
+              "v1 after valid STATE enables toggle & trusts helper bnet")
+    }
+
+    // 3. R42 (P3): Battle.net source across pre-snapshot, wseq=0 (initial scan pending), and post-initial-scan
+    do {
+        var ps = HelperProtocolSession()
+        ps.resetForHandshake()
+        _ = ps.ingestLine("READY\tpid=63\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=630\tcaps=inst_v1", now: t0, monoNow: 200.0)
+        _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=630\tcaps=inst_v1", now: t0, monoNow: 200.1)
+        check(!ps.state.hasAuthoritativeHelperBattleNet, "R42 Stage 1 negotiatingV2 uses local bnet")
+
+        // Stage 2: Full snapshot wseq=0, wage_ms=-1, bnet=0 (helper default!) while local Battle.net is running / stopped / unknown
+        _ = ps.ingestLine("SNAP_BEGIN\tepoch=630\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 200.2)
+        _ = ps.ingestLine("SNAP_END\tepoch=630\tseq=1\tcount=0", now: t0, monoNow: 200.2)
+        check(!ps.state.hasAuthoritativeHelperBattleNet, "R42 Stage 2 wseq=0 keeps bnet non-authoritative (no button flicker!)")
+        let hintWait = StatusFormatter.bottomHint(ps.state)
+        check(hintWait.text.contains("首次进程扫描") && !hintWait.text.contains("战网未运行"),
+              "R42 Stage 2 wseq=0 bottomHint does not falsely claim 战网未运行: \(hintWait.text)")
+        for (localOpt, expStr) in [(true as Bool?, "running"), (false as Bool?, "stopped"), (nil as Bool?, "unknown")] {
+            let dWait = DiagnosticsBuilder.buildReport(
+                state: ps.state, cachedLocalSIP: .allowed, daemonInstalled: true,
+                macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                localBattleNetRunning: localOpt, now: t0, timeZone: utc
+            )
+            check(dWait.contains("Battle.net (local, awaiting initial scan): \(expStr)") &&
+                  !dWait.contains("Battle.net (helper): stopped"),
+                  "R42 Stage 2 wseq=0 diag (local=\(String(describing: localOpt))) labels local awaiting initial scan: \(dWait)")
+        }
+
+        // Stage 3: wseq=1 first scan completes -> trusts helper even when local differs (both bnet=1 and bnet=0!)
+        _ = ps.ingestLine("SNAP_BEGIN\tepoch=630\tseq=2\tcount=0\tcap_trunc=0\twseq=1\twage_ms=3\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 201.0)
+        _ = ps.ingestLine("SNAP_END\tepoch=630\tseq=2\tcount=0", now: t0.addingTimeInterval(1), monoNow: 201.0)
+        check(ps.state.hasAuthoritativeHelperBattleNet, "R42 Stage 3 wseq=1 trusts helper bnet")
+        let dExited = DiagnosticsBuilder.buildReport(
+            state: ps.state, cachedLocalSIP: .allowed, daemonInstalled: true,
+            macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+            localBattleNetRunning: true, now: t0.addingTimeInterval(1), timeZone: utc
+        )
+        check(dExited.contains("Battle.net (helper): stopped"),
+              "R42 Stage 3 post-first-scan respects helper stopped even if local=true: \(dExited)")
+    }
+
+    // 4. R33-P3 Adjacent Busy Case (verify + wseq=0 + wake) & AppKit validateTrayMenuItem(reconnectItem:)
+    do {
+        final class ReconnectMenuHost: DaemonMaintenanceHost {
+            var daemonSession = DaemonLifecycleSession()
+            var isHelperSocketOpen = true
+            func isDaemonInstalled() -> Bool { true }
+            func appendMaintenanceLog(_ message: String) {}
+            func applyDaemonControls(_ controls: DaemonControlsState) {}
+            func renderDisconnectedLocalIndicators() {}
+        }
+        let host = ReconnectMenuHost()
+        let mEnable = NSMenuItem(title: "启用反和谐", action: nil, keyEquivalent: "")
+        let mDaemon = NSMenuItem(title: "维护", action: nil, keyEquivalent: "")
+        let mUninst = NSMenuItem(title: "卸载", action: nil, keyEquivalent: "")
+        let mReconn = NSMenuItem(title: "重新连接后台", action: nil, keyEquivalent: "")
+
+        check(host.daemonSession.beginInstall(openBattleNetOnReady: true), "R33-busy beginInstall")
+        let ip = host.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+        var ps = HelperProtocolSession()
+        ps.resetForHandshake()
+        _ = ps.ingestLine("READY\tpid=64\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=640\tcaps=inst_v1", now: t0, monoNow: 300.0)
+        _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=640\tcaps=inst_v1", now: t0, monoNow: 300.1)
+        _ = ps.ingestLine("SNAP_BEGIN\tepoch=640\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 300.2)
+        if case .state(let st0) = ps.ingestLine("SNAP_END\tepoch=640\tseq=1\tcount=0", now: t0, monoNow: 300.2).event {
+            _ = host.daemonSession.applyReadyState(st0)
+        }
+        // Wake happens BEFORE 5s verify expires!
+        if let stWake = ps.markWakeFromSleep() {
+            _ = host.daemonSession.applyReadyState(stWake)
+        }
+        let ctlBusy = host.daemonSession.controlsState(installed: true)
+        let copyBusy = host.daemonSession.initialScanPendingStatusText(controls: ctlBusy)
+        let validBusy = host.validateTrayMenuItem(mReconn, enableItem: mEnable, daemonItem: mDaemon, uninstallItem: mUninst, reconnectItem: mReconn)
+        check(ctlBusy.primaryAction == .busy && !host.daemonSession.canExecuteTrayReconnect &&
+              !validBusy && mReconn.isHidden &&
+              !copyBusy.contains("重新连接") && !copyBusy.contains("卸载"),
+              "R33-P3 busy verify + wseq=0 + wake hides reconnect item & omits unavailable actions: \(copyBusy)")
+
+        // Once 5s verify timer expires, reconnect & uninstall become available and copy matches!
+        _ = host.daemonSession.handleVerifyTimeout(expectedGen: ip.verifyGen)
+        let ctlAfter = host.daemonSession.controlsState(installed: true)
+        let copyAfter = host.daemonSession.initialScanPendingStatusText(controls: ctlAfter)
+        let validAfter = host.validateTrayMenuItem(mReconn, enableItem: mEnable, daemonItem: mDaemon, uninstallItem: mUninst, reconnectItem: mReconn)
+        check(ctlAfter.primaryAction == .uninstall && host.daemonSession.canExecuteTrayReconnect &&
+              validAfter && !mReconn.isHidden &&
+              copyAfter.contains("重新连接后台") && copyAfter.contains("卸载"),
+              "R33-P3 after 5s timeout unlocks reconnect & uninstall cleanly: \(copyAfter)")
+    }
+
+    // 5. R39 Empty-ver + valid-build diagnostics parity
+    do {
+        var ps = HelperProtocolSession()
+        var dm = DaemonLifecycleSession()
+        ps.resetForHandshake()
+        if case .state(let st) = ps.ingestLine("READY\tpid=65\tsip=1\tdaemon=1\tver=\tbuild=\(kExpectedHelperBuild + 1)\tenabled=1", now: t0, monoNow: 400.0).event {
+            _ = dm.applyReadyState(st)
+        }
+        dm.handleDisconnect()
+        let ind = dm.disconnectedIndicatorsState(cachedLocalSIP: .allowed, installed: true)
+        let diag = DiagnosticsBuilder.buildReport(
+            state: dm.latestState, cachedLocalSIP: .allowed, daemonInstalled: true,
+            macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+            localBattleNetRunning: false,
+            lastSeenHelperVersion: dm.lastSeenHelperVersion,
+            lastSeenHelperBuildState: dm.hasSeenReadyDaemon ? dm.lastSeenHelperBuildState : nil,
+            lastSeenVersionRelation: dm.hasSeenReadyDaemon ? dm.lastSeenVersionRelation : nil,
+            now: t0, timeZone: utc
+        )
+        check(ind.statusText.contains("未知版本 未知 (build \(kExpectedHelperBuild + 1))") &&
+              diag.contains("last_seen=unknown_empty build=\(kExpectedHelperBuild + 1) (unknown)"),
+              "R39 empty-ver + valid-build preserved in BOTH UI indicator and diagnostics: ind=\(ind.statusText), diag=\(diag)")
+    }
+
+    print("  [OK] R38(v2 coalescing+priorPing) + R41(incompatible read-only+uninstall guard) + R42(wseq=0 bnet) + R33-busy + empty-ver diag passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -5357,6 +5648,7 @@ struct SwiftTestRunner {
         testR18R19R21HardeningC22ToC36()
         testR32ToR36AndDesignHardenings()
         testR38ToR40AndR33R36Polish()
+        testR38V2R41R42AndUnifiedGates()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()

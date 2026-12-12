@@ -175,6 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func wireViewModelActions() {
         viewModel.onToggleEnable = { [weak self] next in self?.applyUserToggleEnable(next) }
+        viewModel.onToggleFlip = { [weak self] in self?.onUserToggleFlip() }
         viewModel.onOpenBattleNet = { [weak self] in self?.onOpenBattleNet() }
         viewModel.onToggleDaemon = { [weak self] in self?.onToggleDaemon() }
         viewModel.onOpenReleasesPage = { [weak self] in self?.onOpenReleasesPage() }
@@ -620,16 +621,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         let tfPlan = toggleSession.applyAuthoritativeState(st)
+        for cmd in tfPlan.outgoingCommands {
+            client.sendCommand(cmd)
+        }
         viewModel.toggleFeedback = tfPlan.bannerText
         if let dismissSeq = tfPlan.scheduleAutoDismissSeq {
             scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 5.5)
         }
+        if let pendingSeq = tfPlan.schedulePendingTimeoutSeq {
+            scheduleTogglePendingTimeout(expectedSeq: pendingSeq)
+        }
 
         uncensorEnabled = st.enabled
         statusMenuEnableItem?.state = st.enabled ? .on : .off
-        let hasBusinessSnapshot = (st.negotiationState == .v2Ready && st.hasInstanceSnapshots) ||
-                                  (st.negotiationState == .v1Settled && st.hasReceivedLegacyState)
-        let effectiveBnetRunning = hasBusinessSnapshot ? st.bnetRunning : isBattleNetRunningLocally()
+        // R42: Use local Battle.net detection until the helper has completed an authoritative process scan (wseq > 0 on v2, STATE on v1).
+        let effectiveBnetRunning = st.hasAuthoritativeHelperBattleNet ? st.bnetRunning : isBattleNetRunningLocally()
         statusMenuBnetItem?.title = effectiveBnetRunning ? "切换到战网" : "打开战网"
 
         let sipText: String
@@ -702,10 +708,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
         statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
         let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
-        let showReconnect = daemonSession.shouldOfferTrayReconnect
+        let showReconnect = daemonSession.canExecuteTrayReconnect
         statusMenuReconnectItem?.isHidden = !showReconnect
-        statusMenuReconnectItem?.isEnabled = showReconnect && !daemonOpInProgress && !pendingDaemonVerify
-        if syncTimedOut {
+        statusMenuReconnectItem?.isEnabled = showReconnect
+        if ctl.primaryAction == .busy {
+            // R33-P3: While maintenance/verify is busy, never suggest unavailable reconnect or uninstall actions.
+            if daemonSession.isInitialScanPendingTimedOutOrStale {
+                viewModel.helperText = "后台服务：等待首扫…"
+                viewModel.helperTone = .orange
+                viewModel.statusText = daemonSession.initialScanPendingStatusText(controls: ctl)
+                viewModel.statusTone = .orange
+                viewModel.statusPulse = true
+            }
+        } else if syncTimedOut {
             viewModel.helperText = "后台服务：同步超时"
             viewModel.helperTone = .orange
             viewModel.statusText = (ctl.primaryAction == .newerDaemon)
@@ -723,7 +738,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func onReconnectDaemon() {
-        guard !daemonOpInProgress && !pendingDaemonVerify else { return }
+        guard daemonSession.canExecuteTrayReconnect else { return }
         appendLog("[系统] 正在重新连接后台服务…")
         client.disconnect()
         daemonSession.handleDisconnect()
@@ -743,7 +758,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             menuItem,
             enableItem: statusMenuEnableItem,
             daemonItem: statusMenuDaemonItem,
-            uninstallItem: statusMenuUninstallItem
+            uninstallItem: statusMenuUninstallItem,
+            reconnectItem: statusMenuReconnectItem
         )
     }
 
@@ -775,7 +791,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func performUninstallDaemon() {
         guard daemonSession.beginUninstall() else {
-            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
+            let reason = daemonSession.isProtectedNonReplaceableConnected
+                ? "[提示] 当前后台服务版本较新、无法识别或协议不兼容，已只读保护，请核对并使用配套版本"
+                : "[提示] 后台服务维护、握手校验或状态同步正在进行中，请稍候…"
+            appendLog(reason)
             return
         }
         updateDaemonButtonTitle()
@@ -798,7 +817,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func installOrUpdateDaemon(openBattleNetOnReady: Bool = false) {
         guard daemonSession.beginInstall(openBattleNetOnReady: openBattleNetOnReady) else {
-            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
+            let reason = daemonSession.isProtectedNonReplaceableConnected
+                ? "[提示] 当前后台服务版本较新、无法识别或协议不兼容，已只读保护，请核对并使用配套版本"
+                : "[提示] 后台服务维护、握手校验或状态同步正在进行中，请稍候…"
+            appendLog(reason)
             return
         }
         updateDaemonButtonTitle()
@@ -868,16 +890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func applyUserToggleEnable(_ next: Bool) {
-        guard let plan = toggleSession.beginToggle(target: next, currentState: latestState) else { return }
-        // R38: Never optimistically flip uncensorEnabled or statusMenuEnableItem.state;
-        // both panel Toggle and menu checkmark strictly reflect daemon-confirmed state.
-        for cmd in plan.commands {
-            client.sendCommand(cmd)
-        }
-        viewModel.toggleFeedback = plan.bannerText
-        resizeMainWindowToFit()
-        let expectedSeq = plan.pendingSeq
+    private func scheduleTogglePendingTimeout(expectedSeq: UInt64) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             guard let self = self else { return }
             if let tmoPlan = self.toggleSession.handlePendingTimeout(expectedSeq: expectedSeq, currentState: self.latestState) {
@@ -890,8 +903,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func applyUserToggleEnable(_ next: Bool) {
+        guard let plan = toggleSession.beginToggle(target: next, currentState: latestState) else { return }
+        // R38: Never optimistically flip uncensorEnabled or statusMenuEnableItem.state;
+        // both panel Toggle and menu checkmark strictly reflect daemon-confirmed state.
+        for cmd in plan.commands {
+            client.sendCommand(cmd)
+        }
+        viewModel.toggleFeedback = plan.bannerText
+        resizeMainWindowToFit()
+        scheduleTogglePendingTimeout(expectedSeq: plan.pendingSeq)
+    }
+
+    private func onUserToggleFlip() {
+        let next = toggleSession.nextToggleTarget(confirmedEnabled: latestState.enabled)
+        applyUserToggleEnable(next)
+    }
+
     @objc private func onMenuToggleEnable() {
-        applyUserToggleEnable(!uncensorEnabled)
+        onUserToggleFlip()
     }
 
     @objc private func onToggleLaunchMinimized() {
@@ -983,7 +1013,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func launchBattleNetNow(isManualTrigger: Bool) {
-        guard !isLaunchingBattleNet else { return }
+        guard !isLaunchingBattleNet else {
+            if !isManualTrigger {
+                appendLog("[战网] 已有战网启动请求进行中，已合并本次安装后的自动打开（若启动失败可点击「打开战网」手动重试）")
+            }
+            return
+        }
         isLaunchingBattleNet = true
         let capturedTxId = daemonSession.installTxId // R40: bind callback strictly to originating install transaction
         BattleNetLauncher.openBattleNet { [weak self] wasRunning, pid, error in

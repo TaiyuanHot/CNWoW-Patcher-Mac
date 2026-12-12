@@ -14,12 +14,25 @@ fi
 codesign --verify --deep --strict "$APP"
 
 APP_VER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+APP_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist" 2>/dev/null || true)"
 if [ -z "$APP_VER" ]; then
     echo "error: failed to read CFBundleShortVersionString from $APP" >&2
     exit 1
 fi
 
-OUT_DMG="${1:-$BUILD/CN-WoW-Patcher-Mac-${APP_VER}-arm64.dmg}"
+case "$APP_VER" in
+    *-*)
+        if [ -n "$APP_BUILD" ]; then
+            DEFAULT_DMG="$BUILD/CN-WoW-Patcher-Mac-${APP_VER}-b${APP_BUILD}-arm64.dmg"
+        else
+            DEFAULT_DMG="$BUILD/CN-WoW-Patcher-Mac-${APP_VER}-arm64.dmg"
+        fi
+        ;;
+    *)
+        DEFAULT_DMG="$BUILD/CN-WoW-Patcher-Mac-${APP_VER}-arm64.dmg"
+        ;;
+esac
+OUT_DMG="${1:-$DEFAULT_DMG}"
 OUT_DIR="$(dirname "$OUT_DMG")"
 mkdir -p "$OUT_DIR"
 
@@ -46,7 +59,7 @@ CN-WoW Patcher for macOS (${APP_VER}) 安装说明
    然后重新双击打开即可。
 
 3. 首次使用前提（仅需配置一次）
-   - 架构要求：Apple Silicon（M1 / M2 / M3 / M4），macOS 14.0 及以上
+   - 架构要求：Apple Silicon（M 系列芯片），macOS 14.0 及以上
    - SIP 调试放行：关机后长按电源键进入恢复模式 -> 实用工具 -> 终端，执行：
        csrutil enable --without debug
      重启后即可生效（仅放行调试附加权限，其余 SIP 保护保持开启；软件内亦提供一键复制引导与还原命令）。
@@ -75,5 +88,5 @@ mv -f "$TMP_DMG" "$OUT_DMG"
 DMG_SHA256="$(shasum -a 256 "$OUT_DMG" | awk '{print $1}')"
 DMG_SIZE="$(du -h "$OUT_DMG" | awk '{print $1}')"
 
-echo "  [OK] verified DMG: $OUT_DMG (${DMG_SIZE})"
+echo "  [OK] verified DMG: $OUT_DMG (${DMG_SIZE}, ver=${APP_VER}, build=${APP_BUILD:-none})"
 echo "  [OK] sha256=${DMG_SHA256}"

@@ -52,6 +52,7 @@ final class PatcherViewModel: ObservableObject {
 
     // Action closures wired by AppDelegate
     var onToggleEnable: ((Bool) -> Void)?
+    var onToggleFlip: (() -> Void)? // R38: shares single-source nextToggleTarget intent with tray menu
     var onOpenBattleNet: (() -> Void)?
     var onToggleDaemon: (() -> Void)?
     var onOpenReleasesPage: (() -> Void)?
@@ -336,7 +337,13 @@ struct ControlCenterView: View {
                             .foregroundColor(model.state.enabled ? .cGreen : .cOrange)
                         Toggle("", isOn: Binding(
                             get: { model.state.enabled },
-                            set: { newVal in model.onToggleEnable?(newVal) }
+                            set: { newVal in
+                                if let onFlip = model.onToggleFlip {
+                                    onFlip()
+                                } else {
+                                    model.onToggleEnable?(newVal)
+                                }
+                            }
                         ))
                         .toggleStyle(.switch)
                         .controlSize(.small)
