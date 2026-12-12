@@ -56,6 +56,7 @@ enum DiagnosticsBuilder {
         recentLogs: [String],
         localBattleNetRunning: Bool? = nil,
         lastSeenHelperVersion: String = "",
+        lastSeenHelperBuildState: HelperBuildState? = nil,
         lastSeenVersionRelation: DaemonVersionRelation? = nil,
         now: Date = Date(),
         timeZone: TimeZone = .current
@@ -90,36 +91,82 @@ enum DiagnosticsBuilder {
         case .incompatible:  negDesc = "incompatible"
         }
 
-        // R36: When disconnected/handshaking, NEVER present stale helper fields (Battle.net/enabled/wseq/stale=no) as live truth.
+        let localBnetStr: String
+        if let localBnet = localBattleNetRunning {
+            localBnetStr = localBnet ? "running" : "stopped"
+        } else {
+            localBnetStr = "unknown"
+        }
+
+        // R36 & R36-P3: Strictly separate live business snapshot truth, READY-only pre-snapshot facts, and disconnected local/historical facts.
+        let awaitingFirstBusinessSnapshot: Bool
+        if state.isConnected {
+            switch state.negotiationState {
+            case .negotiatingV2, .incompatible, .unnegotiated:
+                awaitingFirstBusinessSnapshot = true
+            case .v2Ready:
+                awaitingFirstBusinessSnapshot = !state.hasInstanceSnapshots
+            case .v1Settled:
+                awaitingFirstBusinessSnapshot = !state.hasReceivedLegacyState
+            }
+        } else {
+            awaitingFirstBusinessSnapshot = false
+        }
+
         let helperVerLine: String
         let statusFactsLine: String
         let freshnessLine: String
-        if state.isConnected {
+        let summaryText: String
+        if state.isConnected && !awaitingFirstBusinessSnapshot {
             let buildSuffix = " \(state.helperBuildDiagnosticLabel)"
             helperVerLine = "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))"
             statusFactsLine = "SIP Debug: \(sipDesc) (helper) | Enabled: \(state.enabled ? "on" : "off") | Battle.net (helper): \(state.bnetRunning ? "running" : "stopped")"
             let syncTag = state.initialSyncTimedOut ? " | initial_sync_timed_out=yes" : ""
             freshnessLine = "Freshness: stale=\(state.isStateStale ? "yes" : "no")\(state.staleReason.isEmpty ? "" : " (\(state.staleReason))")\(syncTag) | wseq=\(state.workerTickSeq) | wage_ms=\(state.workerAgeMs)"
+            summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+        } else if state.isConnected {
+            let buildSuffix = " \(state.helperBuildDiagnosticLabel)"
+            helperVerLine = "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))"
+            statusFactsLine = "SIP Debug: \(sipDesc) (helper_ready) | Enabled: \(state.enabled ? "on" : "off") (ready) | Battle.net (local, awaiting first snapshot): \(localBnetStr)"
+            let reasonTag: String
+            if state.initialSyncTimedOut {
+                reasonTag = " (sync_timeout)"
+            } else if !state.staleReason.isEmpty {
+                reasonTag = " (\(state.staleReason))"
+            } else if state.negotiationState == .incompatible {
+                reasonTag = " (incompatible)"
+            } else {
+                reasonTag = ""
+            }
+            freshnessLine = "Freshness: awaiting_first_snapshot\(reasonTag) | initial_sync_timed_out=\(state.initialSyncTimedOut ? "yes" : "no") | wseq=none"
+            summaryText = StatusFormatter.format(state, timeZone: timeZone).text
         } else {
             let lastSeenTag: String
             if !lastSeenHelperVersion.isEmpty {
+                let buildStr: String
+                switch lastSeenHelperBuildState {
+                case .valid(let b):  buildStr = " build=\(b)"
+                case .malformed:     buildStr = " build=malformed"
+                case .missing, nil:  buildStr = ""
+                }
                 let relStr = lastSeenVersionRelation.map { " (\($0))" } ?? ""
-                lastSeenTag = " | last_seen=\(lastSeenHelperVersion)\(relStr)"
+                lastSeenTag = " | last_seen=\(lastSeenHelperVersion)\(buildStr)\(relStr)"
             } else if !state.helperVersion.isEmpty {
                 lastSeenTag = " | last_seen=\(state.helperVersion)"
             } else {
                 lastSeenTag = ""
             }
             helperVerLine = "Helper Version: none (\(phaseDesc))\(lastSeenTag)"
-            let localBnetStr: String
-            if let localBnet = localBattleNetRunning {
-                localBnetStr = localBnet ? "running" : "stopped"
-            } else {
-                localBnetStr = "unknown"
-            }
             statusFactsLine = "SIP Debug: \(sipDesc) (local_cache) | Enabled: unknown (\(phaseDesc)) | Battle.net (local): \(localBnetStr)"
             let lastConfirmedStr = state.lastValidSnapshotAt.map { fmt.string(from: $0) } ?? "none"
             freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_wseq=\(state.workerTickSeq)"
+            if state.phase == .handshaking {
+                summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+            } else {
+                summaryText = daemonInstalled
+                    ? "后台服务未连接（已安装），可点击「重装后台服务」或在菜单栏卸载"
+                    : "后台服务未连接（未安装），请点击右下角「安装后台服务」"
+            }
         }
 
         var lines: [String] = [
@@ -133,7 +180,7 @@ enum DiagnosticsBuilder {
             helperVerLine,
             statusFactsLine,
             freshnessLine,
-            "Summary: \(StatusFormatter.format(state, timeZone: timeZone).text)"
+            "Summary: \(summaryText)"
         ]
 
         // R28 C35: Report exact state.instances.count separately from capTruncated (never inflate count to 17)

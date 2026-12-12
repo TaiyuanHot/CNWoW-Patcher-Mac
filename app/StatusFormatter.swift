@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-alpha.1.1"
 let kExpectedHelperVer    = "3.0.0-alpha.1.1"
-let kExpectedHelperBuild  = 3004
+let kExpectedHelperBuild  = 3005
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -229,6 +229,7 @@ struct HelperState: Equatable {
     var isStateStale = false
     var staleReason = ""
     var initialSyncTimedOut = false // R32: decoupled from wake/staleness so pre-first-frame wake can neither fake nor erase sync timeout
+    var peerSnapshotCount: UInt64 = 0 // R38: incremented ONLY when peer commits a valid STATE or SNAP_END (never by local wake/ping tick)
 
     var protocolIncompatible: Bool {
         get { negotiationState == .incompatible }

@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var probingLocalSIP = false
     private var didAutoExpandSIPGuide = false
     private var uncensorEnabled = true
+    private var toggleSession = ToggleFeedbackSession() // R38: confirmation-driven toggle feedback state machine
     private var isLaunchingBattleNet = false // R34: coalesces concurrent Battle.net launch attempts
     private var pollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -94,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
             self?.daemonSession.handleDisconnect()
+            self?.toggleSession.handleDisconnect()
             self?.appendLog("[系统] 与后台服务断开连接")
             self?.refreshLocalIndicators()
         }
@@ -508,8 +510,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         let bnet = isBattleNetRunningLocally()
 
+        toggleSession.handleDisconnect()
         viewModel.isSocketOpen = false
         viewModel.state = daemonSession.latestState
+        viewModel.toggleFeedback = nil
         viewModel.sipText = ind.sipText
         viewModel.sipTone = ind.sipTone
         viewModel.helperText = ind.helperText
@@ -526,6 +530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.hintTone = bnet ? .gold : .muted
 
         statusMenuEnableItem?.isEnabled = false
+        statusMenuEnableItem?.state = daemonSession.latestState.enabled ? .on : .off
         statusMenuBnetItem?.title = bnet ? "切换到战网" : "打开战网"
         statusMenuQuitItem?.title = "退出界面"
         appMenuQuitItem?.title = "退出界面"
@@ -564,10 +569,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func applyState(_ st: HelperState) {
         if st.phase == .disconnected {
             daemonSession.handleDisconnect()
+            toggleSession.handleDisconnect()
             refreshLocalIndicators()
             return
         }
-        latestState = st
         let canControl = st.isControlsEnabled
         statusMenuEnableItem?.isEnabled = canControl
         let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : "退出界面"
@@ -575,9 +580,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenuQuitItem?.title = quitTitle
 
         if st.phase == .handshaking {
+            latestState = st
+            let tfPlan = toggleSession.applyAuthoritativeState(st)
             let disp = StatusFormatter.format(st)
             viewModel.isSocketOpen = true
             viewModel.state = st
+            viewModel.toggleFeedback = tfPlan.bannerText
             viewModel.helperText = "后台服务：握手中…"
             viewModel.helperTone = .orange
             viewModel.statusText = disp.text
@@ -611,9 +619,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         }
 
+        let tfPlan = toggleSession.applyAuthoritativeState(st)
+        viewModel.toggleFeedback = tfPlan.bannerText
+        if let dismissSeq = tfPlan.scheduleAutoDismissSeq {
+            scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 5.5)
+        }
+
         uncensorEnabled = st.enabled
         statusMenuEnableItem?.state = st.enabled ? .on : .off
-        statusMenuBnetItem?.title = st.bnetRunning ? "切换到战网" : "打开战网"
+        let hasBusinessSnapshot = (st.negotiationState == .v2Ready && st.hasInstanceSnapshots) ||
+                                  (st.negotiationState == .v1Settled && st.hasReceivedLegacyState)
+        let effectiveBnetRunning = hasBusinessSnapshot ? st.bnetRunning : isBattleNetRunningLocally()
+        statusMenuBnetItem?.title = effectiveBnetRunning ? "切换到战网" : "打开战网"
 
         let sipText: String
         let sipTone: StatusTone
@@ -659,7 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.sipTone = sipTone
         viewModel.helperText = helperText
         viewModel.helperTone = helperWarn ? .orange : .green
-        viewModel.bnetRunning = st.bnetRunning
+        viewModel.bnetRunning = effectiveBnetRunning
         viewModel.statusText = disp.text
         viewModel.statusTone = disp.tone
         viewModel.statusPulse = shouldPulse
@@ -696,10 +713,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 : "后台同步超时，未收到首份有效状态（可点击「\(ctl.buttonTitle)」或在菜单栏重新连接）"
             viewModel.statusTone = .orange
             viewModel.statusPulse = false
-        } else if daemonSession.isInitialScanPendingAfterConnect && (daemonSession.daemonHandshakeTimedOut || latestState.isStateStale) {
+        } else if daemonSession.isInitialScanPendingTimedOutOrStale {
             viewModel.helperText = "后台服务：等待首扫…"
             viewModel.helperTone = .orange
-            viewModel.statusText = "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」/卸载）"
+            viewModel.statusText = daemonSession.initialScanPendingStatusText(controls: ctl)
             viewModel.statusTone = .orange
             viewModel.statusPulse = true
         }
@@ -710,6 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appendLog("[系统] 正在重新连接后台服务…")
         client.disconnect()
         daemonSession.handleDisconnect()
+        toggleSession.handleDisconnect()
         refreshLocalIndicators()
         if client.connect() {
             appendLog("[系统] 已发起重新连接，等待后台握手与首份状态…")
@@ -769,6 +787,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let plan = self.daemonSession.applyUninstallCompletion(ok: ok, stderr: err)
             if plan.shouldDisconnectAndClearState {
                 self.client.disconnect()
+                self.toggleSession.handleDisconnect()
                 self.latestState = HelperState()
             }
             for msg in plan.logs { self.appendLog(msg) }
@@ -791,9 +810,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let plan = self.daemonSession.applyInstallCompletion(ok: ok, stderr: err)
             if plan.shouldVerifyHandshake {
                 self.client.disconnect()
+                self.toggleSession.handleDisconnect()
                 self.daemonSession.latestState = HelperState()
             } else if case .incompleteRecovery = plan.outcome {
                 self.client.disconnect()
+                self.toggleSession.handleDisconnect()
             }
             for msg in plan.logs { self.appendLog(msg) }
             self.updateDaemonButtonTitle()
@@ -837,21 +858,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     // MARK: - User Actions
+    private func scheduleToggleAutoDismiss(expectedSeq: UInt64, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            if self.toggleSession.handleAutoDismiss(expectedSeq: expectedSeq) {
+                self.viewModel.toggleFeedback = self.toggleSession.bannerText
+                self.resizeMainWindowToFit()
+            }
+        }
+    }
+
     private func applyUserToggleEnable(_ next: Bool) {
-        guard latestState.isControlsEnabled else { return }
-        uncensorEnabled = next
-        statusMenuEnableItem?.state = next ? .on : .off
-        client.sendCommand("ENABLED\t\(next ? 1 : 0)")
-        if latestState.gameRunning {
-            let msg = next
-                ? "已开启：将作用于后续新启动的游戏窗口（已运行窗口保持现状）"
-                : "已暂停：后续新启动的游戏将保持原版（已运行窗口不受影响）"
-            viewModel.toggleFeedback = msg
-            resizeMainWindowToFit()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5.5) { [weak self] in
-                if self?.viewModel.toggleFeedback == msg {
-                    self?.viewModel.toggleFeedback = nil
-                    self?.resizeMainWindowToFit()
+        guard let plan = toggleSession.beginToggle(target: next, currentState: latestState) else { return }
+        // R38: Never optimistically flip uncensorEnabled or statusMenuEnableItem.state;
+        // both panel Toggle and menu checkmark strictly reflect daemon-confirmed state.
+        for cmd in plan.commands {
+            client.sendCommand(cmd)
+        }
+        viewModel.toggleFeedback = plan.bannerText
+        resizeMainWindowToFit()
+        let expectedSeq = plan.pendingSeq
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self = self else { return }
+            if let tmoPlan = self.toggleSession.handlePendingTimeout(expectedSeq: expectedSeq, currentState: self.latestState) {
+                self.viewModel.toggleFeedback = tmoPlan.bannerText
+                self.resizeMainWindowToFit()
+                if let dismissSeq = tmoPlan.scheduleAutoDismissSeq {
+                    self.scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 3.5)
                 }
             }
         }
@@ -952,6 +985,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func launchBattleNetNow(isManualTrigger: Bool) {
         guard !isLaunchingBattleNet else { return }
         isLaunchingBattleNet = true
+        let capturedTxId = daemonSession.installTxId // R40: bind callback strictly to originating install transaction
         BattleNetLauncher.openBattleNet { [weak self] wasRunning, pid, error in
             guard let self = self else { return }
             self.isLaunchingBattleNet = false
@@ -959,7 +993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 self.appendLog("[错误] 打开战网失败: \(error)")
             } else if let pid = pid {
                 if isManualTrigger {
-                    self.daemonSession.recordManualBattleNetLaunch(succeeded: true)
+                    self.daemonSession.recordManualBattleNetLaunch(succeeded: true, capturedTxId: capturedTxId)
                 }
                 let action = wasRunning ? "已切换到战网客户端" : "已启动战网客户端"
                 self.appendLog("[战网] \(action) (PID \(pid))")
@@ -993,7 +1027,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             recentLogs: logLines,
             localBattleNetRunning: isBattleNetRunningLocally(),
             lastSeenHelperVersion: daemonSession.lastSeenHelperVersion,
-            lastSeenVersionRelation: daemonSession.lastSeenVersionRelation
+            lastSeenHelperBuildState: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenHelperBuildState : nil,
+            lastSeenVersionRelation: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenVersionRelation : nil
         )
     }
 

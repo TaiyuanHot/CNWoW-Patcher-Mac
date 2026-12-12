@@ -114,6 +114,7 @@ struct HelperProtocolSession {
         state.hasReceivedLegacyState = false
         state.hasCompletedInitialScan = false
         state.initialSyncTimedOut = false
+        state.peerSnapshotCount = 0
     }
 
     /// Strict tab-separated `key=value` parser: rejects missing `=`, empty keys, and duplicate keys (§2.2).
@@ -279,6 +280,7 @@ struct HelperProtocolSession {
             state.isStateStale = false
             state.staleReason = ""
             state.initialSyncTimedOut = false
+            state.peerSnapshotCount = 0
             state.lastPeerResponseAt = now
             state.lastValidSnapshotAt = nil
             state.helperBuildState = HelperClient.parseBuildState(kv["build"])
@@ -365,6 +367,7 @@ struct HelperProtocolSession {
             }
             state.hasReceivedLegacyState = true
             state.hasCompletedInitialScan = true
+            state.peerSnapshotCount &+= 1
             state.lastPeerResponseAt = now
             state.lastValidSnapshotAt = now
             lastFreshMonoSec = mono
@@ -595,6 +598,7 @@ struct HelperProtocolSession {
             state.negotiatedProto = kClientProtocolMajor
             state.negotiationState = .v2Ready
             state.initialSyncTimedOut = false
+            state.peerSnapshotCount &+= 1
 
             committedEpoch = snap.epoch
             committedSeq = snap.seq
