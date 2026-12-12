@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-3.0.0-alpha.1.1}"
-APP_BUILD="${APP_BUILD:-3007}"
+APP_VER="${APP_VER:-3.0.0-beta.1}"
+APP_BUILD="${APP_BUILD:-3010}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(

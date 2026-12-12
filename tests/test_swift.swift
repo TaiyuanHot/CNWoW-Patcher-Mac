@@ -34,7 +34,7 @@ func testReadyAndUpgradeDetection() {
     check(SemVer.parse("3.0.0")! < SemVer.parse("3.1.0")!, "3.0.0 < 3.1.0")
     check(SemVer.parse("bad-ver") == nil && SemVer.parse("") == nil, "invalid SemVer returns nil")
 
-    for newerVer in ["3.0.0-alpha.2", "3.0.0", "3.1.0"] {
+    for newerVer in ["3.0.0-beta.2", "3.0.0-rc.1", "3.0.0", "3.1.0"] {
         var stNewer = HelperState()
         _ = HelperClient.parseProtocolLine("READY\tpid=1234\tsip=1\tdaemon=1\tver=\(newerVer)\tenabled=1", into: &stNewer)
         check(stNewer.daemonVersionRelation == .newer && stNewer.isDaemonNewer && !stNewer.isDaemonOutdated,
@@ -4448,20 +4448,25 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish old alpha.1 (3.0.0-alpha.1 / build 3001) vs revised alpha.1.1 (3.0.0-alpha.1.1 / build 3002)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1) vs current beta.1 (3.0.0-beta.1 / build 3010)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
               SemVer.parse("3.0.0-alpha.1.1")! < SemVer.parse("3.0.0-alpha.2")! &&
-              SemVer.parse("3.0.0-alpha.2")! < SemVer.parse("3.0.0")!,
+              SemVer.parse("3.0.0-alpha.2")! < SemVer.parse("3.0.0-beta.1")! &&
+              SemVer.parse("3.0.0-beta.1")! < SemVer.parse("3.0.0-beta.2")! &&
+              SemVer.parse("3.0.0-beta.2")! < SemVer.parse("3.0.0-rc.1")! &&
+              SemVer.parse("3.0.0-rc.1")! < SemVer.parse("3.0.0")!,
               "R27 SemVer multi-token prerelease precedence")
 
-        var stOldAlpha = HelperState()
-        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=3.0.0-alpha.1\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
-        check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
-              "R27 old 3.0.0-alpha.1 daemon MUST be flagged outdated by 3.0.0-alpha.1.1 UI")
-        var dOld = DaemonLifecycleSession(); _ = dOld.applyReadyState(stOldAlpha)
-        check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old alpha.1 offers .update")
+        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1"] {
+            var stOldAlpha = HelperState()
+            _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(oldPreVer)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
+            check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
+                  "R27 old \(oldPreVer) daemon MUST be flagged outdated by \(kExpectedHelperVer) UI")
+            var dOld = DaemonLifecycleSession(); _ = dOld.applyReadyState(stOldAlpha)
+            check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old \(oldPreVer) offers .update")
+        }
 
         // Same SemVer with older/exact/newer build numbers
         var stOldBuild = HelperState()
