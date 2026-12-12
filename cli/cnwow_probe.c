@@ -397,11 +397,16 @@ static int cmd_pin(uint64_t rva, uint64_t cvar_ptr_rva, uint32_t duration_ms, bo
                            rep.used_remap ? "mach_vm_remap共享直写" : "mach_vm_write回退",
                            (unsigned long long)rep.base, (unsigned long long)rep.target_addr,
                            probe_is_running() ? "" : " (已收到停止信号提前结束)");
-                    printf("         拦截非零=%llu 次, CVar就绪=%llu ms, 总耗时=%llu ms, 写操作=%llu 次\n",
+                    printf("         拦截非零=%llu 次, CVar就绪=%llu ms, 总耗时=%llu ms, 写操作=%llu 次 (CVar清零=%llu)\n",
                            (unsigned long long)rep.saw_nonzero_cnt,
                            (unsigned long long)rep.cvar_init_ms,
                            (unsigned long long)rep.elapsed_ms,
-                           (unsigned long long)rep.writes_ok);
+                           (unsigned long long)rep.writes_ok,
+                           (unsigned long long)rep.cvar_zero_writes);
+                    printf("         2B 指标: CVar VM读=%llu 次, P1迭代=%llu, P1线程CPU=%.2f ms\n",
+                           (unsigned long long)rep.cvar_vm_reads,
+                           (unsigned long long)rep.phase1_iters,
+                           (double)rep.phase1_cpu_us / 1000.0);
                     printf("         初始值=%u, 结束默认值=%u, 结束后 CVar 运行值=%d\n",
                            (unsigned)rep.first_seen_val,
                            (unsigned)rep.last_seen_val,
