@@ -296,6 +296,7 @@ typedef struct {
 static fake_cvar_t g_fake_cvar;
 static _Atomic uint64_t g_fake_cvar_slot = 0;
 static _Atomic uint8_t  g_fake_default_byte = 0;
+static _Alignas(16384) uint8_t g_cross_page_data[32768] = {1};
 
 typedef struct {
     bool called;
@@ -1507,6 +1508,65 @@ int main(int argc, char **argv) {
                             fails++;
                         }
                         printf("[Test 5h SlotAlign]    ok=%d cvar_after=%d (exp -1)\n", ok_mis, rep.cvar_val_after);
+                    }
+
+                    /* 5i (R7): Cross-page cvar_slot_addr MUST NEVER be written to (zero TOCTOU lost-update),
+                     * while cross-page read-only slot monitoring still detects & zeroes [CVar* + 0x14] cleanly. */
+                    {
+                        uint64_t cp_def_addr  = (uint64_t)(uintptr_t)&g_cross_page_data[0];
+                        uint64_t cp_slot_addr = (uint64_t)(uintptr_t)&g_cross_page_data[16384];
+                        uint64_t cp_def_rva   = cp_def_addr - self_base;
+                        uint64_t cp_slot_rva  = cp_slot_addr - self_base;
+                        _Atomic uint8_t  *cp_def_p  = (_Atomic uint8_t *)&g_cross_page_data[0];
+                        _Atomic uint64_t *cp_slot_p = (_Atomic uint64_t *)&g_cross_page_data[16384];
+
+                        if ((cp_def_addr & ~16383ULL) == (cp_slot_addr & ~16383ULL)) {
+                            printf("  FAIL Test 5i cross-page fixture unexpectedly landed on same 16KB page!\n");
+                            fails++;
+                        }
+
+                        /* Subcase 1: Pre-existing non-zero pointer sentinel must remain untouched byte-for-byte */
+                        memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                        strcpy(g_fake_cvar.name, "overrideArchive");
+                        atomic_store(&g_fake_cvar.fval, 0x3F800000u);
+                        atomic_store(&g_fake_cvar.val, 1);
+                        atomic_store(cp_def_p, 1);
+                        uint64_t exp_ptr = (uint64_t)(uintptr_t)&g_fake_cvar;
+                        atomic_store(cp_slot_p, exp_ptr);
+                        running = 1;
+                        bool ok_cp = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, cp_def_rva, cp_slot_rva,
+                            600, 0, &running, NULL, NULL, &rep
+                        );
+                        if (!ok_cp || !rep.used_remap ||
+                            atomic_load(cp_def_p) != 0 ||
+                            atomic_load(cp_slot_p) != exp_ptr ||
+                            atomic_load(&g_fake_cvar.val) != 0 ||
+                            rep.cvar_val_after != 0) {
+                            printf("  FAIL Test 5i cross-page valid CVar* (ok=%d remap=%d def=%u slot=0x%llX exp=0x%llX val=%u after=%d)!\n",
+                                   ok_cp, rep.used_remap, (unsigned)atomic_load(cp_def_p),
+                                   (unsigned long long)atomic_load(cp_slot_p),
+                                   (unsigned long long)exp_ptr,
+                                   (unsigned)atomic_load(&g_fake_cvar.val), rep.cvar_val_after);
+                            fails++;
+                        }
+
+                        /* Subcase 2: Non-pointer sentinel on cross-page slot must never be written/clobbered */
+                        uint64_t sentinel = 0x1122334455667788ULL;
+                        atomic_store(cp_def_p, 1);
+                        atomic_store(cp_slot_p, sentinel);
+                        running = 1;
+                        bool ok_cp2 = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, cp_def_rva, cp_slot_rva,
+                            120, 0, &running, NULL, NULL, &rep
+                        );
+                        if (!ok_cp2 || atomic_load(cp_slot_p) != sentinel || atomic_load(cp_def_p) != 0) {
+                            printf("  FAIL Test 5i cross-page sentinel clobbered (slot=0x%llX exp=0x%llX)!\n",
+                                   (unsigned long long)atomic_load(cp_slot_p), (unsigned long long)sentinel);
+                            fails++;
+                        }
+                        printf("[Test 5i CrossPageR7]  ok=%d remap=%d cvar_after=0 sentinel_intact=1\n",
+                               ok_cp && ok_cp2, rep.used_remap);
                     }
                 }
             }

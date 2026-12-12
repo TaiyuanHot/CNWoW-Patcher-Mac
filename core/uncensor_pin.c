@@ -301,26 +301,24 @@ bool cnwow_pin_uncensor_inst_ex(
 
     /*
      * Step 1: Fault in the target's private physical RAM page BEFORE remapping!
-     * __common (S_ZEROFILL) starts on the shared zero page; a single mach_vm_write
-     * materializes WoW's private writable physical page so mach_vm_remap(..., copy=FALSE)
-     * shares the exact same physical RAM page with zero COW split.
+     * __common (S_ZEROFILL) starts on the shared zero page; a single 1-byte mach_vm_write
+     * to target_addr materializes WoW's private writable physical page so mach_vm_remap
+     * (copy=FALSE) shares the exact same physical RAM page with zero COW split.
+     *
+     * R7: NEVER write to cvar_slot_addr (not even a zero fault-in) because a concurrent
+     * target write to cvar_slot_addr between read and write causes lost-update/pointer
+     * corruption. Only include cvar_slot_addr in the remap when it shares target_addr's
+     * already-materialized page; otherwise read cvar_slot_addr strictly read-only via VM read.
      */
     uint8_t zero = 0;
     kern_return_t fkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
     if (fkr == KERN_SUCCESS) report->writes_ok++;
 
     uint64_t page_mask = ~((uint64_t)vm_page_size - 1ULL);
-    if (cvar_slot_addr && ((cvar_slot_addr & page_mask) != (target_addr & page_mask))) {
-        uint64_t cvar_init_q = 0;
-        if (cnwow_vm_read(task, cvar_slot_addr, &cvar_init_q, sizeof(cvar_init_q)) && cvar_init_q == 0) {
-            mach_vm_write(task, (mach_vm_address_t)cvar_slot_addr, (vm_offset_t)(uintptr_t)&cvar_init_q, sizeof(cvar_init_q));
-        }
-    }
-    uint64_t lo_addr = (cvar_slot_addr && cvar_slot_addr < target_addr) ? cvar_slot_addr : target_addr;
-    uint64_t hi_addr = (cvar_slot_addr && (cvar_slot_addr + 8) > (target_addr + 1)) ? (cvar_slot_addr + 8) : (target_addr + 1);
-    uint64_t map_start = lo_addr & page_mask;
-    uint64_t map_end   = (hi_addr + (uint64_t)vm_page_size - 1ULL) & page_mask;
-    uint64_t map_size  = map_end - map_start;
+    bool cvar_same_page = (cvar_slot_addr != 0 &&
+                           ((cvar_slot_addr & page_mask) == (target_addr & page_mask)));
+    uint64_t map_start = target_addr & page_mask;
+    uint64_t map_size  = (uint64_t)vm_page_size;
 
     mach_vm_address_t local_addr = 0;
     vm_prot_t cur_prot = 0, max_prot = 0;
@@ -363,12 +361,12 @@ bool cnwow_pin_uncensor_inst_ex(
          * Phase 1 — Startup Nanosecond Pin (Layer 1 + Layer 2):
          * - Polls WoW's physical __DATA page directly (~2 ns/iter)
          * - Immediately zeroes default_ptr whenever WoW flips it to 1
-         * - Detects when verified overrideArchive CVar* (cvar_slot_ptr) appears and safely
-         *   zeroes [CVar* + 0x14] (only after verifying object ownership + 1 -> 0 bool pair)
-         *   for 350ms post-init to guarantee StartupService reads 0.
+         * - Detects when verified overrideArchive CVar* (cvar_slot_ptr or cross-page VM read)
+         *   appears and safely zeroes [CVar* + 0x14] (only after verifying object ownership
+         *   + 1 -> 0 bool pair) for 350ms post-init to guarantee StartupService reads 0.
          */
         default_ptr = (_Atomic uint8_t *)(uintptr_t)(local_addr + (target_addr - map_start));
-        cvar_slot_ptr = cvar_slot_addr
+        cvar_slot_ptr = cvar_same_page
             ? (_Atomic uint64_t *)(uintptr_t)(local_addr + (cvar_slot_addr - map_start))
             : NULL;
 
@@ -390,8 +388,13 @@ bool cnwow_pin_uncensor_inst_ex(
                 report->writes_ok++;
             }
 
-            if (cvar_slot_ptr) {
-                uint64_t cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
+            if (cvar_slot_ptr || (cvar_slot_addr != 0 && (iters & 4095ULL) == 0)) {
+                uint64_t cptr = 0;
+                if (cvar_slot_ptr) {
+                    cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
+                } else {
+                    (void)cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr));
+                }
                 if (cnwow_int_is_valid_user_ptr(cptr)) {
                     bool do_check = false;
                     if (cptr == verified_cptr) {
@@ -507,6 +510,12 @@ bool cnwow_pin_uncensor_inst_ex(
                     if (cvar_slot_ptr) {
                         uint64_t cptr = atomic_load_explicit(cvar_slot_ptr, memory_order_acquire);
                         if (try_zero_cvar_val(task, cptr, &verified_cptr) == CVAR_GUARD_ZEROED) {
+                            report->writes_ok++;
+                        }
+                    } else if (cvar_slot_addr != 0) {
+                        uint64_t cptr = 0;
+                        if (cnwow_vm_read(task, cvar_slot_addr, &cptr, sizeof(cptr)) &&
+                            try_zero_cvar_val(task, cptr, &verified_cptr) == CVAR_GUARD_ZEROED) {
                             report->writes_ok++;
                         }
                     }
