@@ -443,6 +443,54 @@ int cnwow_patch_retail_locale_near(
     cnwow_retail_scan_t *out_stats
 );
 
+/* Retail (_retail_) g_LocaleDB strictly read-only bounded BFS walker (R13-hardened):
+ * Walks pointer chains from g_LocaleDB (depth <= max_depth, visited <= max_nodes), validates
+ * 3x0x28 common_data hash-table descriptors, and reports capacity overflow / truncation / gaps /
+ * same-address conflicts separately without ever mutating target memory. */
+#define CNWOW_RETAIL_BFS_MAX_HITS 64
+
+typedef struct {
+    uint64_t val_addr;
+    uint64_t desc_addr;
+    uint32_t cur_val;
+    int depth;
+    uint64_t hops[4];
+    uint32_t hop_offs[4];
+} cnwow_retail_bfs_hit_t;
+
+typedef struct {
+    cnwow_retail_bfs_hit_t items[CNWOW_RETAIL_BFS_MAX_HITS];
+    int count;
+    bool capacity_overflow;     /* R13: >= 65 distinct val_addr encountered */
+    bool node_budget_truncated; /* R13: BFS node budget exhausted */
+    bool capture_gap;           /* R13: root unreadable or OOM/invalid budget */
+    bool same_addr_conflict;    /* R13: duplicate val_addr with differing desc_addr or cur_val */
+    uint64_t nodes_visited;
+    uint64_t bytes_read;
+    uint64_t vm_read_calls;
+    uint64_t vm_read_failures;
+    uint64_t elapsed_us;
+} cnwow_retail_bfs_result_t;
+
+void cnwow_retail_bfs_walk_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t root_addr,
+    int max_depth,
+    int max_nodes,
+    size_t node_read_bytes,
+    cnwow_retail_bfs_result_t *out
+);
+
+bool cnwow_retail_bfs_scan_task(
+    mach_port_t task,
+    uint64_t base,
+    uint64_t locale_db_rva,
+    int max_depth,
+    int max_nodes,
+    cnwow_retail_bfs_result_t *out
+);
+
 #ifdef __cplusplus
 }
 #endif

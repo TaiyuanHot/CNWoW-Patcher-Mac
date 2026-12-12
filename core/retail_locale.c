@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -755,4 +756,264 @@ int cnwow_patch_retail_locale_near(
     cnwow_retail_scan_t *out_stats
 ) {
     return cnwow_patch_retail_locale_near_ex(pid, 0, target_expansion, centers, center_count, radius, out_stats);
+}
+
+/* ---- Read-Only Bounded BFS Pointer Walk from Retail g_LocaleDB (R13-hardened) ---- */
+static uint64_t retail_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+static bool retail_task_read_adapter(void *ctx, uint64_t addr, void *buf, size_t len) {
+    if (!ctx) return false;
+    return cnwow_vm_read(*(const mach_port_t *)ctx, addr, buf, len);
+}
+
+static bool verify_retail_desc_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    const uint8_t *buf,
+    size_t size,
+    uint64_t buf_va,
+    size_t p,
+    uint64_t *out_val_addr,
+    uint64_t *out_desc_addr,
+    uint32_t *out_cur_val,
+    cnwow_retail_bfs_result_t *stats
+) {
+    if (!read_fn || p + 0x70u > size) return false;
+    uint32_t lf0 = 0, lf1 = 0, lf2 = 0;
+    memcpy(&lf0, buf + p + 0x00u, 4);
+    if (lf0 != 0x3f400000u) return false;
+    memcpy(&lf1, buf + p + 0x28u, 4);
+    if (lf1 != 0x3f400000u) return false;
+    memcpy(&lf2, buf + p + 0x50u, 4);
+    if (lf2 != 0x3f400000u) return false;
+
+    uint64_t cap0 = 0, ptr0 = 0, cnt0 = 0;
+    uint64_t cap1 = 0, ptr1 = 0, cnt1 = 0;
+    uint64_t cap2 = 0, ptr2 = 0, cnt2 = 0;
+    memcpy(&cap0, buf + p + 0x08u, 8);
+    memcpy(&ptr0, buf + p + 0x10u, 8);
+    memcpy(&cnt0, buf + p + 0x18u, 8);
+    memcpy(&cap1, buf + p + 0x30u, 8);
+    memcpy(&ptr1, buf + p + 0x38u, 8);
+    memcpy(&cnt1, buf + p + 0x40u, 8);
+    memcpy(&cap2, buf + p + 0x58u, 8);
+    memcpy(&ptr2, buf + p + 0x60u, 8);
+    memcpy(&cnt2, buf + p + 0x68u, 8);
+
+    if (!is_valid_map_cap(cap0) || !is_valid_map_cap(cap1) || !is_valid_map_cap(cap2)) return false;
+    if (cnt0 < 1ULL || cnt0 > cap0 || cnt1 < 2ULL || cnt1 > cap1 || cnt2 < 2ULL || cnt2 > cap2) return false;
+    if (!cnwow_int_is_valid_user_ptr(ptr0) || !cnwow_int_is_valid_user_ptr(ptr1) || !cnwow_int_is_valid_user_ptr(ptr2)) return false;
+    if (ptr0 == ptr1 || ptr0 == ptr2 || ptr1 == ptr2) return false;
+
+    uint8_t b0[64 * 8], b1[64 * 8], b2[64 * 8];
+    if (stats) stats->vm_read_calls++;
+    if (!read_fn(read_ctx, ptr0, b0, (size_t)cap0 * 8u)) {
+        if (stats) stats->vm_read_failures++;
+        return false;
+    }
+    if (stats) stats->bytes_read += cap0 * 8ULL;
+    if (map_count_empty(b0, (size_t)cap0) != (size_t)(cap0 - cnt0)) return false;
+
+    int hit_slot = -1;
+    uint32_t cur = 0;
+    for (size_t s = 0; s < (size_t)cap0; s++) {
+        if (is_empty_bucket8(b0 + s * 8u)) continue;
+        uint32_t k = 0, v = 0;
+        memcpy(&k, b0 + s * 8u, 4);
+        memcpy(&v, b0 + s * 8u + 4u, 4);
+        if (k == 6u && v <= RETAIL_MAX_EXPANSION) {
+            if (hit_slot >= 0) return false;
+            hit_slot = (int)s;
+            cur = v;
+        }
+    }
+    if (hit_slot < 0) return false;
+
+    if (stats) stats->vm_read_calls++;
+    if (!read_fn(read_ctx, ptr1, b1, (size_t)cap1 * 8u)) {
+        if (stats) stats->vm_read_failures++;
+        return false;
+    }
+    if (stats) stats->bytes_read += cap1 * 8ULL;
+    if (map_count_empty(b1, (size_t)cap1) != (size_t)(cap1 - cnt1)) return false;
+    if (!map_has_slot_pair(b1, (size_t)cap1, PAIR_161) ||
+        !map_has_slot_pair(b1, (size_t)cap1, PAIR_91)) return false;
+
+    if (stats) stats->vm_read_calls++;
+    if (!read_fn(read_ctx, ptr2, b2, (size_t)cap2 * 8u)) {
+        if (stats) stats->vm_read_failures++;
+        return false;
+    }
+    if (stats) stats->bytes_read += cap2 * 8ULL;
+    if (map_count_empty(b2, (size_t)cap2) != (size_t)(cap2 - cnt2)) return false;
+    if (!map_has_slot_pair(b2, (size_t)cap2, PAIR_84) ||
+        !map_has_slot_pair(b2, (size_t)cap2, PAIR_65)) return false;
+
+    if (out_val_addr) *out_val_addr = ptr0 + (uint64_t)hit_slot * 8ULL + 4ULL;
+    if (out_desc_addr) *out_desc_addr = buf_va + (uint64_t)p;
+    if (out_cur_val) *out_cur_val = cur;
+    return true;
+}
+
+static void record_bfs_hit(cnwow_retail_bfs_result_t *out, const cnwow_retail_bfs_hit_t *h) {
+    if (!out || !h || h->val_addr == 0) return;
+    for (int i = 0; i < out->count; i++) {
+        if (out->items[i].val_addr == h->val_addr) {
+            if ((h->desc_addr != 0 && out->items[i].desc_addr != 0 && out->items[i].desc_addr != h->desc_addr) ||
+                out->items[i].cur_val != h->cur_val) {
+                out->same_addr_conflict = true;
+            }
+            return;
+        }
+    }
+    if (out->count >= CNWOW_RETAIL_BFS_MAX_HITS) {
+        out->capacity_overflow = true;
+        return;
+    }
+    out->items[out->count++] = *h;
+}
+
+typedef struct {
+    uint64_t addr;
+    int depth;
+    uint64_t hops[4];
+    uint32_t hop_offs[4];
+} retail_bfs_node_t;
+
+void cnwow_retail_bfs_walk_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t root_addr,
+    int max_depth,
+    int max_nodes,
+    size_t node_read_bytes,
+    cnwow_retail_bfs_result_t *out
+) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    uint64_t t0 = retail_monotonic_us();
+
+    if (!read_fn || !cnwow_int_is_valid_user_ptr(root_addr) || max_depth < 0 || max_nodes <= 0) {
+        out->capture_gap = true;
+        uint64_t t1 = retail_monotonic_us();
+        out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        return;
+    }
+    if (max_nodes > 4096) max_nodes = 4096;
+    if (node_read_bytes < 0x100u) node_read_bytes = 0x100u;
+    if (node_read_bytes > 4096u) node_read_bytes = 4096u;
+
+    retail_bfs_node_t *q = (retail_bfs_node_t *)calloc((size_t)(max_nodes + 16), sizeof(*q));
+    uint64_t *visited = (uint64_t *)calloc((size_t)(max_nodes + 16), sizeof(*visited));
+    uint8_t *buf = (uint8_t *)malloc(node_read_bytes);
+    if (!q || !visited || !buf) {
+        free(q);
+        free(visited);
+        free(buf);
+        out->capture_gap = true;
+        uint64_t t1 = retail_monotonic_us();
+        out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        return;
+    }
+
+    int qhead = 0, qtail = 0, nvis = 0;
+    visited[nvis++] = root_addr;
+    q[qtail].addr = root_addr;
+    q[qtail].depth = 0;
+    q[qtail].hops[0] = root_addr;
+    qtail++;
+
+    while (qhead < qtail) {
+        retail_bfs_node_t cur = q[qhead++];
+        size_t rlen = node_read_bytes;
+        bool read_ok = false;
+        while (rlen >= 0x70u) {
+            out->vm_read_calls++;
+            if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+                read_ok = true;
+                break;
+            }
+            out->vm_read_failures++;
+            rlen /= 2u;
+        }
+        if (!read_ok) {
+            if (cur.depth == 0) out->capture_gap = true;
+            continue;
+        }
+        out->nodes_visited++;
+        out->bytes_read += (uint64_t)rlen;
+
+        for (size_t off = 0; off + 0x70u <= rlen; off += 4u) {
+            uint64_t vaddr = 0, daddr = 0;
+            uint32_t cval = 0;
+            if (verify_retail_desc_with_reader(read_fn, read_ctx, buf, rlen, cur.addr, off,
+                                               &vaddr, &daddr, &cval, out)) {
+                cnwow_retail_bfs_hit_t hit;
+                memset(&hit, 0, sizeof(hit));
+                hit.val_addr = vaddr;
+                hit.desc_addr = daddr;
+                hit.cur_val = cval;
+                hit.depth = cur.depth;
+                memcpy(hit.hops, cur.hops, sizeof(hit.hops));
+                memcpy(hit.hop_offs, cur.hop_offs, sizeof(hit.hop_offs));
+                hit.hop_offs[cur.depth < 4 ? cur.depth : 3] = (uint32_t)off;
+                record_bfs_hit(out, &hit);
+            }
+        }
+
+        if (cur.depth >= max_depth) continue;
+        for (size_t off = 0; off + 8u <= rlen; off += 8u) {
+            uint64_t ptr = 0;
+            memcpy(&ptr, buf + off, 8u);
+            if (!cnwow_int_is_valid_user_ptr(ptr)) continue;
+            bool dup = false;
+            for (int v = 0; v < nvis; v++) {
+                if (visited[v] == ptr) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (nvis >= max_nodes) {
+                out->node_budget_truncated = true;
+                continue;
+            }
+            visited[nvis++] = ptr;
+            retail_bfs_node_t nxt = cur;
+            nxt.addr = ptr;
+            nxt.depth = cur.depth + 1;
+            if (nxt.depth < 4) {
+                nxt.hops[nxt.depth] = ptr;
+                nxt.hop_offs[cur.depth] = (uint32_t)off;
+            }
+            q[qtail++] = nxt;
+        }
+    }
+
+    free(q);
+    free(visited);
+    free(buf);
+    uint64_t t1 = retail_monotonic_us();
+    out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+}
+
+bool cnwow_retail_bfs_scan_task(
+    mach_port_t task,
+    uint64_t base,
+    uint64_t locale_db_rva,
+    int max_depth,
+    int max_nodes,
+    cnwow_retail_bfs_result_t *out
+) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (task == MACH_PORT_NULL || base == 0 || locale_db_rva == 0 || UINT64_MAX - base < locale_db_rva) {
+        out->capture_gap = true;
+        return false;
+    }
+    cnwow_retail_bfs_walk_with_reader(
+        retail_task_read_adapter, &task, base + locale_db_rva,
+        max_depth, max_nodes, 1024u, out);
+    return !out->capture_gap;
 }

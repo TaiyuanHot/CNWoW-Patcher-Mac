@@ -291,6 +291,20 @@ static __attribute__((noinline)) void setup_desc_array(
     write_u64(d + 0x58, 8); write_u64(d + 0x60, p2); write_u64(d + 0x68, 6);
 }
 
+typedef struct {
+    uint64_t base_va;
+    uint8_t *mem;
+    size_t size;
+} bfs_arena_t;
+
+static bool bfs_arena_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const bfs_arena_t *a = (const bfs_arena_t *)ctx;
+    if (!a || !a->mem || !buf || len == 0 || UINT64_MAX - addr < len) return false;
+    if (addr < a->base_va || addr - a->base_va > a->size || len > a->size - (addr - a->base_va)) return false;
+    memcpy(buf, a->mem + (addr - a->base_va), len);
+    return true;
+}
+
 /* Simulated WoW __DATA globals for Phase 1 + Phase 2 live mach_vm_remap pin & CVar guard tests */
 typedef struct {
     uint8_t pad0[0x10];
@@ -1235,6 +1249,84 @@ int main(int argc, char **argv) {
         munmap(r_b2, SEP_SZ);
         munmap(r_b3, SEP_SZ);
         munmap(r_desc, SEP_SZ);
+    }
+
+    /* ---- Test 4h: Retail g_LocaleDB Strictly Read-Only Bounded BFS (R13 overflow/truncation/conflict/gap) ---- */
+    {
+        const size_t ARENA_SZ = 256 * 1024;
+        uint8_t *arena_mem = (uint8_t *)calloc(1, ARENA_SZ);
+        if (!arena_mem) {
+            printf("  FAIL Test 4h OOM\n");
+            fails++;
+        } else {
+            bfs_arena_t arena = { 0x7C40000000ULL, arena_mem, ARENA_SZ };
+            uint64_t root_va = arena.base_va + 0x1000ULL;
+            uint64_t holder_va = arena.base_va + 0x2000ULL;
+            uint64_t b1_va = arena.base_va + 0x4000ULL;
+            uint64_t b2_va = arena.base_va + 0x4100ULL;
+            uint64_t b3_va = arena.base_va + 0x4200ULL;
+
+            setup_b1_table(arena_mem + 0x4000, 3, 6);
+            setup_b2_table(arena_mem + 0x4100, true);
+            setup_b3_table(arena_mem + 0x4200);
+            /* Real Retail shape: g_LocaleDB (+0x58) -> holder (+0x98) -> 3x0x28 descriptor */
+            write_u64(arena_mem + 0x1000 + 0x58, holder_va);
+            setup_desc_array(arena_mem + 0x2000 + 0x98, b1_va, b2_va, b3_va, 0);
+
+            cnwow_retail_bfs_result_t r1;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 64, 1024, &r1);
+            bool ok_1 = (r1.count == 1 &&
+                         r1.items[0].val_addr == b1_va + 3ULL * 8ULL + 4ULL &&
+                         r1.items[0].desc_addr == holder_va + 0x98ULL &&
+                         r1.items[0].cur_val == 6u &&
+                         r1.items[0].depth == 1 &&
+                         r1.items[0].hop_offs[0] == 0x58u &&
+                         r1.items[0].hop_offs[1] == 0x98u &&
+                         !r1.capacity_overflow && !r1.node_budget_truncated &&
+                         !r1.capture_gap && !r1.same_addr_conflict &&
+                         read_u32(arena_mem + 0x4000 + 28) == 6u); /* strictly read-only! */
+
+            /* Node budget truncation: max_nodes=1 stops before visiting child holder_va */
+            cnwow_retail_bfs_result_t r_trunc;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 1, 1024, &r_trunc);
+            bool ok_trunc = (r_trunc.count == 0 && r_trunc.node_budget_truncated && !r_trunc.capture_gap);
+
+            /* Root unreadable -> capture_gap = true */
+            cnwow_retail_bfs_result_t r_gap;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, arena.base_va + ARENA_SZ + 0x1000ULL, 1, 64, 1024, &r_gap);
+            bool ok_gap = (r_gap.count == 0 && r_gap.capture_gap);
+
+            /* Same-address content conflict: two descriptors referencing same B1 val_addr */
+            setup_desc_array(arena_mem + 0x2000 + 0x120, b1_va, b2_va, b3_va, 0);
+            cnwow_retail_bfs_result_t r_conf;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 64, 1024, &r_conf);
+            bool ok_conf = (r_conf.count == 1 && r_conf.same_addr_conflict);
+
+            /* R13: 65 distinct valid hits -> count == 64 AND capacity_overflow == true! */
+            memset(arena_mem, 0, ARENA_SZ);
+            setup_b2_table(arena_mem + 0x4100, true);
+            setup_b3_table(arena_mem + 0x4200);
+            for (int k = 0; k < 65; k++) {
+                uint64_t node_va = arena.base_va + 0x10000ULL + (uint64_t)k * 0x200ULL;
+                uint64_t kb1_va  = arena.base_va + 0x30000ULL + (uint64_t)k * 0x80ULL;
+                setup_b1_table(arena_mem + 0x30000 + (size_t)k * 0x80u, 2, 6);
+                setup_desc_array(arena_mem + 0x10000 + (size_t)k * 0x200u, kb1_va, b2_va, b3_va, 0);
+                write_u64(arena_mem + 0x1000 + (size_t)k * 8u, node_va);
+            }
+            cnwow_retail_bfs_result_t r_ovf;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 128, 1024, &r_ovf);
+            bool ok_ovf = (r_ovf.count == CNWOW_RETAIL_BFS_MAX_HITS && r_ovf.capacity_overflow &&
+                           !r_ovf.node_budget_truncated && !r_ovf.capture_gap);
+
+            printf("[Test 4h RetailBFS]    hit=%d trunc=%d gap=%d conf=%d ovf65=%d(cnt=%d)\n",
+                   ok_1 ? 1 : 0, ok_trunc ? 1 : 0, ok_gap ? 1 : 0, ok_conf ? 1 : 0,
+                   ok_ovf ? 1 : 0, r_ovf.count);
+            if (!ok_1 || !ok_trunc || !ok_gap || !ok_conf || !ok_ovf) {
+                printf("  FAIL Test 4h Retail bounded BFS!\n");
+                fails++;
+            }
+            free(arena_mem);
+        }
     }
 
     /* ---- Test 5: Live Phase 1 (startup) + Phase 2 (login re-registration guard) via mach_vm_remap ---- */
