@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-3.0.0-alpha.1}"
-APP_BUILD="${APP_BUILD:-3001}"
+APP_VER="${APP_VER:-3.0.0-alpha.1.1}"
+APP_BUILD="${APP_BUILD:-3002}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(
@@ -161,12 +161,15 @@ APP_PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Con
 HLP_PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$BUILD/helper-Info.plist")"
 GUI_APP_VER="$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
 GUI_HLP_VER="$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+GUI_HLP_BUILD="$(sed -n 's/^let kExpectedHelperBuild[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/app/StatusFormatter.swift")"
 C_HLP_VER="$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/helper/cnwow_helper.c")"
+C_HLP_BUILD="$(sed -n 's/^#define HELPER_BUILD[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/helper/cnwow_helper.c")"
 if [ -z "$APP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$HLP_PLIST_VER" ] || \
    [ "$APP_PLIST_VER" != "$GUI_APP_VER" ] || [ "$APP_PLIST_VER" != "$GUI_HLP_VER" ] || \
    [ "$APP_PLIST_VER" != "$C_HLP_VER" ] || \
-   [ -z "$APP_PLIST_BUILD" ] || [ "$APP_PLIST_BUILD" != "$HLP_PLIST_BUILD" ]; then
-    echo "ERROR: version/build mismatch: app_plist=${APP_PLIST_VER}(${APP_PLIST_BUILD}) helper_plist=${HLP_PLIST_VER}(${HLP_PLIST_BUILD}) gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER} c_helper=${C_HLP_VER}" >&2
+   [ -z "$APP_PLIST_BUILD" ] || [ "$APP_PLIST_BUILD" != "$HLP_PLIST_BUILD" ] || \
+   [ "$APP_PLIST_BUILD" != "$GUI_HLP_BUILD" ] || [ "$APP_PLIST_BUILD" != "$C_HLP_BUILD" ]; then
+    echo "ERROR: version/build mismatch: app_plist=${APP_PLIST_VER}(${APP_PLIST_BUILD}) helper_plist=${HLP_PLIST_VER}(${HLP_PLIST_BUILD}) gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER}(${GUI_HLP_BUILD}) c_helper=${C_HLP_VER}(${C_HLP_BUILD})" >&2
     exit 1
 fi
 echo "  [OK] versions aligned=${APP_PLIST_VER} (build=${APP_PLIST_BUILD})"

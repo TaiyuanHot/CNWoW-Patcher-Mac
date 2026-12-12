@@ -1,8 +1,9 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v3.0.0-alpha.1"
-let kExpectedHelperVer    = "3.0.0-alpha.1"
+let kAppVersion           = "v3.0.0-alpha.1.1"
+let kExpectedHelperVer    = "3.0.0-alpha.1.1"
+let kExpectedHelperBuild  = 3002
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -167,6 +168,7 @@ struct HelperState: Equatable {
     var phase: ConnectionPhase = .disconnected
     var daemonMode = false
     var helperVersion = ""
+    var helperBuild: Int? = nil // R27: optional build number advertised in READY (e.g. build=3002)
     var sipStatus: SIPDebugStatus = .unknown
     var bnetRunning = false
     var gameRunning = false
@@ -187,6 +189,8 @@ struct HelperState: Equatable {
     var serverAdvertisedInstV1 = false
     var negotiatedProto = 1
     var hasInstanceSnapshots = false
+    var hasReceivedLegacyState = false
+    var hasCompletedInitialScan = true // Default true for synthetic states; set false on READY until first valid scan/STATE (R18 C22 / R26)
     var serverEpoch: UInt64 = 0
     var snapshotSeq: UInt64 = 0
     var workerTickSeq: UInt64 = 0
@@ -217,21 +221,49 @@ struct HelperState: Equatable {
 
     var isConnected: Bool { phase == .ready }
 
-    /// Controls (toggle / WAKE) are disabled while negotiating v2 or incompatible (§4).
+    /// Business state is verified ready for post-install handoff (R26 C29):
+    /// v2 requires negotiated snapshots + completed first valid scan; v1 requires a validated legacy STATE.
+    var isBusinessReadyForVerify: Bool {
+        guard phase == .ready && !protocolIncompatible && !isStateStale else { return false }
+        switch negotiationState {
+        case .v2Ready:
+            return hasInstanceSnapshots && hasCompletedInitialScan
+        case .v1Settled:
+            return hasReceivedLegacyState
+        case .unnegotiated, .negotiatingV2, .incompatible:
+            return false
+        }
+    }
+
+    /// Controls (toggle / WAKE) are disabled while negotiating v2, incompatible, unknown version (§4), or before first scan (R18 C22).
     var isControlsEnabled: Bool {
-        phase == .ready && negotiationState != .negotiatingV2 && negotiationState != .incompatible
+        guard phase == .ready else { return false }
+        if negotiationState == .negotiatingV2 || negotiationState == .incompatible { return false }
+        if daemonVersionRelation == .unknown { return false }
+        if negotiationState == .v2Ready && !hasCompletedInitialScan { return false }
+        return true
     }
 
     var daemonVersionRelation: DaemonVersionRelation {
         guard phase == .ready else { return .unknown }
         guard daemonMode else { return .legacyOnDemand }
-        if helperVersion == kExpectedHelperVer { return .exact }
+        if helperVersion == kExpectedHelperVer {
+            if let b = helperBuild {
+                if b < kExpectedHelperBuild { return .older }
+                if b > kExpectedHelperBuild { return .newer }
+            }
+            return .exact
+        }
         guard let actual = SemVer.parse(helperVersion),
               let expected = SemVer.parse(kExpectedHelperVer) else {
             return .unknown
         }
         if actual < expected { return .older }
         if actual > expected { return .newer }
+        if let b = helperBuild {
+            if b < kExpectedHelperBuild { return .older }
+            if b > kExpectedHelperBuild { return .newer }
+        }
         return .exact
     }
 

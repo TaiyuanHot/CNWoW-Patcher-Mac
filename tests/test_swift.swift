@@ -1019,12 +1019,16 @@ func testTransactionalUpgradeAndRollback() {
             check(plan.shouldVerifyHandshake && sess.pendingDaemonVerify, "Case 7i caller enters handshake verification")
             check(sess.pendingOpenBattleNet, "Case 7i caller MUST NOT cancel pending Battle.net launch")
 
-            // Matching version READY verifies handshake & proceeds to open Battle.net
+            // Matching version READY + verified v2 state verifies handshake & proceeds to open Battle.net (R26)
             var readyMatch = HelperState()
             readyMatch.phase = .ready
             readyMatch.daemonMode = true
             readyMatch.helperVersion = kExpectedHelperVer
+            readyMatch.helperBuild = kExpectedHelperBuild
             readyMatch.sipOK = true
+            readyMatch.negotiationState = .v2Ready
+            readyMatch.hasInstanceSnapshots = true
+            readyMatch.hasCompletedInitialScan = true
             let rpOk = sess.applyReadyState(readyMatch)
             check(!sess.pendingDaemonVerify && !sess.pendingOpenBattleNet, "Case 7i caller clears pending flags on READY")
             check(rpOk.shouldOpenBattleNet, "Case 7i caller opens Battle.net after version handshake succeeds")
@@ -1315,9 +1319,10 @@ func testTransactionalUpgradeAndRollback() {
             check(sess7p.pendingDaemonVerify && sess7p.pendingOpenBattleNet && sess7p.daemonVerifyGen == plan7p.verifyGen,
                   "Case 7p rejected clicks MUST NOT clobber pendingDaemonVerify or pendingOpenBattleNet")
 
-            // Path A: Matching READY completes verify, triggers Battle.net & unlocks controls to .uninstall
+            // Path A: Matching READY + first trusted state completes verify, triggers Battle.net & unlocks controls to .uninstall (R26)
             var readyOk = HelperState(); readyOk.phase = .ready; readyOk.daemonMode = true
-            readyOk.helperVersion = kExpectedHelperVer; readyOk.sipOK = true
+            readyOk.helperVersion = kExpectedHelperVer; readyOk.helperBuild = kExpectedHelperBuild; readyOk.sipOK = true
+            readyOk.negotiationState = .v2Ready; readyOk.hasInstanceSnapshots = true; readyOk.hasCompletedInitialScan = true
             let rpA = sess7p.applyReadyState(readyOk)
             check(!sess7p.isMaintenanceBusy && rpA.shouldOpenBattleNet, "Case 7p Path A READY unlocks & opens Battle.net")
             let ctlA = sess7p.controlsState(installed: true)
@@ -3369,15 +3374,15 @@ func testHelperClientSecurityAndEofFraming() {
             check(hostBnet1.client.connect(path: toSock, requireRootPeer: false), "R6 #8-1 post-deploy connect")
             let pNew1 = accept(tsrv, nil, nil)
             check(pNew1 >= 0, "R6 #8-1 accept new peer")
-            let newMsgExpected = "READY\tpid=202\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\n"
+            let newMsgExpected = "READY\tpid=202\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\nSTATE\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tenabled=1\n"
             _ = newMsgExpected.withCString { Darwin.send(pNew1, $0, strlen($0), 0) }
             let dlNew1 = Date().addingTimeInterval(1.0)
-            while hostBnet1.readyCallbackCount <= readyBeforeNew1 && Date() < dlNew1 {
+            while hostBnet1.bnetOpenCount < 1 && Date() < dlNew1 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            check(hostBnet1.readyCallbackCount == readyBeforeNew1 + 1 &&
+            check(hostBnet1.readyCallbackCount >= readyBeforeNew1 + 2 &&
                   hostBnet1.bnetOpenCount == 1 && !hostBnet1.daemonSession.pendingOpenBattleNet,
-                  "R6 #8-1 Battle.net opened exactly once on post-deploy READY main callback (count=\(hostBnet1.bnetOpenCount))")
+                  "R6 #8-1 Battle.net opened exactly once after post-deploy READY+STATE main callback (count=\(hostBnet1.bnetOpenCount))")
             close(pNew1)
             hostBnet1.client.disconnect()
 
@@ -3390,11 +3395,11 @@ func testHelperClientSecurityAndEofFraming() {
 
             _ = newMsgExpected.withCString { Darwin.send(pOld2, $0, strlen($0), 0) }
             let dlOld2 = Date().addingTimeInterval(1.0)
-            while hostBnet2.readyCallbackCount < 1 && Date() < dlOld2 {
+            while hostBnet2.readyCallbackCount < 2 && Date() < dlOld2 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            check(hostBnet2.readyCallbackCount == 1 && hostBnet2.bnetOpenCount == 0 && hostBnet2.daemonSession.pendingOpenBattleNet,
-                  "R6 #8-2 pre-completion same-version READY MUST NOT prematurely open Battle.net!")
+            check(hostBnet2.readyCallbackCount >= 2 && hostBnet2.bnetOpenCount == 0 && hostBnet2.daemonSession.pendingOpenBattleNet,
+                  "R6 #8-2 pre-completion same-version READY+STATE MUST NOT prematurely open Battle.net!")
 
             // Install finishes: unconditionally disconnect & advance generation (mirroring AppDelegate.installOrUpdateDaemon)
             let planBnet2 = hostBnet2.daemonSession.applyInstallCompletion(ok: true, stderr: "")
@@ -3409,12 +3414,12 @@ func testHelperClientSecurityAndEofFraming() {
             check(pNew2 >= 0, "R6 #8-2 accept post-deploy peer")
             _ = newMsgExpected.withCString { Darwin.send(pNew2, $0, strlen($0), 0) }
             let dlNew2 = Date().addingTimeInterval(1.0)
-            while hostBnet2.readyCallbackCount <= readyBeforeNew2 && Date() < dlNew2 {
+            while hostBnet2.bnetOpenCount < 1 && Date() < dlNew2 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.01))
             }
-            check(hostBnet2.readyCallbackCount == readyBeforeNew2 + 1 &&
+            check(hostBnet2.readyCallbackCount >= readyBeforeNew2 + 2 &&
                   hostBnet2.bnetOpenCount == 1 && !hostBnet2.daemonSession.pendingOpenBattleNet,
-                  "R6 #8-2 Battle.net opened once ONLY on final post-deploy READY main callback (count=\(hostBnet2.bnetOpenCount))")
+                  "R6 #8-2 Battle.net opened once ONLY on final post-deploy READY+STATE main callback (count=\(hostBnet2.bnetOpenCount))")
 
             // Any subsequent READY on later reconnect MUST NOT re-open Battle.net
             var stAgain = HelperState(); stAgain.phase = .ready; stAgain.daemonMode = true; stAgain.helperVersion = kExpectedHelperVer; stAgain.sipOK = true
@@ -3447,7 +3452,7 @@ func testHelperClientSecurityAndEofFraming() {
                 check(!probeClient.isSocketOpen && probeReady == 0,
                       "R6 #3 barrier-probe confirmed EOF closed fd while READY is still queued on main queue")
                 RunLoop.main.run(until: Date().addingTimeInterval(0.05))
-                check(probeReady == 1, "R6 #3 barrier-probe confirmed queued READY executes if generation is not invalidated")
+                check(probeReady >= 1, "R6 #3 barrier-probe confirmed queued READY+STATE executes if generation is not invalidated")
                 probeClient.disconnect()
             }
 
@@ -3495,14 +3500,14 @@ func testHelperClientSecurityAndEofFraming() {
                 check(pNewRace >= 0, "R6 #3(\(caseLabel)) accept post-deploy peer")
                 _ = newMsgExpected.withCString { Darwin.send(pNewRace, $0, strlen($0), 0) }
                 let dlNewRace = Date().addingTimeInterval(1.0)
-                while hostRace.readyCallbackCount < 1 && Date() < dlNewRace {
+                while hostRace.bnetOpenCount < 1 && Date() < dlNewRace {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.01))
                 }
-                check(hostRace.readyCallbackCount == 1 &&
+                check(hostRace.readyCallbackCount >= 2 &&
                       !hostRace.daemonSession.pendingDaemonVerify &&
                       hostRace.bnetOpenCount == 1 &&
                       !hostRace.daemonSession.pendingOpenBattleNet,
-                      "R6 #3(\(caseLabel)) fresh post-deploy READY verified & opened Battle.net once (count=\(hostRace.bnetOpenCount))")
+                      "R6 #3(\(caseLabel)) fresh post-deploy READY+STATE verified & opened Battle.net once (count=\(hostRace.bnetOpenCount))")
                 close(pNewRace)
                 hostRace.client.disconnect()
             }
@@ -3980,16 +3985,18 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         check(linesAfter.count == 1 && linesAfter[0].contains("无限服 #2"),
               "R21 survivor window MUST retain stable #2 ordinal: \(linesAfter)")
 
-        // §4: Unparseable unknown daemon version MUST NOT be flagged as outdated / suggest updating to alpha.1!
+        // §4 (C30): Unparseable unknown daemon version enters strict read-only protection (no update, no uninstall, no toggle)!
         var stUnkVer = HelperState()
         _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=unknown-custom-build\tenabled=1", into: &stUnkVer)
-        check(stUnkVer.daemonVersionRelation == .unknown && stUnkVer.isDaemonVersionUnknown && !stUnkVer.isDaemonOutdated,
-              "§4 unparseable version MUST NOT be marked outdated")
+        check(stUnkVer.daemonVersionRelation == .unknown && stUnkVer.isDaemonVersionUnknown && !stUnkVer.isDaemonOutdated && !stUnkVer.isControlsEnabled,
+              "§4 unparseable version MUST be strict read-only (not outdated, controls disabled)")
         var sessUnkVer = DaemonLifecycleSession()
         _ = sessUnkVer.applyReadyState(stUnkVer)
         let ctlUnkVer = sessUnkVer.controlsState(installed: true)
-        check(!ctlUnkVer.buttonEnabled && !ctlUnkVer.menuDaemonTitle.contains("更新后台服务") && ctlUnkVer.menuDaemonTitle.contains("核对版本"),
-              "§4 unknown version disables update and asks to verify version: \(ctlUnkVer.menuDaemonTitle)")
+        check(!ctlUnkVer.buttonEnabled && !ctlUnkVer.menuDaemonTitle.contains("更新后台服务") &&
+              ctlUnkVer.menuDaemonTitle.contains("核对版本") &&
+              ctlUnkVer.menuUninstallHidden && !ctlUnkVer.menuUninstallEnabled,
+              "§4 unknown version disables update AND hides independent uninstall: \(ctlUnkVer)")
     }
 
     // --- 6. Live Unix socket E2E: exact accept() READY+STATE(rpatch=6) -> HELLO -> SNAP(rpatch=6), zero .active flash, half-SNAP EOF + trailing LOG, silent stale ---
@@ -4206,6 +4213,158 @@ func testControlCenterViewModel() {
     print("  [OK] Scheme C ControlCenterViewModel card mapping passed")
 }
 
+func testR25R26R27LifecycleAndBuildIdentity() {
+    let t0 = Date(timeIntervalSince1970: 1_700_100_000)
+
+    // R25 (C28): Disconnect at all 4 handshake/negotiation breakpoints MUST clear .negotiatingV2 and unlock recovery (.reinstall + uninstall)
+    for stage in ["pre_ready", "mid_negotiatingV2", "mid_half_frame", "post_first_snapshot"] {
+        var proto = HelperProtocolSession()
+        var daemon = DaemonLifecycleSession()
+        proto.resetForHandshake()
+        if stage != "pre_ready" {
+            let r1 = proto.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=91\tcaps=inst_v1", now: t0, monoNow: 100)
+            if case .state(let st) = r1.event { _ = daemon.applyReadyState(st) }
+        }
+        if stage == "mid_half_frame" || stage == "post_first_snapshot" {
+            _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=91\tcaps=inst_v1", now: t0, monoNow: 100.1)
+            _ = proto.ingestLine("SNAP_BEGIN\tepoch=91\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 100.2)
+        }
+        if stage == "post_first_snapshot" {
+            let rEnd = proto.ingestLine("SNAP_END\tepoch=91\tseq=1\tcount=0", now: t0, monoNow: 100.2)
+            if case .state(let st) = rEnd.event { _ = daemon.applyReadyState(st) }
+        }
+
+        // Peer disconnects + 4 reconnect attempts fail
+        proto.resetForDisconnect()
+        daemon.handleDisconnect()
+        for _ in 0..<4 { daemon.handleReconnectAttemptFailed() }
+
+        let ctl = daemon.controlsState(installed: true)
+        check(proto.state.phase == .disconnected && proto.state.negotiationState == .unnegotiated && !proto.hasPendingSnapshot,
+              "R25(\(stage)) protocol session cleared cleanly on disconnect")
+        check(ctl.primaryAction == .reinstall && ctl.buttonEnabled && !ctl.menuUninstallHidden && ctl.menuUninstallEnabled,
+              "R25(\(stage)) disconnected recovery MUST be enabled (.reinstall + uninstall), got \(ctl)")
+        check(!daemon.latestState.isControlsEnabled, "R25(\(stage)) normal anti-censorship toggle stays disabled while disconnected")
+
+        // Subsequent clean reconnect restores .uninstall without auto-reinstall
+        proto.resetForHandshake()
+        let r2 = proto.ingestLine("READY\tpid=2\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=91\tcaps=inst_v1", now: t0.addingTimeInterval(5), monoNow: 105)
+        if case .state(let st) = r2.event { _ = daemon.applyReadyState(st) }
+        _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=91\tcaps=inst_v1", now: t0.addingTimeInterval(5), monoNow: 105.1)
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=91\tseq=2\tcount=0\tcap_trunc=0\twseq=2\twage_ms=3\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(5), monoNow: 105.2)
+        let r2End = proto.ingestLine("SNAP_END\tepoch=91\tseq=2\tcount=0", now: t0.addingTimeInterval(5), monoNow: 105.2)
+        if case .state(let st) = r2End.event { _ = daemon.applyReadyState(st) }
+        let ctlRec = daemon.controlsState(installed: true)
+        check(ctlRec.primaryAction == .uninstall && ctlRec.buttonEnabled && daemon.latestState.isControlsEnabled,
+              "R25(\(stage)) subsequent clean reconnect restores .uninstall & controls")
+    }
+
+    // R26 (C29): Post-install auto-open Battle.net MUST NOT trigger on bare READY or wseq=0; fires ONCE on first trusted snapshot, 0 times on incompatible/timeout/wrong-build
+    do {
+        var proto = HelperProtocolSession()
+        var daemon = DaemonLifecycleSession()
+        check(daemon.beginInstall(openBattleNetOnReady: true), "R26 beginInstall")
+        let installPlan = daemon.applyInstallCompletion(ok: true, stderr: "")
+        check(installPlan.shouldVerifyHandshake && daemon.pendingDaemonVerify, "R26 armed verify")
+
+        var verifyLogs = 0
+        var openCount = 0
+        var wakeCount = 0
+
+        // 1. Bare READY (still .negotiatingV2) -> MUST NOT complete verify or open Battle.net!
+        proto.resetForHandshake()
+        let rReady = proto.ingestLine("READY\tpid=10\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=101\tcaps=inst_v1", now: t0, monoNow: 200)
+        if case .state(let st) = rReady.event {
+            let p = daemon.applyReadyState(st)
+            verifyLogs += p.logs.filter { $0.contains("握手校验通过") }.count
+            if p.shouldOpenBattleNet { openCount += 1; if st.isControlsEnabled { wakeCount += 1 } }
+        }
+        check(daemon.pendingDaemonVerify && verifyLogs == 0 && openCount == 0 && wakeCount == 0,
+              "R26 bare READY MUST wait for negotiated first trusted snapshot")
+
+        // 2. HELLO_OK + wseq=0 initial scan pending -> STILL waits!
+        _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=101\tcaps=inst_v1", now: t0, monoNow: 200.1)
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=101\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 200.2)
+        let rInit = proto.ingestLine("SNAP_END\tepoch=101\tseq=1\tcount=0", now: t0, monoNow: 200.2)
+        if case .state(let st) = rInit.event {
+            let p = daemon.applyReadyState(st)
+            verifyLogs += p.logs.filter { $0.contains("握手校验通过") }.count
+            if p.shouldOpenBattleNet { openCount += 1; if st.isControlsEnabled { wakeCount += 1 } }
+        }
+        check(daemon.pendingDaemonVerify && verifyLogs == 0 && openCount == 0,
+              "R26 wseq=0 pre-first-scan snapshot MUST NOT prematurely verify or launch Battle.net")
+
+        // 3. First valid wseq=1 snapshot -> completes ONCE with isControlsEnabled==true (WAKE + launch both 1)
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=101\tseq=2\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 201)
+        let rValid = proto.ingestLine("SNAP_END\tepoch=101\tseq=2\tcount=0", now: t0.addingTimeInterval(1), monoNow: 201)
+        if case .state(let st) = rValid.event {
+            let p = daemon.applyReadyState(st)
+            verifyLogs += p.logs.filter { $0.contains("握手校验通过") }.count
+            if p.shouldOpenBattleNet { openCount += 1; if st.isControlsEnabled { wakeCount += 1 } }
+        }
+        check(!daemon.pendingDaemonVerify && verifyLogs == 1 && openCount == 1 && wakeCount == 1,
+              "R26 first trusted snapshot completes verify, WAKE & Battle.net launch exactly once")
+
+        // 4. Subsequent snapshot MUST NOT re-trigger
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=101\tseq=3\tcount=0\tcap_trunc=0\twseq=2\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(2), monoNow: 202)
+        let rNext = proto.ingestLine("SNAP_END\tepoch=101\tseq=3\tcount=0", now: t0.addingTimeInterval(2), monoNow: 202)
+        if case .state(let st) = rNext.event {
+            let p = daemon.applyReadyState(st)
+            check(!p.shouldOpenBattleNet && p.logs.isEmpty, "R26 second snapshot does not re-trigger")
+        }
+
+        // 5. Failure control: READY followed by HELLO_ERR (incompatible) -> 0 verify, 0 launch, clears pendingDaemonVerify
+        var protoErr = HelperProtocolSession()
+        var daemonErr = DaemonLifecycleSession()
+        _ = daemonErr.beginInstall(openBattleNetOnReady: true)
+        _ = daemonErr.applyInstallCompletion(ok: true, stderr: "")
+        protoErr.resetForHandshake()
+        if case .state(let stR) = protoErr.ingestLine("READY\tpid=11\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=3\tepoch=102\tcaps=inst_v2", now: t0, monoNow: 210).event {
+            let pR = daemonErr.applyReadyState(stR)
+            check(daemonErr.pendingDaemonVerify && !pR.shouldOpenBattleNet, "R26 incompatible control waits on READY")
+        }
+        if case .state(let stE) = protoErr.ingestLine("HELLO_ERR\tmin_proto=3\tmax_proto=3", now: t0, monoNow: 210.1).event {
+            let pE = daemonErr.applyReadyState(stE)
+            check(!daemonErr.pendingDaemonVerify && !pE.shouldOpenBattleNet && pE.logs.contains(where: { $0.contains("协议不兼容") }),
+                  "R26 HELLO_ERR terminates verification cleanly with 0 Battle.net launches")
+        } else {
+            check(false, "R26 expected incompatible state event from HELLO_ERR")
+        }
+    }
+
+    // R27 (C38): Distinguish old alpha.1 (3.0.0-alpha.1 / build 3001) vs revised alpha.1.1 (3.0.0-alpha.1.1 / build 3002)
+    do {
+        check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
+              SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
+              SemVer.parse("3.0.0-alpha.1.1")! < SemVer.parse("3.0.0-alpha.2")! &&
+              SemVer.parse("3.0.0-alpha.2")! < SemVer.parse("3.0.0")!,
+              "R27 SemVer multi-token prerelease precedence")
+
+        var stOldAlpha = HelperState()
+        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=3.0.0-alpha.1\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
+        check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
+              "R27 old 3.0.0-alpha.1 daemon MUST be flagged outdated by 3.0.0-alpha.1.1 UI")
+        var dOld = DaemonLifecycleSession(); _ = dOld.applyReadyState(stOldAlpha)
+        check(dOld.controlsState(installed: true).primaryAction == .update, "R27 old alpha.1 offers .update")
+
+        // Same SemVer with older/exact/newer build numbers
+        var stOldBuild = HelperState()
+        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild - 1)\tenabled=1", into: &stOldBuild)
+        check(stOldBuild.daemonVersionRelation == .older && stOldBuild.isDaemonOutdated, "R27 lower build detected as .older")
+
+        var stExactBuild = HelperState()
+        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1", into: &stExactBuild)
+        check(stExactBuild.daemonVersionRelation == .exact && !stExactBuild.isDaemonOutdated, "R27 exact build detected as .exact")
+
+        var stNewerBuild = HelperState()
+        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild + 1)\tenabled=1", into: &stNewerBuild)
+        check(stNewerBuild.daemonVersionRelation == .newer && stNewerBuild.isDaemonNewer && !stNewerBuild.isDaemonOutdated,
+              "R27 higher build detected as .newer without downgrade prompt")
+    }
+
+    print("  [OK] R25/R26/R27 (C28, C29, C30, C38) disconnect recovery, post-install gating & build identity passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -4215,6 +4374,7 @@ struct SwiftTestRunner {
         testProtocolV2SnapshotsFreshnessAndR10R11R16()
         testDiagnosticsUpdateCheckerAndExternalDrivePrecheck()
         testControlCenterViewModel()
+        testR25R26R27LifecycleAndBuildIdentity()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()

@@ -88,6 +88,30 @@ struct HelperProtocolSession {
         pendingSnapshot = nil
     }
 
+    /// R25: Clear per-connection negotiation state, pending half-frames, and freshness timers on disconnect.
+    mutating func resetForDisconnect() {
+        pendingSnapshot = nil
+        negotiatedEpoch = 0
+        committedEpoch = 0
+        committedSeq = 0
+        committedPayloadFingerprint = ""
+        lastCommittedWorkerSeq = 0
+        lastFreshMonoSec = nil
+        readyMonoSec = nil
+        missedFreshCycles = 0
+        receivedFreshSinceLastTick = false
+        triedV1Fallback = false
+        resyncRequestedEpoch = 0
+        resyncRequestedSeq = 0
+
+        state.phase = .disconnected
+        state.negotiationState = .unnegotiated
+        state.negotiatedProto = 1
+        state.hasInstanceSnapshots = false
+        state.hasReceivedLegacyState = false
+        state.hasCompletedInitialScan = false
+    }
+
     /// Strict tab-separated `key=value` parser: rejects missing `=`, empty keys, and duplicate keys (§2.2).
     static func parseKeyValueFields(_ tokens: ArraySlice<String>) -> [String: String]? {
         var out: [String: String] = [:]
@@ -216,6 +240,8 @@ struct HelperProtocolSession {
 
             state.phase = .ready
             state.hasInstanceSnapshots = false
+            state.hasReceivedLegacyState = false
+            state.hasCompletedInitialScan = false
             state.negotiatedProto = 1
             state.instances = []
             state.instanceOrdinals = [:]
@@ -224,6 +250,7 @@ struct HelperProtocolSession {
             state.staleReason = ""
             state.lastPeerResponseAt = now
             state.lastValidSnapshotAt = nil
+            state.helperBuild = kv["build"].flatMap(Int.init)
 
             if let v = kv["sip"] { state.sipStatus = HelperClient.parseSIPStatusValue(v) }
             if let v = kv["daemon"] { state.daemonMode = (v == "1") }
@@ -296,6 +323,8 @@ struct HelperProtocolSession {
             guard HelperClient.applyLegacyStateKV(kv, into: &state, requireCoreKeys: true) else {
                 return HelperIngestResult()
             }
+            state.hasReceivedLegacyState = true
+            state.hasCompletedInitialScan = true
             state.lastPeerResponseAt = now
             state.lastValidSnapshotAt = now
             lastFreshMonoSec = mono
@@ -522,6 +551,7 @@ struct HelperProtocolSession {
 
             if isFresh {
                 lastCommittedWorkerSeq = snap.workerTickSeq
+                state.hasCompletedInitialScan = true
                 state.lastValidSnapshotAt = now
                 lastFreshMonoSec = mono
                 state.isStateStale = false
@@ -532,10 +562,14 @@ struct HelperProtocolSession {
                 state.isStateStale = true
                 state.staleReason = "worker_stalled"
             } else if snap.workerTickSeq == 0 {
-                // Watcher hasn't completed its first scan yet: never renew lastValidSnapshotAt (R18 C01)
+                // Watcher hasn't completed its first scan yet: never renew lastValidSnapshotAt (R18 C01/C22)
                 if state.staleReason.isEmpty {
                     state.staleReason = "initial_scan_pending"
                 }
+            } else if snap.workerAgeMs < 0 {
+                // R18 C23: missing or negative worker age MUST NOT yield first success or renew freshness
+                state.isStateStale = true
+                state.staleReason = "invalid_worker_age"
             }
             return HelperIngestResult(event: .state(state), outgoingCommands: [])
 
@@ -855,8 +889,7 @@ final class HelperClient {
             close(fd)
             fd = -1
         }
-        session.discardPendingSnapshot()
-        session.state.phase = .disconnected
+        session.resetForDisconnect()
     }
 
     private func drainBufferLines(flushTrailing: Bool) {
@@ -926,8 +959,7 @@ final class HelperClient {
         readSource = nil
         fd = -1
         src?.cancel()
-        session.discardPendingSnapshot()
-        session.state.phase = .disconnected
+        session.resetForDisconnect()
         let st = session.state
         markDisconnectPending()
         DispatchQueue.main.async { [weak self] in
@@ -1029,6 +1061,7 @@ final class HelperClient {
         if tag == "READY" {
             state.phase = .ready
             state.protocolIncompatible = false
+            state.helperBuild = kv["build"].flatMap(Int.init)
             if let v = kv["sip"] { state.sipStatus = HelperClient.parseSIPStatusValue(v) }
             if let v = kv["daemon"] { state.daemonMode = (v == "1") }
             if let v = kv["ver"] { state.helperVersion = v }
@@ -1042,6 +1075,8 @@ final class HelperClient {
         }
         if tag == "STATE" {
             guard applyLegacyStateKV(kv, into: &state, requireCoreKeys: true) else { return nil }
+            state.hasReceivedLegacyState = true
+            state.hasCompletedInitialScan = true
             state.lastValidSnapshotAt = Date()
             state.isStateStale = false
             return .state(state)

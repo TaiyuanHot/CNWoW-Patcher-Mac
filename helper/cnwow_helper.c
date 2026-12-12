@@ -13,7 +13,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-#define HELPER_VER        "3.0.0-alpha.1"
+#define HELPER_VER        "3.0.0-alpha.1.1"
+#define HELPER_BUILD      3002
 
 volatile sig_atomic_t g_running = 1;
 
@@ -204,8 +205,8 @@ int main(int argc, char **argv) {
                     bool accepted = false;
                     pthread_mutex_lock(&g_lock);
                     snprintf(ready, sizeof(ready),
-                             "READY\tpid=%d\tsip=%d\tdaemon=1\tver=%s\tenabled=%d\tproto=%d\tepoch=%llu\tcaps=inst_v1\n",
-                             (int)getpid(), sip_ipc, HELPER_VER,
+                             "READY\tpid=%d\tsip=%d\tdaemon=1\tver=%s\tbuild=%d\tenabled=%d\tproto=%d\tepoch=%llu\tcaps=inst_v1\n",
+                             (int)getpid(), sip_ipc, HELPER_VER, HELPER_BUILD,
                              g_uncensor_enabled ? 1 : 0,
                              HELPER_PROTO_MAJOR,
                              (unsigned long long)(g_server_epoch ? g_server_epoch : 1ULL));

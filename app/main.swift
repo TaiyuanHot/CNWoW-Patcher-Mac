@@ -517,6 +517,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func applyState(_ st: HelperState) {
+        if st.phase == .disconnected {
+            daemonSession.handleDisconnect()
+            refreshLocalIndicators()
+            return
+        }
         latestState = st
         let canControl = st.isControlsEnabled
         statusMenuEnableItem?.isEnabled = canControl

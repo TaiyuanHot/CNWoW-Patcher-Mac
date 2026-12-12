@@ -246,24 +246,51 @@ struct DaemonLifecycleSession {
         guard st.phase == .ready else {
             return DaemonReadyPlan(logs: [], shouldOpenBattleNet: false)
         }
-        daemonHandshakeTimedOut = false
         var logs: [String] = []
         var openBnet = false
         if pendingDaemonVerify {
+            // R26 C29: Protocol incompatibility terminates verification immediately without launching Battle.net.
+            if st.protocolIncompatible {
+                pendingDaemonVerify = false
+                daemonVerifyGen &+= 1
+                armedBattleNetVerifyGen = nil
+                requestedBattleNetForInstall = false
+                daemonHandshakeTimedOut = false
+                logs.append("[警告] 后台服务协议不兼容，握手校验未通过（已取消自动打开战网）")
+                return DaemonReadyPlan(logs: logs, shouldOpenBattleNet: false)
+            }
+            // R26/R27: Version or build mismatch fails immediately without waiting for snapshots.
+            if !st.daemonMode || st.daemonVersionRelation != .exact {
+                pendingDaemonVerify = false
+                daemonVerifyGen &+= 1
+                armedBattleNetVerifyGen = nil
+                requestedBattleNetForInstall = false
+                daemonHandshakeTimedOut = false
+                let buildSuffix = st.helperBuild.map { " (build \($0))" } ?? ""
+                let actual = st.daemonMode
+                    ? (st.helperVersion.isEmpty ? "未知版本" : "\(st.helperVersion)\(buildSuffix)")
+                    : "旧按需模式"
+                logs.append("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer) build \(kExpectedHelperBuild)，实际 \(actual)），请重试更新")
+                return DaemonReadyPlan(logs: logs, shouldOpenBattleNet: false)
+            }
+            // R26 C29: Bare READY / negotiatingV2 / pre-first-scan MUST wait for first trusted business state!
+            guard st.isBusinessReadyForVerify else {
+                return DaemonReadyPlan(logs: [], shouldOpenBattleNet: false)
+            }
             let verifiedGen = daemonVerifyGen
             pendingDaemonVerify = false
             daemonVerifyGen &+= 1
+            daemonHandshakeTimedOut = false
             let wantOpen = (armedBattleNetVerifyGen == verifiedGen)
             armedBattleNetVerifyGen = nil
-            if st.daemonMode && st.helperVersion == kExpectedHelperVer {
-                logs.append("[系统] 后台服务 v\(st.helperVersion) 握手校验通过并正常运行")
-                if wantOpen && st.sipOK {
-                    openBnet = true
-                }
-            } else {
-                let actual = st.daemonMode ? (st.helperVersion.isEmpty ? "未知版本" : st.helperVersion) : "旧按需模式"
-                logs.append("[警告] 后台服务版本校验未通过（期望 \(kExpectedHelperVer)，实际 \(actual)），请重试更新")
+            requestedBattleNetForInstall = false
+            let buildInfo = st.helperBuild.map { " (build \($0))" } ?? ""
+            logs.append("[系统] 后台服务 v\(st.helperVersion)\(buildInfo) 握手校验通过并正常运行")
+            if wantOpen && st.sipOK {
+                openBnet = true
             }
+        } else if st.isBusinessReadyForVerify || st.protocolIncompatible {
+            daemonHandshakeTimedOut = false
         }
         return DaemonReadyPlan(logs: logs, shouldOpenBattleNet: openBnet)
     }
@@ -323,7 +350,13 @@ struct DaemonLifecycleSession {
     }
 
     mutating func handleDisconnect() {
+        // R25 C28: Reset per-connection negotiation & snapshot flags so maintenance controls never stay stuck in .busy
         latestState.phase = .disconnected
+        latestState.negotiationState = .unnegotiated
+        latestState.negotiatedProto = 1
+        latestState.hasInstanceSnapshots = false
+        latestState.hasReceivedLegacyState = false
+        latestState.hasCompletedInitialScan = false
         if !daemonOpInProgress && !pendingDaemonVerify {
             requestedBattleNetForInstall = false
             armedBattleNetVerifyGen = nil
@@ -331,9 +364,12 @@ struct DaemonLifecycleSession {
     }
 
     mutating func handleReconnectAttemptFailed() {
-        if latestState.phase != .disconnected {
-            latestState.phase = .disconnected
-        }
+        latestState.phase = .disconnected
+        latestState.negotiationState = .unnegotiated
+        latestState.negotiatedProto = 1
+        latestState.hasInstanceSnapshots = false
+        latestState.hasReceivedLegacyState = false
+        latestState.hasCompletedInitialScan = false
         if !daemonOpInProgress && !pendingDaemonVerify {
             requestedBattleNetForInstall = false
             armedBattleNetVerifyGen = nil
@@ -354,7 +390,8 @@ struct DaemonLifecycleSession {
                 menuUninstallEnabled: false
             )
         }
-        if latestState.negotiationState == .negotiatingV2 {
+        // R25 C28: Only mark busy for v2 negotiation while the connection is actually live.
+        if latestState.isConnected && latestState.negotiationState == .negotiatingV2 {
             return DaemonControlsState(
                 primaryAction: .busy,
                 buttonTitle: "状态同步中…",
@@ -377,15 +414,16 @@ struct DaemonLifecycleSession {
             )
         }
         if latestState.isDaemonVersionUnknown {
+            // §4: Unparseable helper version enters strict read-only protection (update, uninstall & controls all disabled).
             let v = latestState.helperVersion.isEmpty ? "未知" : latestState.helperVersion
             return DaemonControlsState(
                 primaryAction: .newerDaemon,
                 buttonTitle: "请核对版本",
                 buttonEnabled: false,
-                menuDaemonTitle: "后台版本无法识别 (\(v))，请核对版本",
+                menuDaemonTitle: "后台版本无法识别 (\(v))，已只读保护（请核对版本）",
                 menuDaemonEnabled: false,
-                menuUninstallHidden: !installed,
-                menuUninstallEnabled: installed
+                menuUninstallHidden: true,
+                menuUninstallEnabled: false
             )
         }
         if latestState.protocolIncompatible && !latestState.isDaemonOutdated {
