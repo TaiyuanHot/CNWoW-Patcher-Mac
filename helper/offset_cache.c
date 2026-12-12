@@ -1114,10 +1114,11 @@ cache_load_status_t load_sidecar_at_ex(
     return st;
 }
 
-bool persist_sidecar_at_ex(
+bool sync_and_persist_sidecar_at_ex(
     const char *dir,
     const char *path,
     uid_t required_uid,
+    cache_read_fn_t read_fn,
     cache_write_fn_t write_fn,
     const sidecar_offset_entry_t *opt_add,
     bool *out_accepted,
@@ -1128,12 +1129,40 @@ bool persist_sidecar_at_ex(
 
     cache_io_acquire();
 
+    /* R22: if initial sidecar load degraded (e.g. EIO), attempt recovery read before any overwrite;
+     * if disk is still unreadable, keep valid opt_add in memory only and refuse to clobber disk! */
+    pthread_mutex_lock(&g_lock);
+    bool was_degraded = g_sidecar_load_degraded;
+    pthread_mutex_unlock(&g_lock);
+
+    sidecar_offset_entry_t rec_staged[MAX_OFFSETS];
+    int nrec = 0;
+    bool disk_still_degraded = false;
+    if (was_degraded) {
+        cache_load_status_t rst = read_sidecar_stage_from_dir(dir, path, required_uid, read_fn, rec_staged, &nrec);
+        if (rst == CACHE_LOAD_FAILED) {
+            disk_still_degraded = true;
+        }
+    }
+
     bool accepted = true;
     bool evicted = false;
     char out_buf[MAX_OFFSETS * 160];
     size_t out_len = 0;
 
     pthread_mutex_lock(&g_lock);
+    if (was_degraded && !disk_still_degraded) {
+        for (int i = 0; i < nrec; i++) {
+            if (is_builtin_sidecar_uuid_locked(rec_staged[i].uuid)) continue;
+            if (!main_has_exact_binding_locked(rec_staged[i].uuid,
+                                               rec_staged[i].bound_uncensor_rva,
+                                               rec_staged[i].bound_cvar_ptr_rva)) {
+                continue;
+            }
+            (void)add_sidecar_offset_locked(&rec_staged[i], NULL);
+        }
+        g_sidecar_load_degraded = false;
+    }
     (void)prune_orphan_sidecar_locked();
     if (opt_add) {
         if (opt_add->schema_ver != SIDECAR_SCHEMA_VER ||
@@ -1143,13 +1172,13 @@ bool persist_sidecar_at_ex(
             accepted = add_sidecar_offset_locked(opt_add, &evicted);
         }
     }
-    if (accepted) {
+    if (accepted && !disk_still_degraded) {
         out_len = format_sidecar_tsv_locked(out_buf, sizeof(out_buf));
     }
     pthread_mutex_unlock(&g_lock);
 
     bool wrote = false;
-    if (accepted && out_len != (size_t)-1) {
+    if (accepted && !disk_still_degraded && out_len != (size_t)-1) {
         wrote = write_fn
             ? write_fn(dir, path, out_buf, out_len, required_uid)
             : atomic_write_file_in_dir(dir, path, out_buf, out_len, required_uid);
@@ -1159,5 +1188,17 @@ bool persist_sidecar_at_ex(
     if (out_accepted) *out_accepted = accepted;
     if (out_evicted) *out_evicted = evicted;
     return wrote;
+}
+
+bool persist_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_write_fn_t write_fn,
+    const sidecar_offset_entry_t *opt_add,
+    bool *out_accepted,
+    bool *out_evicted
+) {
+    return sync_and_persist_sidecar_at_ex(dir, path, required_uid, NULL, write_fn, opt_add, out_accepted, out_evicted);
 }
 

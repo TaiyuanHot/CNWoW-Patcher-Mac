@@ -232,6 +232,15 @@ void revoke_tracked_session_locked(tracked_proc_t *p) {
     if (!p) return;
     p->session_revoked = true;
     p->bin_id_state = BIN_ID_REJECTED;
+    p->pin_ok = false;
+    p->calibrating = false;
+    p->need_restart = false;
+    p->first_effect = FIRST_EFFECT_FAILED;
+    p->last_confirm_epoch_s = 0;
+    p->retail_patched = false;
+    p->retail_confirmed = false;
+    p->retail_coverage = RV_COV_CONFLICT;
+    p->retail_stability = RV_STAB_INVALIDATED;
     p->session_gen++;
 }
 
@@ -437,14 +446,21 @@ void run_uncensor_target_with_ops(
         }
         bin = full_bin;
 
+        uint64_t cal_inst_id = 0;
+        uint64_t cal_gen = 0;
+        bool cal_still_active = false;
         pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_proc_count; i++) {
-            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+            if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us && !g_procs[i].session_revoked) {
                 g_procs[i].bin_id_state = BIN_ID_VERIFIED;
                 g_procs[i].calibrating = true;
+                cal_inst_id = g_procs[i].instance_id;
+                cal_gen = g_procs[i].session_gen;
+                cal_still_active = true;
             }
         }
         pthread_mutex_unlock(&g_lock);
+        if (!cal_still_active) return;
         broadcast_state();
         emit_log("检测到新版本 [%s] (UUID %.8s…)，正在自动校准反和谐偏移…",
                  cnwow_flavor_name(flavor), bin.uuid_str);
@@ -482,14 +498,13 @@ void run_uncensor_target_with_ops(
         if (cal_ok) {
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
-                if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
-                    if (!g_procs[i].session_revoked) {
-                        g_procs[i].calibrating = false;
-                        g_procs[i].need_restart = true;
-                        g_procs[i].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
-                        g_procs[i].first_effect = FIRST_EFFECT_UNKNOWN;
-                        g_procs[i].cal_persisted = cache_saved;
-                    }
+                if (proc_matches_session_locked(&g_procs[i], pid, start_time_us, cal_inst_id, cal_gen) &&
+                    !g_procs[i].session_revoked) {
+                    g_procs[i].calibrating = false;
+                    g_procs[i].need_restart = true;
+                    g_procs[i].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
+                    g_procs[i].first_effect = FIRST_EFFECT_UNKNOWN;
+                    g_procs[i].cal_persisted = cache_saved;
                 }
             }
             pthread_mutex_unlock(&g_lock);
@@ -497,7 +512,7 @@ void run_uncensor_target_with_ops(
             bool wake_retail = false;
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
-                if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+                if (proc_matches_session_locked(&g_procs[i], pid, start_time_us, cal_inst_id, cal_gen)) {
                     if (cal.identity_fail != CNWOW_ID_FAIL_NONE) {
                         apply_identity_fail_locked(&g_procs[i], cal.identity_fail);
                     }

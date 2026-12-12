@@ -491,6 +491,16 @@ cache_load_status_t load_sidecar_at_ex(
     uid_t required_uid,
     cache_read_fn_t read_fn
 );
+bool sync_and_persist_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    const sidecar_offset_entry_t *opt_add,
+    bool *out_accepted,
+    bool *out_evicted
+);
 bool persist_sidecar_at_ex(
     const char *dir,
     const char *path,

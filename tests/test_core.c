@@ -316,9 +316,35 @@ static void test_on_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     ctx->saw_nonzero = rep->saw_nonzero_cnt;
 }
 
+typedef struct {
+    volatile sig_atomic_t *flag;
+    uint32_t delay_ms;
+    _Atomic uint64_t *cancel_ts_ms;
+    _Atomic uint64_t *wait_ready_ts; /* optional: wait until != 0 before sleeping delay_ms */
+    _Atomic uint8_t *wait_byte_zero; /* optional: wait until == 0 before sleeping delay_ms */
+} test5j_cancel_args_t;
+
+static void on_test5j_phase1_done(const cnwow_pin_report_t *rep, void *ctx) {
+    (void)rep;
+    _Atomic uint64_t *ready_ts = (_Atomic uint64_t *)ctx;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t now_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    atomic_store_explicit(ready_ts, now_ms ? now_ms : 1ULL, memory_order_release);
+}
+
 static void *cancel_flag_after_ms_thread(void *arg) {
-    typedef struct { volatile sig_atomic_t *flag; uint32_t delay_ms; _Atomic uint64_t *cancel_ts_ms; } cargs_t;
-    cargs_t *ca = (cargs_t *)arg;
+    test5j_cancel_args_t *ca = (test5j_cancel_args_t *)arg;
+    if (ca->wait_byte_zero) {
+        for (int i = 0; i < 4000 && atomic_load_explicit(ca->wait_byte_zero, memory_order_acquire) != 0; i++) {
+            usleep(1000);
+        }
+    }
+    if (ca->wait_ready_ts) {
+        for (int i = 0; i < 4000 && atomic_load_explicit(ca->wait_ready_ts, memory_order_acquire) == 0; i++) {
+            usleep(1000);
+        }
+    }
     usleep(ca->delay_ms * 1000u);
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1581,16 +1607,16 @@ int main(int argc, char **argv) {
                                ok_cp && ok_cp2, rep.used_remap);
                     }
 
-                    /* 5j (R8): Time-driven Phase 1 & Phase 2 cancellation latency (decoupled from iter counts) */
+                    /* 5j (R8/R23): Time-driven Phase 1 & Phase 2 cancellation latency with strict in-flight proof */
                     {
-                        typedef struct { volatile sig_atomic_t *flag; uint32_t delay_ms; _Atomic uint64_t *cancel_ts_ms; } cargs_t;
                         _Atomic uint64_t cancel_ts = 0;
+                        _Atomic uint64_t p2_ready_ts = 0;
 
-                        /* Subcase 1: Cancel during Phase 1 (8s nominal wait, cancel at 60ms) */
+                        /* Subcase 1: Cancel during Phase 1 AFTER Phase 1 actively remapped & zeroed default byte */
                         atomic_store(&g_fake_default_byte, 1);
                         atomic_store(&g_fake_cvar_slot, 0);
                         running = 1;
-                        cargs_t ca1 = { &running, 60u, &cancel_ts };
+                        test5j_cancel_args_t ca1 = { &running, 40u, &cancel_ts, NULL, &g_fake_default_byte };
                         pthread_t cth1;
                         pthread_create(&cth1, NULL, cancel_flag_after_ms_thread, &ca1);
                         bool ok_c1 = cnwow_pin_uncensor_ex(
@@ -1602,14 +1628,15 @@ int main(int argc, char **argv) {
                         uint64_t done1_ms = (uint64_t)ts1.tv_sec * 1000ULL + (uint64_t)ts1.tv_nsec / 1000000ULL;
                         pthread_join(cth1, NULL);
                         uint64_t c1_ts = atomic_load_explicit(&cancel_ts, memory_order_acquire);
-                        uint64_t lag1_ms = (done1_ms >= c1_ts) ? (done1_ms - c1_ts) : 0ULL;
-                        if (!ok_c1 || rep.elapsed_ms >= 500ULL || lag1_ms > 200ULL) {
-                            printf("  FAIL Test 5j Phase 1 cancel latency (ok=%d elapsed=%llums lag=%llums)!\n",
-                                   ok_c1, (unsigned long long)rep.elapsed_ms, (unsigned long long)lag1_ms);
+                        bool p1_in_flight = (c1_ts != 0 && done1_ms >= c1_ts);
+                        uint64_t lag1_ms = p1_in_flight ? (done1_ms - c1_ts) : 999999ULL;
+                        if (!ok_c1 || !p1_in_flight || rep.elapsed_ms >= 500ULL || lag1_ms > 200ULL) {
+                            printf("  FAIL Test 5j Phase 1 cancel latency (ok=%d in_flight=%d elapsed=%llums lag=%llums)!\n",
+                                   ok_c1, p1_in_flight, (unsigned long long)rep.elapsed_ms, (unsigned long long)lag1_ms);
                             fails++;
                         }
 
-                        /* Subcase 2: Cancel during Phase 2 (5s guard, CVar ready immediately -> Phase 1 ~350ms, cancel at 500ms) */
+                        /* Subcase 2: Cancel during Phase 2 strictly AFTER phase1_cb confirms Phase 2 entry */
                         memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
                         strcpy(g_fake_cvar.name, "overrideArchive");
                         atomic_store(&g_fake_cvar.fval, 0x3F800000u);
@@ -1617,26 +1644,29 @@ int main(int argc, char **argv) {
                         atomic_store(&g_fake_default_byte, 1);
                         atomic_store(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar);
                         atomic_store(&cancel_ts, 0);
+                        atomic_store(&p2_ready_ts, 0);
                         running = 1;
-                        cargs_t ca2 = { &running, 500u, &cancel_ts };
+                        test5j_cancel_args_t ca2 = { &running, 60u, &cancel_ts, &p2_ready_ts, NULL };
                         pthread_t cth2;
                         pthread_create(&cth2, NULL, cancel_flag_after_ms_thread, &ca2);
                         bool ok_c2 = cnwow_pin_uncensor_ex(
                             getpid(), &self_bin, def_rva, slot_rva,
-                            3500, 5000, &running, NULL, NULL, &rep
+                            3500, 5000, &running, on_test5j_phase1_done, &p2_ready_ts, &rep
                         );
                         struct timespec ts2;
                         clock_gettime(CLOCK_MONOTONIC, &ts2);
                         uint64_t done2_ms = (uint64_t)ts2.tv_sec * 1000ULL + (uint64_t)ts2.tv_nsec / 1000000ULL;
                         pthread_join(cth2, NULL);
+                        uint64_t p2_ts = atomic_load_explicit(&p2_ready_ts, memory_order_acquire);
                         uint64_t c2_ts = atomic_load_explicit(&cancel_ts, memory_order_acquire);
-                        uint64_t lag2_ms = (done2_ms >= c2_ts) ? (done2_ms - c2_ts) : 0ULL;
-                        if (!ok_c2 || c2_ts == 0 || lag2_ms > 250ULL || rep.cvar_val_after != 0) {
-                            printf("  FAIL Test 5j Phase 2 cancel latency (ok=%d lag=%llums cvar=%d)!\n",
-                                   ok_c2, (unsigned long long)lag2_ms, rep.cvar_val_after);
+                        bool p2_in_flight = (p2_ts != 0 && c2_ts >= p2_ts && done2_ms >= c2_ts);
+                        uint64_t lag2_ms = p2_in_flight ? (done2_ms - c2_ts) : 999999ULL;
+                        if (!ok_c2 || !p2_in_flight || lag2_ms > 250ULL || rep.cvar_val_after != 0) {
+                            printf("  FAIL Test 5j Phase 2 cancel latency (ok=%d in_flight=%d lag=%llums cvar=%d)!\n",
+                                   ok_c2, p2_in_flight, (unsigned long long)lag2_ms, rep.cvar_val_after);
                             fails++;
                         }
-                        printf("[Test 5j TimeCancelR8] P1_lag=%llums P2_lag=%llums\n",
+                        printf("[Test 5j TimeCancelR8] P1_lag=%llums(in_flight=1) P2_lag=%llums(in_flight=1)\n",
                                (unsigned long long)lag1_ms, (unsigned long long)lag2_ms);
                     }
                 }

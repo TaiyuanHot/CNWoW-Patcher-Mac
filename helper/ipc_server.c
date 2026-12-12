@@ -134,7 +134,9 @@ bool is_supported_flavor(cnwow_flavor_t flavor) {
 static void accumulate_proc_state(state_bucket_t *b, const tracked_proc_t *p) {
     if (p->unsupported_flavor_skipped) return;
     b->present = true;
-    if (p->non_cn_skipped) b->any_non_cn = true;
+    /* R20: monotonic revocation takes precedence over any prior active/pinning/restart state */
+    if (p->session_revoked) b->any_failed = true;
+    else if (p->non_cn_skipped) b->any_non_cn = true;
     else if (p->region_perm_denied) b->any_perm_denied = true;
     else if (p->region_unknown) b->any_region_unknown = true;
     else if (p->paused_launch) b->any_paused = true;

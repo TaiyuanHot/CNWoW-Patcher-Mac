@@ -152,7 +152,7 @@ void watch_step(
         g_proc_count = 0;
         g_proc_cap_exceeded = (n >= MAX_PROCS);
         g_worker_tick_seq++;
-        g_watcher_last_tick_ms = boot_ms;
+        g_watcher_last_tick_ms = helper_monotonic_ms();
         g_bnet_running = bnet_now;
         bool wake_burst = g_uncensor_enabled && (now_s < g_wake_until);
         g_fast_gear = g_uncensor_enabled && (g_bnet_running || wake_burst);
@@ -339,7 +339,7 @@ void watch_step(
     }
     g_proc_cap_exceeded = (n >= MAX_PROCS) || (dropped_new > 0);
     g_worker_tick_seq++;
-    g_watcher_last_tick_ms = now_ms;
+    g_watcher_last_tick_ms = helper_monotonic_ms();
     bool is_fast = g_fast_gear;
     if (out_seq_before_sleep) *out_seq_before_sleep = g_watch_wake_seq;
     pthread_mutex_unlock(&g_lock);

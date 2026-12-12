@@ -4232,6 +4232,12 @@ static bool fail_sidecar_write_stub(const char *dir, const char *path, const cha
     return false;
 }
 
+static ssize_t r22_fail_eio_read(int fd, void *buf, size_t n) {
+    (void)fd; (void)buf; (void)n;
+    errno = EIO;
+    return -1;
+}
+
 static void test_sidecar_r5(const char *tmpdir) {
     char cdir[512], mfile[600], sfile[600], cmd[700];
     uid_t my_uid = geteuid();
@@ -4399,9 +4405,49 @@ static void test_sidecar_r5(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
     }
 
+    /* 7 (R22): Degraded sidecar load (EIO) MUST NOT overwrite valid disk records on save, and recovers once readable */
+    {
+        pthread_mutex_lock(&g_lock);
+        g_offset_count = 0;
+        g_sidecar_count = 0;
+        g_cache_load_degraded = false;
+        g_sidecar_load_degraded = false;
+        add_offset_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, NULL);
+        add_offset_locked("22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, NULL);
+        pthread_mutex_unlock(&g_lock);
+
+        sidecar_offset_entry_t scA = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D68668ULL };
+        bool acc = false, ev = false;
+        assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scA, &acc, &ev) && acc);
+
+        /* Simulate EIO on load -> g_sidecar_load_degraded = true */
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read) == CACHE_LOAD_FAILED);
+        pthread_mutex_lock(&g_lock);
+        assert(g_sidecar_load_degraded);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Adding C while EIO persists: accepted in memory, MUST NOT overwrite disk (wrote == false)! */
+        sidecar_offset_entry_t scC = { SIDECAR_SCHEMA_VER, "22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, 0x6221F00ULL, 0x3D69999ULL };
+        bool wrote_degraded = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scC, &acc, &ev);
+        assert(acc && !wrote_degraded);
+
+        /* Once disk read recovers, persist recovers A from disk, merges C, clears degraded & persists BOTH A and C! */
+        bool wrote_recovered = persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scC, &acc, &ev);
+        assert(acc && wrote_recovered);
+
+        /* Fresh reload from disk confirms BOTH A and C survived intact */
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        assert(!g_sidecar_load_degraded);
+        sidecar_offset_entry_t gotA, gotC;
+        assert(lookup_sidecar_for_main_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, &gotA) == SIDECAR_MATCH_VALID && gotA.locale_db_rva == 0x3D68668ULL);
+        assert(lookup_sidecar_for_main_locked("22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, &gotC) == SIDECAR_MATCH_VALID && gotC.locale_db_rva == 0x3D69999ULL);
+        pthread_mutex_unlock(&g_lock);
+    }
+
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
     assert(system(cmd) == 0);
-    printf("  [OK] R5 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, stale/orphan/corrupt/NUL/evict/builtin\n");
+    printf("  [OK] R5/R22 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, EIO-preserve, stale/orphan/corrupt/NUL/evict/builtin\n");
 }
 
 static void test_result_verifier_r6_r13(void) {
@@ -4640,12 +4686,50 @@ static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
     assert(retail_proc_eligible_locked(&g_procs[0]));
     revoke_tracked_session_locked(&g_procs[0]);
     assert(!retail_proc_eligible_locked(&g_procs[0]));
+
+    /* R20: Revoking an already-verified or in-progress instance MUST immediately publish failed in BOTH v1 & v2 wire frames */
+    {
+        g_proc_count = 2;
+        memset(g_procs, 0, sizeof(g_procs));
+        /* Proc 0: previously verified active Forever */
+        g_procs[0].pid = 7101;
+        g_procs[0].instance_id = 501;
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[0].bin_id_state = BIN_ID_VERIFIED;
+        g_procs[0].pin_started = true;
+        g_procs[0].pin_done = true;
+        g_procs[0].pin_ok = true;
+        g_procs[0].cvar_val_after = 0;
+        g_procs[0].first_effect = FIRST_EFFECT_VERIFIED;
+        g_procs[0].last_confirm_epoch_s = 1700000105;
+        /* Proc 1: in-progress pinning Forever */
+        g_procs[1].pid = 7102;
+        g_procs[1].instance_id = 502;
+        g_procs[1].session_gen = 1;
+        g_procs[1].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[1].pin_started = true;
+
+        revoke_tracked_session_locked(&g_procs[0]);
+        revoke_tracked_session_locked(&g_procs[1]);
+
+        char legacy_line[512];
+        char snap_buf[SNAP_FRAME_MAX_BYTES];
+        build_state_line_locked(legacy_line, sizeof(legacy_line));
+        size_t slen = build_snapshot_frames_locked(1, snap_buf, sizeof(snap_buf));
+        assert(slen > 0);
+        assert(strstr(legacy_line, "uncensor=failed") != NULL && strstr(legacy_line, "fstate=failed") != NULL);
+        assert(strstr(snap_buf, "id=501\tflavor=forever\tstate=failed\trestart=0\treason=none\tpersisted=0\tfirst=failed\t") != NULL);
+        assert(strstr(snap_buf, "confirm_ts=0\n") != NULL);
+        assert(strstr(snap_buf, "id=502\tflavor=forever\tstate=failed\t") != NULL);
+        assert(strstr(snap_buf, "state=active") == NULL && strstr(snap_buf, "state=pinning") == NULL && strstr(snap_buf, "first=verified") == NULL);
+    }
     pthread_mutex_unlock(&g_lock);
     assert(!is_tracked_bin_id_verified(7001, 1700000001000000ULL));
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
     assert(system(cmd) == 0);
-    printf("  [OK] R4/R12 per-instance revocation, stale-callback discard & Forever isolation\n");
+    printf("  [OK] R4/R12/R20 per-instance revocation, wire failed precedence, stale-callback discard & Forever isolation\n");
 }
 
 static void test_protocol_v2_snapshots_and_slow_reader(void) {
