@@ -600,7 +600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func applyState(_ st: HelperState) {
         latestState = st
-        let canControl = st.isConnected && !st.protocolIncompatible
+        let canControl = st.isControlsEnabled
         swEnable.isEnabled = canControl
         statusMenuEnableItem?.isEnabled = canControl
         let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : "退出界面"
@@ -649,14 +649,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lblSIP.stringValue = "SIP 状态：检测失败"
         }
 
-        let helperWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.protocolIncompatible || st.isStateStale
+        let helperWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.isDaemonVersionUnknown || st.protocolIncompatible || st.isStateStale || st.negotiationState == .negotiatingV2
         dotHelper.color = helperWarn ? .dotOrange : .dotGreen
         if !st.isConnected {
             lblHelper.stringValue = "后台服务：未连接"
         } else if st.protocolIncompatible {
             lblHelper.stringValue = "后台协议不兼容（只读）"
+        } else if st.negotiationState == .negotiatingV2 {
+            lblHelper.stringValue = "后台服务：同步中…"
         } else if st.isDaemonNewer {
             lblHelper.stringValue = "后台版本较新 (\(st.helperVersion))"
+        } else if st.isDaemonVersionUnknown {
+            let verLabel = st.helperVersion.isEmpty ? "未知" : st.helperVersion
+            lblHelper.stringValue = "后台版本未知 (\(verLabel))"
         } else if st.isDaemonOutdated {
             let verLabel = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
             lblHelper.stringValue = st.daemonMode ? "后台服务待更新 (\(verLabel))" : "检测到旧按需服务，请安装常驻"
@@ -805,7 +810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: - User Actions
     @objc private func onSwitchEnableChanged() {
-        guard latestState.isConnected && !latestState.protocolIncompatible else {
+        guard latestState.isControlsEnabled else {
             swEnable.state = uncensorEnabled ? .on : .off
             return
         }
@@ -815,7 +820,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func onMenuToggleEnable() {
-        guard latestState.isConnected && !latestState.protocolIncompatible else { return }
+        guard latestState.isControlsEnabled else { return }
         let next = !uncensorEnabled
         uncensorEnabled = next
         swEnable.state = next ? .on : .off

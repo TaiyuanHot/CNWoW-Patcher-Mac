@@ -3746,13 +3746,28 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         let rMismatch = sess.ingestLine("SNAP_END\tepoch=1000\tseq=6\tcount=2", now: tConflict)
         check(rMismatch.event == nil && sess.state.snapshotSeq == 5, "§2.2 count mismatch rejected atomically")
 
-        // New server_epoch (daemon restart) allows small seq=1 and Retail code 6 ("复核中") vs code 1 ("已确认")!
+        // R19 C07: Mid-connection epoch jump WITHOUT new READY+HELLO_OK MUST be rejected!
         let tRestart = t0.addingTimeInterval(3.0)
         _ = sess.ingestLine("SNAP_BEGIN\tepoch=2000\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0", now: tRestart)
         _ = sess.ingestLine("INST\tepoch=2000\tseq=1\tid=301\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=6\trcov=partial\trstab=pending\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: tRestart)
+        let rRogueEpoch = sess.ingestLine("SNAP_END\tepoch=2000\tseq=1\tcount=1", now: tRestart)
+        check(rRogueEpoch.event == nil && sess.state.serverEpoch == 1000 && sess.state.snapshotSeq == 5,
+              "R19 C07 mid-connection rogue epoch jump MUST be rejected")
+
+        // R19 C19: Genuine reconnect with new READY + HELLO_OK (epoch=2000) allows small seq=1 and Retail code 6 ("复核中") vs code 1 ("已确认")!
+        _ = sess.ingestLine("READY\tpid=20\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=2000\tcaps=inst_v1", now: tRestart)
+        check(sess.state.negotiationState == .negotiatingV2 && !sess.state.isControlsEnabled, "R17/§4 controls disabled while negotiating v2")
+        // Compatibility STATE with rpatch=6 arriving during .negotiatingV2 MUST NOT publish green .active!
+        let rCompatState = sess.ingestLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0", now: tRestart)
+        check(rCompatState.event == nil && StatusFormatter.format(sess.state, timeZone: utc).trayMode != .active,
+              "R17 compatibility STATE during v2 negotiation MUST NOT flash .active")
+        _ = sess.ingestLine("HELLO_OK\tproto=2\tepoch=2000\tcaps=inst_v1", now: tRestart)
+        _ = sess.ingestLine("SNAP_BEGIN\tepoch=2000\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0", now: tRestart)
+        _ = sess.ingestLine("INST\tepoch=2000\tseq=1\tid=301\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=6\trcov=partial\trstab=pending\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: tRestart)
         let rCode6 = sess.ingestLine("SNAP_END\tepoch=2000\tseq=1\tcount=1", now: tRestart)
-        check(rCode6.event != nil && sess.state.serverEpoch == 2000 && sess.state.snapshotSeq == 1 && !sess.state.isStateStale,
-              "§2.2 new epoch allows seq=1 and clears resync stale")
+        check(rCode6.event != nil && sess.state.serverEpoch == 2000 && sess.state.snapshotSeq == 1 &&
+              sess.state.negotiationState == .v2Ready && sess.state.isControlsEnabled && !sess.state.isStateStale,
+              "R19 C19 fresh reconnect epoch allows seq=1 and enters v2Ready")
         let dCode6 = StatusFormatter.format(sess.state, timeZone: utc)
         check(dCode6.text.contains("复核中") && dCode6.trayMode == .ready,
               "§2.2 v2 Retail code 6 shows 复核中 and non-final tray: \(dCode6.text)")
@@ -3794,6 +3809,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         ] {
             var sR = HelperProtocolSession()
             _ = sR.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=3000\tcaps=inst_v1", now: t0)
+            _ = sR.ingestLine("HELLO_OK\tproto=2\tepoch=3000\tcaps=inst_v1", now: t0)
             _ = sR.ingestLine("SNAP_BEGIN\tepoch=3000\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0)
             _ = sR.ingestLine("INST\tepoch=3000\tseq=1\tid=401\tflavor=forever\tstate=need_restart\trestart=1\treason=\(reason)\tpersisted=\(persisted)\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=0", now: t0)
             _ = sR.ingestLine("SNAP_END\tepoch=3000\tseq=1\tcount=1", now: t0)
@@ -3807,6 +3823,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
     do {
         var sess = HelperProtocolSession()
         _ = sess.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=5000\tcaps=inst_v1", now: t0)
+        _ = sess.ingestLine("HELLO_OK\tproto=2\tepoch=5000\tcaps=inst_v1", now: t0)
         _ = sess.ingestLine("SNAP_BEGIN\tepoch=5000\tseq=1\tcount=0\tcap_trunc=0\twseq=5\twage_ms=10\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(0.5))
         _ = sess.ingestLine("SNAP_END\tepoch=5000\tseq=1\tcount=0", now: t0.addingTimeInterval(0.5))
         let lastConfirm = t0.addingTimeInterval(0.5)
@@ -3850,7 +3867,132 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         check(wakeSt != nil && sess.state.isStateStale && sess.state.staleReason == "wake", "§2.2 wake marks stale")
     }
 
-    // --- 6. Live Unix socket E2E: HELLO negotiation, fragmented SNAP, half-SNAP EOF + trailing LOG, silent stale ---
+    // --- 5b. Peer Recheck R17/R18/R19/R21/§4 Counterexample Matrix (C01..C21) ---
+    do {
+        // R18 C01: wseq=0, wage_ms=-1 across 6 snapshots MUST NEVER renew lastValidSnapshotAt & MUST go stale!
+        var sC01 = HelperProtocolSession()
+        _ = sC01.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=6001\tcaps=inst_v1", now: t0, monoNow: 100.0)
+        _ = sC01.ingestLine("HELLO_OK\tproto=2\tepoch=6001\tcaps=inst_v1", now: t0, monoNow: 100.0)
+        for step in 1...6 {
+            let dt = Double(step * 2)
+            _ = sC01.ingestLine("SNAP_BEGIN\tepoch=6001\tseq=\(step)\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(dt), monoNow: 100.0 + dt)
+            _ = sC01.ingestLine("SNAP_END\tepoch=6001\tseq=\(step)\tcount=0", now: t0.addingTimeInterval(dt), monoNow: 100.0 + dt)
+            _ = sC01.onPingTick(now: t0.addingTimeInterval(dt), monoNow: 100.0 + dt)
+        }
+        check(sC01.state.lastValidSnapshotAt == nil && sC01.state.isStateStale,
+              "R18 C01 wseq=0/wage_ms=-1 MUST NEVER renew lastValidSnapshotAt and MUST mark stale")
+
+        // R18 C03: Delayed first onPingTick at t=12s MUST immediately flip stale on the VERY FIRST check!
+        var sC03 = HelperProtocolSession()
+        _ = sC03.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=6003\tcaps=inst_v1", now: t0, monoNow: 200.0)
+        _ = sC03.ingestLine("HELLO_OK\tproto=2\tepoch=6003\tcaps=inst_v1", now: t0, monoNow: 200.0)
+        _ = sC03.ingestLine("SNAP_BEGIN\tepoch=6003\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 200.0)
+        _ = sC03.ingestLine("INST\tepoch=6003\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000102", now: t0, monoNow: 200.0)
+        _ = sC03.ingestLine("SNAP_END\tepoch=6003\tseq=1\tcount=1", now: t0, monoNow: 200.0)
+        let delayedStale = sC03.onPingTick(now: t0.addingTimeInterval(12.0), monoNow: 212.0)
+        check(delayedStale != nil && sC03.state.isStateStale &&
+              StatusFormatter.format(sC03.state, timeZone: utc).tone == .orange,
+              "R18 C03 delayed first tick at t=12s MUST immediately mark stale")
+        // R21: Stale detail lines MUST carry [上次状态] prefix so they don't contradict stale orange header!
+        let staleLines = StatusFormatter.formatInstanceLines(sC03.state, timeZone: utc)
+        check(staleLines.count == 1 && staleLines[0].hasPrefix("[上次状态] "),
+              "R21 stale detail line prefixed with [上次状态]: \(staleLines)")
+
+        // R18 C04/C20: 80 rapid broadcasts with same wseq over 4s MUST NOT false-alarm; real wseq advance at 5s renews
+        var sC04 = HelperProtocolSession()
+        _ = sC04.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=6004\tcaps=inst_v1", now: t0, monoNow: 300.0)
+        _ = sC04.ingestLine("HELLO_OK\tproto=2\tepoch=6004\tcaps=inst_v1", now: t0, monoNow: 300.0)
+        _ = sC04.ingestLine("SNAP_BEGIN\tepoch=6004\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 300.0)
+        _ = sC04.ingestLine("SNAP_END\tepoch=6004\tseq=1\tcount=0", now: t0, monoNow: 300.0)
+        for k in 2...81 {
+            let dt = Double(k - 1) * 0.05 // 0.05s..4.0s
+            _ = sC04.ingestLine("SNAP_BEGIN\tepoch=6004\tseq=\(k)\tcount=0\tcap_trunc=0\twseq=1\twage_ms=20\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=\(k % 2)\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(dt), monoNow: 300.0 + dt)
+            _ = sC04.ingestLine("SNAP_END\tepoch=6004\tseq=\(k)\tcount=0", now: t0.addingTimeInterval(dt), monoNow: 300.0 + dt)
+        }
+        check(sC04.onPingTick(now: t0.addingTimeInterval(2.0), monoNow: 302.0) == nil && !sC04.state.isStateStale, "C04 tick at 2s clean")
+        check(sC04.onPingTick(now: t0.addingTimeInterval(4.0), monoNow: 304.0) == nil && !sC04.state.isStateStale &&
+              sC04.state.lastValidSnapshotAt == t0, "C04 80 broadcasts over 4s neither false-alarm nor renew")
+        _ = sC04.ingestLine("SNAP_BEGIN\tepoch=6004\tseq=82\tcount=0\tcap_trunc=0\twseq=2\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(5.0), monoNow: 305.0)
+        _ = sC04.ingestLine("SNAP_END\tepoch=6004\tseq=82\tcount=0", now: t0.addingTimeInterval(5.0), monoNow: 305.0)
+        check(!sC04.state.isStateStale && sC04.state.lastValidSnapshotAt == t0.addingTimeInterval(5.0), "C20 real wseq advance renews at 5s")
+
+        // R19 C06: Raw SNAP after HELLO_ERR MUST NOT clear .incompatible!
+        var sC06 = HelperProtocolSession()
+        _ = sC06.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=4.0.0\tenabled=1\tproto=4\tepoch=6006\tcaps=inst_v2", now: t0)
+        _ = sC06.ingestLine("HELLO_ERR\treason=unsupported_proto\tmin_proto=3\tmax_proto=4", now: t0)
+        check(sC06.state.protocolIncompatible && !sC06.state.isControlsEnabled, "C06 incompatible locked")
+        _ = sC06.ingestLine("SNAP_BEGIN\tepoch=6006\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0)
+        let rC06 = sC06.ingestLine("SNAP_END\tepoch=6006\tseq=1\tcount=0", now: t0)
+        check(rC06.event == nil && sC06.state.protocolIncompatible, "R19 C06 raw SNAP MUST NOT bypass .incompatible")
+
+        // R19 C08 (count=0 vs procs=1/game=1 contradiction), C09 (rpatch=1 + rcov=conflict/rstab=invalidated), C10 (wseq 4->2 & 4->0), C11 (same seq diff wseq)
+        var sC08 = HelperProtocolSession()
+        _ = sC08.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=6008\tcaps=inst_v1", now: t0)
+        _ = sC08.ingestLine("HELLO_OK\tproto=2\tepoch=6008\tcaps=inst_v1", now: t0)
+        _ = sC08.ingestLine("SNAP_BEGIN\tepoch=6008\tseq=1\tcount=1\tcap_trunc=0\twseq=4\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=1\tperm=0", now: t0)
+        _ = sC08.ingestLine("INST\tepoch=6008\tseq=1\tid=10\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=1\trcov=conflict\trstab=invalidated\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: t0)
+        _ = sC08.ingestLine("SNAP_END\tepoch=6008\tseq=1\tcount=1", now: t0)
+        let dC09 = StatusFormatter.format(sC08.state, timeZone: utc)
+        check(dC09.tone == .orange && dC09.trayMode == .ready && !dC09.text.contains("已确认"),
+              "R19 C09 rpatch=1 with conflict/invalidated MUST NOT claim 已确认/.active: \(dC09.text)")
+
+        // C08: contradictory count=0 with procs=1, game=1 -> rejected!
+        _ = sC08.ingestLine("SNAP_BEGIN\tepoch=6008\tseq=2\tcount=0\tcap_trunc=0\twseq=5\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=1\tperm=0", now: t0)
+        let rC08 = sC08.ingestLine("SNAP_END\tepoch=6008\tseq=2\tcount=0", now: t0)
+        check(rC08.event == nil && sC08.state.snapshotSeq == 1 && sC08.state.instances.count == 1, "R19 C08 inconsistent count=0/procs=1 rejected")
+
+        // C10 & C14: backward wseq (4 -> 2 and 4 -> 0) -> rejected!
+        _ = sC08.ingestLine("SNAP_BEGIN\tepoch=6008\tseq=2\tcount=0\tcap_trunc=0\twseq=2\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0)
+        check(sC08.ingestLine("SNAP_END\tepoch=6008\tseq=2\tcount=0", now: t0).event == nil && sC08.state.snapshotSeq == 1, "R19 C10 wseq 4->2 rejected")
+        _ = sC08.ingestLine("SNAP_BEGIN\tepoch=6008\tseq=2\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0)
+        check(sC08.ingestLine("SNAP_END\tepoch=6008\tseq=2\tcount=0", now: t0).event == nil && sC08.state.snapshotSeq == 1, "R18 C14 wseq 4->0 rejected")
+
+        // C11: same seq=1 with differing wseq (4 -> 5) triggers STATUS resync!
+        _ = sC08.ingestLine("SNAP_BEGIN\tepoch=6008\tseq=1\tcount=1\tcap_trunc=0\twseq=5\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=1\tperm=0", now: t0)
+        _ = sC08.ingestLine("INST\tepoch=6008\tseq=1\tid=10\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=1\trcov=conflict\trstab=invalidated\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: t0)
+        let rC11 = sC08.ingestLine("SNAP_END\tepoch=6008\tseq=1\tcount=1", now: t0)
+        check(rC11.outgoingCommands == ["STATUS"], "R19 C11 same seq with changed wseq triggers resync")
+
+        // R19 C12: legacy STATE with ONLY unknown keys MUST NOT wipe prior trusted state!
+        var sC12 = HelperProtocolSession()
+        _ = sC12.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=2.4.7\tenabled=1", now: t0)
+        _ = sC12.ingestLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0)
+        let rC12 = sC12.ingestLine("STATE\tfuture_unknown_key=42", now: t0.addingTimeInterval(5.0))
+        check(rC12.event == nil && sC12.state.gameRunning && sC12.state.uncensorState == "active" && sC12.state.lastValidSnapshotAt == t0,
+              "R19 C12 unknown-only legacy STATE MUST NOT wipe prior state or renew timestamp")
+
+        // R21: Stable per-epoch ordinal numbering (#2 stays #2 when #1 exits!) + same-minute HH:MM:SS disambiguation
+        var sR21 = HelperProtocolSession()
+        _ = sR21.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=6021\tcaps=inst_v1", now: t0)
+        _ = sR21.ingestLine("HELLO_OK\tproto=2\tepoch=6021\tcaps=inst_v1", now: t0)
+        _ = sR21.ingestLine("SNAP_BEGIN\tepoch=6021\tseq=1\tcount=2\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=2\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0)
+        _ = sR21.ingestLine("INST\tepoch=6021\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000005\tconfirm_ts=1700000008", now: t0)
+        _ = sR21.ingestLine("INST\tepoch=6021\tseq=1\tid=2\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000025\tconfirm_ts=0", now: t0)
+        _ = sR21.ingestLine("SNAP_END\tepoch=6021\tseq=1\tcount=2", now: t0)
+        let linesBefore = StatusFormatter.formatInstanceLines(sR21.state, timeZone: utc)
+        check(linesBefore.count == 2 && linesBefore[0].contains("#1 (22:13:25)") && linesBefore[1].contains("#2 (22:13:45)"),
+              "R21 same-minute dual-box shows HH:MM:SS and #1/#2: \(linesBefore)")
+        // Window #1 exits -> survivor id=2 MUST remain #2, NOT renumber to #1!
+        _ = sR21.ingestLine("SNAP_BEGIN\tepoch=6021\tseq=2\tcount=1\tcap_trunc=0\twseq=2\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=need_restart\tfstate=need_restart\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(2))
+        _ = sR21.ingestLine("INST\tepoch=6021\tseq=2\tid=2\tflavor=forever\tstate=need_restart\trestart=1\treason=already_running\tpersisted=0\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000025\tconfirm_ts=0", now: t0.addingTimeInterval(2))
+        _ = sR21.ingestLine("SNAP_END\tepoch=6021\tseq=2\tcount=1", now: t0.addingTimeInterval(2))
+        let linesAfter = StatusFormatter.formatInstanceLines(sR21.state, timeZone: utc)
+        check(linesAfter.count == 1 && linesAfter[0].contains("无限服 #2"),
+              "R21 survivor window MUST retain stable #2 ordinal: \(linesAfter)")
+
+        // §4: Unparseable unknown daemon version MUST NOT be flagged as outdated / suggest updating to alpha.1!
+        var stUnkVer = HelperState()
+        _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=unknown-custom-build\tenabled=1", into: &stUnkVer)
+        check(stUnkVer.daemonVersionRelation == .unknown && stUnkVer.isDaemonVersionUnknown && !stUnkVer.isDaemonOutdated,
+              "§4 unparseable version MUST NOT be marked outdated")
+        var sessUnkVer = DaemonLifecycleSession()
+        _ = sessUnkVer.applyReadyState(stUnkVer)
+        let ctlUnkVer = sessUnkVer.controlsState(installed: true)
+        check(!ctlUnkVer.buttonEnabled && !ctlUnkVer.menuDaemonTitle.contains("更新后台服务") && ctlUnkVer.menuDaemonTitle.contains("核对版本"),
+              "§4 unknown version disables update and asks to verify version: \(ctlUnkVer.menuDaemonTitle)")
+    }
+
+    // --- 6. Live Unix socket E2E: exact accept() READY+STATE(rpatch=6) -> HELLO -> SNAP(rpatch=6), zero .active flash, half-SNAP EOF + trailing LOG, silent stale ---
     do {
         let sockPath = "/tmp/cnwow-swift-v2-\(getpid()).sock"
         unlink(sockPath)
@@ -3880,9 +4022,11 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         let peer = accept(srv, nil, nil)
         check(peer >= 0, "v2 e2e accept")
 
-        // Server sends v2 READY -> client must auto-send HELLO proto=2 caps=inst_v1
-        let readyStr = "READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=8888\tcaps=inst_v1\n"
-        _ = readyStr.withCString { Darwin.send(peer, $0, strlen($0), 0) }
+        // Server sends EXACT real accept() payload: v2 READY + compatibility STATE(rpatch=6) -> client must auto-send HELLO and NEVER flash .active!
+        let acceptBurst =
+            "READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tenabled=1\tproto=2\tepoch=8888\tcaps=inst_v1\n" +
+            "STATE\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0\n"
+        _ = acceptBurst.withCString { Darwin.send(peer, $0, strlen($0), 0) }
         var recvBuf = [CChar](repeating: 0, count: 512)
         var gotHello = ""
         let dlHello = Date().addingTimeInterval(2.0)
@@ -3898,10 +4042,10 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         }
         check(gotHello == "HELLO\tproto=2\tcaps=inst_v1\n", "v2 live socket sent exact HELLO: \(gotHello)")
 
-        // Send HELLO_OK + fragmented complete snapshot seq=1
+        // Send HELLO_OK + fragmented complete snapshot seq=1 (Retail code 6)
         let parts = [
-            "HELLO_OK\tproto=2\tepoch=8888\tcaps=inst_v1\nSNAP_BEGIN\tepoch=8888\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0\n",
-            "INST\tepoch=8888\tseq=1\tid=901\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000103\n",
+            "HELLO_OK\tproto=2\tepoch=8888\tcaps=inst_v1\nSNAP_BEGIN\tepoch=8888\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=0\tretail=1\tprocs=1\tuncensor=active\tfstate=idle\trstate=active\tenabled=1\tgear=fast\trpatch=6\tperm=0\n",
+            "INST\tepoch=8888\tseq=1\tid=901\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=6\trcov=partial\trstab=pending\tlaunch_ts=1700000100\tconfirm_ts=1700000103\n",
             "SNAP_END\tepoch=8888\tseq=1\tcount=1\n"
         ]
         for frag in parts {
@@ -3909,18 +4053,22 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
             usleep(10_000)
         }
         let dlSnap = Date().addingTimeInterval(2.0)
-        while !(states.last?.hasInstanceSnapshots ?? false) && Date() < dlSnap {
+        while !(states.last?.negotiationState == .v2Ready) && Date() < dlSnap {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
         }
-        check(states.last?.hasInstanceSnapshots == true && states.last?.instances.count == 1 && states.last?.snapshotSeq == 1,
+        check(states.last?.negotiationState == .v2Ready && states.last?.instances.count == 1 && states.last?.snapshotSeq == 1,
               "v2 live socket committed fragmented snapshot seq=1")
+        // R17 end-to-end invariant: NEVER once produced .active across entire READY+STATE(rpatch=6)+HELLO_OK+SNAP(rpatch=6) callback trace!
+        check(!states.contains(where: { StatusFormatter.format($0, timeZone: utc).trayMode == .active }),
+              "R17 live socket trace MUST NEVER flash .active for rpatch=6!")
 
-        // Send 3 silent PING ticks with no response -> must flip isStateStale == true
+        // Send silent PING ticks with advancing monotonic timestamps -> must flip isStateStale == true
         let baseT = Date()
-        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(2.0))
-        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(4.0))
-        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(6.0))
-        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(8.0))
+        let baseMono = ProcessInfo.processInfo.systemUptime
+        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(2.0), monoNow: baseMono + 2.0)
+        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(4.0), monoNow: baseMono + 4.0)
+        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(6.0), monoNow: baseMono + 6.0)
+        client.sendPingAndCheckFreshness(now: baseT.addingTimeInterval(8.0), monoNow: baseMono + 8.0)
         let dlStale = Date().addingTimeInterval(2.0)
         while !(states.last?.isStateStale ?? false) && Date() < dlStale {
             RunLoop.main.run(until: Date().addingTimeInterval(0.01))
@@ -3930,7 +4078,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         // Send HALF-SNAPSHOT seq=2 (missing SNAP_END) + trailing LOG without '\n' + close EOF:
         // trailing LOG MUST be delivered, while half-snapshot seq=2 MUST NEVER commit!
         let halfAndEof =
-            "SNAP_BEGIN\tepoch=8888\tseq=2\tcount=2\tcap_trunc=0\twseq=2\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0\n" +
+            "SNAP_BEGIN\tepoch=8888\tseq=2\tcount=2\tcap_trunc=0\twseq=2\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=2\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0\n" +
             "INST\tepoch=8888\tseq=2\tid=999\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000200\tconfirm_ts=1700000205\n" +
             "LOG\tEOF_TRAILING_LOG_V2"
         _ = halfAndEof.withCString { Darwin.send(peer, $0, strlen($0), 0) }
@@ -3948,7 +4096,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
         unlink(sockPath)
     }
 
-    print("  [OK] R10/R11/R16 Protocol v2 snapshots, freshness, stalled worker, SemVer & EOF safety passed")
+    print("  [OK] R10/R11/R16/R17-R21 Protocol v2 snapshots, handshake isolation, monotonic freshness, C01-C21 & EOF safety passed")
 }
 
 @main

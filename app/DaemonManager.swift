@@ -103,7 +103,7 @@ extension DaemonMaintenanceHost {
     func isTrayMenuRoleEnabled(_ role: DaemonTrayMenuRole) -> Bool {
         switch role {
         case .toggleEnable:
-            return daemonSession.latestState.isConnected && !daemonSession.latestState.protocolIncompatible
+            return daemonSession.latestState.isControlsEnabled
         case .maintenancePrimary:
             return daemonSession.controlsState(installed: isDaemonInstalled()).menuDaemonEnabled
         case .maintenanceUninstall:
@@ -354,6 +354,17 @@ struct DaemonLifecycleSession {
                 menuUninstallEnabled: false
             )
         }
+        if latestState.negotiationState == .negotiatingV2 {
+            return DaemonControlsState(
+                primaryAction: .busy,
+                buttonTitle: "状态同步中…",
+                buttonEnabled: false,
+                menuDaemonTitle: "后台状态同步中…",
+                menuDaemonEnabled: false,
+                menuUninstallHidden: true,
+                menuUninstallEnabled: false
+            )
+        }
         if latestState.isDaemonNewer {
             return DaemonControlsState(
                 primaryAction: .newerDaemon,
@@ -363,6 +374,18 @@ struct DaemonLifecycleSession {
                 menuDaemonEnabled: false,
                 menuUninstallHidden: true,
                 menuUninstallEnabled: false
+            )
+        }
+        if latestState.isDaemonVersionUnknown {
+            let v = latestState.helperVersion.isEmpty ? "未知" : latestState.helperVersion
+            return DaemonControlsState(
+                primaryAction: .newerDaemon,
+                buttonTitle: "请核对版本",
+                buttonEnabled: false,
+                menuDaemonTitle: "后台版本无法识别 (\(v))，请核对版本",
+                menuDaemonEnabled: false,
+                menuUninstallHidden: !installed,
+                menuUninstallEnabled: installed
             )
         }
         if latestState.protocolIncompatible && !latestState.isDaemonOutdated {
