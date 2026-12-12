@@ -4213,6 +4213,183 @@ static void test_07_nul_corrupted_cache_lines(const char *tmpdir) {
     printf("  [OK] 07 embedded-NUL cache corruption: 7 core cases x2 key shapes + CRLF/leading-NUL/1B-chunk/EIO\n");
 }
 
+static bool fail_sidecar_write_stub(const char *dir, const char *path, const char *content, size_t len, uid_t uid) {
+    (void)dir; (void)path; (void)content; (void)len; (void)uid;
+    return false;
+}
+
+static void test_sidecar_r5(const char *tmpdir) {
+    char cdir[512], mfile[600], sfile[600], cmd[700];
+    uid_t my_uid = geteuid();
+    snprintf(cdir, sizeof(cdir), "%s/cache_r5", tmpdir);
+    snprintf(mfile, sizeof(mfile), "%s/offsets.tsv", cdir);
+    snprintf(sfile, sizeof(sfile), "%s/offsets_v3.tsv", cdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", cdir, cdir, cdir);
+    assert(system(cmd) == 0);
+
+    /* 1. Main table keeps legacy 2-col & 3-col read + writes pure 3-col readable by v2.4.7 */
+    {
+        const char *seed =
+            "11111111-1111-1111-1111-111111111111\t6111111\n"
+            "22222222-2222-2222-2222-222222222222\t6222222\t6222200\n";
+        assert(atomic_write_file_in_dir(cdir, mfile, seed, strlen(seed), my_uid));
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(save_ok);
+        /* Persist dynamic entry via v3 main sync, then re-read with strict v2.4.7 2/3-col parser */
+        bool ev = false, wd = false;
+        assert(sync_and_persist_offsets_ex(cdir, mfile, my_uid, NULL, NULL,
+                                           true, "33333333-3333-3333-3333-333333333333",
+                                           0x6333333ULL, 0x6333300ULL, &ev, &wd));
+        assert(wd);
+        offset_entry_t v247_readback[MAX_OFFSETS];
+        int n247 = 0;
+        assert(read_offsets_stage_from_dir(cdir, mfile, my_uid, NULL, v247_readback, &n247) == CACHE_LOAD_OK);
+        assert(n247 >= 7); /* 4 builtins + 3 dynamic */
+    }
+
+    /* 2. Missing sidecar -> built-in Retail/Forever valid, dynamic UUID returns SIDECAR_MATCH_MISSING
+     *    (main table stays unaffected and NOT degraded!) */
+    {
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_MISSING);
+        pthread_mutex_lock(&g_lock);
+        assert(!g_cache_load_degraded);
+        assert(!g_sidecar_load_degraded);
+        sidecar_offset_entry_t got;
+        assert(lookup_sidecar_for_main_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
+                                              0x63616B8ULL, 0x6361600ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x63615D0ULL && got.locale_db_rva == 0x3D68668ULL);
+        assert(lookup_sidecar_for_main_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
+                                              0x632EBD8ULL, 0x632EB20ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x632EAF0ULL && got.locale_db_rva == 0ULL);
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_MISSING);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 3. Persist valid dynamic sidecar, reject orphan/mismatched persist, simulate interrupted sidecar write */
+    {
+        sidecar_offset_entry_t orphan = {
+            SIDECAR_SCHEMA_VER, "99999999-9999-9999-9999-999999999999",
+            0x6999999ULL, 0x6999900ULL, 0x69998D0ULL, 0x3999000ULL
+        };
+        bool acc = true, ev = false;
+        assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &orphan, &acc, &ev));
+        assert(!acc);
+
+        sidecar_offset_entry_t good = {
+            SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333",
+            0x6333333ULL, 0x6333300ULL, 0x63332D0ULL, 0x3D70000ULL
+        };
+        /* Main-updated-then-interrupted (sidecar write error): main entry stays intact! */
+        assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, fail_sidecar_write_stub, &good, &acc, &ev));
+        assert(acc);
+        pthread_mutex_lock(&g_lock);
+        uint64_t mr = 0, mc = 0;
+        assert(lookup_offset_locked("33333333-3333-3333-3333-333333333333", &mr, &mc));
+        assert(mr == 0x6333333ULL && mc == 0x6333300ULL);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Clean sidecar write + reload */
+        assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &good, &acc, &ev));
+        assert(acc);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        sidecar_offset_entry_t got;
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x63332D0ULL && got.locale_db_rva == 0x3D70000ULL);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 4. Rollback to v2.4.7 -> v2.4.7 updates offsets.tsv for same UUID -> re-upgrade detects SIDECAR_MATCH_STALE! */
+    {
+        const char *rolled_main =
+            "33333333-3333-3333-3333-333333333333\t6333444\t6333400\n";
+        assert(atomic_write_file_in_dir(cdir, mfile, rolled_main, strlen(rolled_main), my_uid));
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        sidecar_offset_entry_t got;
+        /* Main entry now has 0x6333444, old sidecar was bound to 0x6333333 -> MUST reject as STALE! */
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_STALE);
+        /* Old main binding no longer in g_offsets -> NO_MAIN */
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_NO_MAIN);
+        /* Pruning cleans stale/orphan entry cleanly while preserving built-ins */
+        assert(prune_orphan_sidecar_locked() == 1);
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_MISSING);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 5. Corrupt / wrong schema / extra col / built-in override / embedded-NUL fail-closed */
+    {
+        const char *bad_sidecar =
+            "v2\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\n"
+            "v4\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\n"
+            "v3\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\tEXTRA\n"
+            "v3\t2457A31A-0036-32BA-AB04-B7F5F5FB60D1\t63616B8\t6361600\t1111111\t2222222\n"
+            "v3\t33333333-3333-3333-3333-333333333333\t0\t6333400\t63333D0\t3D70000\n";
+        assert(atomic_write_file_in_dir(cdir, sfile, bad_sidecar, strlen(bad_sidecar), my_uid));
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        sidecar_offset_entry_t got;
+        /* Built-in Retail sidecar MUST NOT be overridden by disk! */
+        assert(lookup_sidecar_for_main_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
+                                              0x63616B8ULL, 0x6361600ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x63615D0ULL && got.locale_db_rva == 0x3D68668ULL);
+        /* All bad rows for 3333... rejected */
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_MISSING);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Embedded NUL in sidecar -> CACHE_LOAD_FAILED, main table stays valid! */
+        char nul_buf[128];
+        memcpy(nul_buf, "v3\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t\0" "1\t2\n", 60);
+        assert(atomic_write_file_in_dir(cdir, sfile, nul_buf, 60, my_uid));
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_FAILED);
+        pthread_mutex_lock(&g_lock);
+        assert(g_sidecar_load_degraded);
+        assert(!g_cache_load_degraded);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 6. Capacity eviction (64 entries) preserves built-in sidecar records */
+    {
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = 0;
+        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL };
+        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL };
+        assert(add_sidecar_offset_locked(&b0, NULL));
+        assert(add_sidecar_offset_locked(&b1, NULL));
+        bool saw_evict = false;
+        for (int i = 0; i < MAX_OFFSETS + 5; i++) {
+            sidecar_offset_entry_t e;
+            memset(&e, 0, sizeof(e));
+            e.schema_ver = SIDECAR_SCHEMA_VER;
+            snprintf(e.uuid, sizeof(e.uuid), "AA000000-0000-0000-0000-%012X", (unsigned)i);
+            e.bound_uncensor_rva = 0x6000000ULL + (uint64_t)i * 0x10ULL;
+            e.bound_cvar_ptr_rva = 0x6000008ULL;
+            e.cxa_guard_rva = 0x6000000ULL;
+            bool ev = false;
+            assert(add_sidecar_offset_locked(&e, &ev));
+            if (ev) saw_evict = true;
+        }
+        assert(saw_evict);
+        assert(g_sidecar_count == MAX_OFFSETS);
+        assert(strcmp(g_sidecar_offsets[0].uuid, b0.uuid) == 0);
+        assert(strcmp(g_sidecar_offsets[1].uuid, b1.uuid) == 0);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+    assert(system(cmd) == 0);
+    printf("  [OK] R5 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, stale/orphan/corrupt/NUL/evict/builtin\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -4242,6 +4419,7 @@ int main(int argc, char **argv) {
     test_client_uid_policy();
     test_offset_cache(argv[1]);
     test_07_nul_corrupted_cache_lines(argv[1]);
+    test_sidecar_r5(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_calibration_e2e_retry_and_cache(argv[1]);
     test_04c_submit_rejection_vs_write_error(argv[1]);

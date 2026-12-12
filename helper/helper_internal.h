@@ -18,6 +18,10 @@
 #define CACHE_DIR                  "/Library/Application Support/CN-WoW Patcher"
 #define CACHE_FILENAME             "offsets.tsv"
 #define CACHE_FILE                 "/Library/Application Support/CN-WoW Patcher/offsets.tsv"
+#define SIDECAR_FILENAME           "offsets_v3.tsv"
+#define SIDECAR_FILE               "/Library/Application Support/CN-WoW Patcher/offsets_v3.tsv"
+#define SIDECAR_SCHEMA_VER         3u
+#define BUILTIN_SIDECAR_OFFSETS    2
 
 #define MAX_CLIENTS                8
 #define MAX_PROCS                  16
@@ -62,6 +66,22 @@ typedef struct {
     uint64_t uncensor_rva;
     uint64_t cvar_ptr_rva;
 } offset_entry_t;
+
+typedef struct {
+    uint32_t schema_ver;
+    char uuid[40];
+    uint64_t bound_uncensor_rva;
+    uint64_t bound_cvar_ptr_rva;
+    uint64_t cxa_guard_rva;
+    uint64_t locale_db_rva;
+} sidecar_offset_entry_t;
+
+typedef enum {
+    SIDECAR_MATCH_VALID   = 0, /* schema & main (uuid, uncensor_rva, cvar_ptr_rva) all match */
+    SIDECAR_MATCH_MISSING = 1, /* main entry valid, no sidecar entry present */
+    SIDECAR_MATCH_STALE   = 2, /* sidecar entry exists for uuid, but bound main record/schema differs */
+    SIDECAR_MATCH_NO_MAIN = 3, /* main entry absent; sidecar alone is never trusted */
+} sidecar_match_status_t;
 
 typedef enum {
     BIN_ID_PENDING  = 0, /* initial state before worker confirms Mach-O identity */
@@ -256,6 +276,9 @@ extern offset_entry_t g_offsets[MAX_OFFSETS];
 extern int g_offset_count;
 extern bool g_cache_load_degraded;
 extern bool g_cache_dirty;
+extern sidecar_offset_entry_t g_sidecar_offsets[MAX_OFFSETS];
+extern int g_sidecar_count;
+extern bool g_sidecar_load_degraded;
 
 uid_t default_cache_required_uid(void);
 bool atomic_write_file_in_dir(
@@ -327,6 +350,44 @@ cache_load_status_t load_offsets_at_ex(
     bool *out_save_ok
 );
 void load_offsets(void);
+
+/* ---- R5 Version- & Content-Bound Sidecar Cache API (offsets_v3.tsv) ---- */
+void parse_sidecar_line_into_stage(
+    const char *line,
+    sidecar_offset_entry_t *staged,
+    int *inout_count
+);
+cache_load_status_t read_sidecar_stage_from_dir(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    sidecar_offset_entry_t *out_staged,
+    int *out_count
+);
+bool add_sidecar_offset_locked(const sidecar_offset_entry_t *entry, bool *out_evicted);
+int prune_orphan_sidecar_locked(void);
+sidecar_match_status_t lookup_sidecar_for_main_locked(
+    const char *uuid,
+    uint64_t main_uncensor_rva,
+    uint64_t main_cvar_ptr_rva,
+    sidecar_offset_entry_t *out
+);
+cache_load_status_t load_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn
+);
+bool persist_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_write_fn_t write_fn,
+    const sidecar_offset_entry_t *opt_add,
+    bool *out_accepted,
+    bool *out_evicted
+);
 
 /* ---- Pure Result Verification API Owned by helper/result_verifier.c ---- */
 bool retail_in_t2_burst(const tracked_proc_t *p, uint64_t now_ms);

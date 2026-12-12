@@ -11,10 +11,13 @@
 #include <limits.h>
 #include <sys/stat.h>
 
-offset_entry_t g_offsets[MAX_OFFSETS];
+offset_entry_t g_offsets[MAX_OFFSETS] = {{0}};
 int g_offset_count = 0;
 bool g_cache_load_degraded = false;
 bool g_cache_dirty = false;
+sidecar_offset_entry_t g_sidecar_offsets[MAX_OFFSETS] = {{0}};
+int g_sidecar_count = 0;
+bool g_sidecar_load_degraded = false;
 static uint64_t g_offset_epoch = 0;
 static uint64_t g_cache_flushed_epoch = 0;
 static pthread_cond_t g_cache_io_cond = PTHREAD_COND_INITIALIZER;
@@ -789,5 +792,372 @@ void load_offsets(void) {
     } else if (!save_ok) {
         emit_log("警告: 偏移缓存文件初始化写入失败 (%s)", CACHE_FILE);
     }
+    /* Load optional R5 v3 sidecar independently: missing/corrupt sidecar never degrades main table */
+    cache_load_status_t sst = load_sidecar_at_ex(
+        CACHE_DIR, SIDECAR_FILE, default_cache_required_uid(), NULL
+    );
+    if (sst == CACHE_LOAD_FAILED) {
+        emit_log("提示: 扩展偏移附表读取校验失败，已自动忽略并降级使用主表 (%s)", SIDECAR_FILE);
+    }
+}
+
+/* ---- R5 Version- & Content-Bound Sidecar Cache (offsets_v3.tsv) ----
+ * Format (strictly 6 tab-separated columns):
+ *   v3\t<UUID>\t<bound_uncensor_rva>\t<bound_cvar_ptr_rva>\t<cxa_guard_rva>\t<locale_db_rva>
+ * Invariants:
+ *   - Main offsets.tsv stays strictly 3-column v2.4.7-compatible for rollback safety.
+ *   - Sidecar records are valid ONLY when schema_ver == SIDECAR_SCHEMA_VER AND the main
+ *     table contains the exact same (uuid, bound_uncensor_rva, bound_cvar_ptr_rva).
+ *   - Built-in sidecar records (indices [0..BUILTIN_SIDECAR_OFFSETS)) can never be
+ *     overwritten or evicted by disk data.
+ */
+static bool is_builtin_sidecar_uuid_locked(const char *uuid) {
+    if (!uuid) return false;
+    int lim = (g_sidecar_count < BUILTIN_SIDECAR_OFFSETS) ? g_sidecar_count : BUILTIN_SIDECAR_OFFSETS;
+    for (int i = 0; i < lim; i++) {
+        if (strcmp(g_sidecar_offsets[i].uuid, uuid) == 0) return true;
+    }
+    return false;
+}
+
+static bool main_has_exact_binding_locked(const char *uuid, uint64_t urva, uint64_t cptr) {
+    if (!uuid || !uuid[0] || urva == 0) return false;
+    for (int i = 0; i < g_offset_count; i++) {
+        if (strcmp(g_offsets[i].uuid, uuid) == 0) {
+            return (g_offsets[i].uncensor_rva == urva && g_offsets[i].cvar_ptr_rva == cptr);
+        }
+    }
+    return false;
+}
+
+void parse_sidecar_line_into_stage(
+    const char *line,
+    sidecar_offset_entry_t *staged,
+    int *inout_count
+) {
+    if (!line || !staged || !inout_count) return;
+    /* Column 1: exact schema marker "v3" */
+    const char *t1 = strchr(line, '\t');
+    if (!t1 || (size_t)(t1 - line) != 2 || memcmp(line, "v3", 2) != 0) return;
+
+    /* Column 2: UUID */
+    const char *c2 = t1 + 1;
+    const char *t2 = strchr(c2, '\t');
+    if (!t2) return;
+    size_t ulen = (size_t)(t2 - c2);
+    if (ulen == 0 || ulen >= 40) return;
+    for (size_t i = 0; i < ulen; i++) {
+        if (isspace((unsigned char)c2[i])) return;
+    }
+    char uuid[40];
+    memcpy(uuid, c2, ulen);
+    uuid[ulen] = '\0';
+
+    /* Columns 3..6: 4 strict hex uint64 fields, zero extra tabs */
+    const char *p = t2 + 1;
+    uint64_t vals[4] = {0, 0, 0, 0};
+    for (int col = 0; col < 4; col++) {
+        const char *nt = strchr(p, '\t');
+        if (col < 3) {
+            if (!nt) return;
+            size_t tlen = (size_t)(nt - p);
+            if (tlen == 0 || tlen >= 32) return;
+            char tok[32];
+            memcpy(tok, p, tlen);
+            tok[tlen] = '\0';
+            if (!parse_strict_hex_u64(tok, &vals[col])) return;
+            p = nt + 1;
+        } else {
+            if (nt != NULL) return; /* reject extra columns */
+            if (!parse_strict_hex_u64(p, &vals[col])) return;
+        }
+    }
+    if (vals[0] == 0) return; /* bound_uncensor_rva must be non-zero */
+
+    for (int i = 0; i < *inout_count; i++) {
+        if (strcmp(staged[i].uuid, uuid) == 0) {
+            /* Duplicate UUID in sidecar: ignore conflicting/duplicate trailing line */
+            return;
+        }
+    }
+    if (*inout_count >= MAX_OFFSETS) {
+        memmove(&staged[0], &staged[1], sizeof(staged[0]) * (size_t)(MAX_OFFSETS - 1));
+        *inout_count = MAX_OFFSETS - 1;
+    }
+    sidecar_offset_entry_t *dst = &staged[*inout_count];
+    memset(dst, 0, sizeof(*dst));
+    dst->schema_ver = SIDECAR_SCHEMA_VER;
+    snprintf(dst->uuid, sizeof(dst->uuid), "%s", uuid);
+    dst->bound_uncensor_rva = vals[0];
+    dst->bound_cvar_ptr_rva = vals[1];
+    dst->cxa_guard_rva      = vals[2];
+    dst->locale_db_rva      = vals[3];
+    (*inout_count)++;
+}
+
+cache_load_status_t read_sidecar_stage_from_dir(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    sidecar_offset_entry_t *out_staged,
+    int *out_count
+) {
+    if (!out_staged || !out_count) return CACHE_LOAD_FAILED;
+    *out_count = 0;
+    char filename[128];
+    if (!resolve_cache_filename_in_dir(dir, path, filename, sizeof(filename))) {
+        return CACHE_LOAD_FAILED;
+    }
+
+    bool dir_missing = false;
+    int dfd = open_verified_cache_dir(dir, false, required_uid, &dir_missing);
+    if (dfd < 0) {
+        return dir_missing ? CACHE_LOAD_MISSING : CACHE_LOAD_FAILED;
+    }
+
+    int fd = openat(dfd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    int open_err = errno;
+    close(dfd);
+    if (fd < 0) {
+        return (open_err == ENOENT) ? CACHE_LOAD_MISSING : CACHE_LOAD_FAILED;
+    }
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != required_uid ||
+        (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 || st.st_size > 256 * 1024) {
+        close(fd);
+        return CACHE_LOAD_FAILED;
+    }
+
+    char rbuf[4096];
+    char lbuf[256];
+    size_t llen = 0;
+    bool line_overflow = false;
+    for (;;) {
+        ssize_t n = read_fn ? read_fn(fd, rbuf, sizeof(rbuf)) : read(fd, rbuf, sizeof(rbuf));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            *out_count = 0;
+            return CACHE_LOAD_FAILED;
+        }
+        if (n == 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            char ch = rbuf[i];
+            if (ch == '\0') {
+                /* Fail-closed on embedded NUL corruption (mirroring 07 main-cache rule) */
+                close(fd);
+                *out_count = 0;
+                return CACHE_LOAD_FAILED;
+            }
+            if (ch == '\n') {
+                if (!line_overflow) {
+                    while (llen > 0 && lbuf[llen - 1] == '\r') llen--;
+                    lbuf[llen] = '\0';
+                    parse_sidecar_line_into_stage(lbuf, out_staged, out_count);
+                }
+                llen = 0;
+                line_overflow = false;
+            } else if (!line_overflow) {
+                if (llen + 1 < sizeof(lbuf)) {
+                    lbuf[llen++] = ch;
+                } else {
+                    line_overflow = true;
+                }
+            }
+        }
+    }
+    close(fd);
+    if (!line_overflow && llen > 0) {
+        while (llen > 0 && lbuf[llen - 1] == '\r') llen--;
+        lbuf[llen] = '\0';
+        parse_sidecar_line_into_stage(lbuf, out_staged, out_count);
+    }
+    return CACHE_LOAD_OK;
+}
+
+bool add_sidecar_offset_locked(const sidecar_offset_entry_t *entry, bool *out_evicted) {
+    if (out_evicted) *out_evicted = false;
+    if (!entry || entry->schema_ver != SIDECAR_SCHEMA_VER ||
+        !entry->uuid[0] || entry->bound_uncensor_rva == 0) {
+        return false;
+    }
+    for (int i = 0; i < g_sidecar_count; i++) {
+        if (strcmp(g_sidecar_offsets[i].uuid, entry->uuid) == 0) {
+            /* Built-in sidecar records can never be altered or overridden */
+            if (i < BUILTIN_SIDECAR_OFFSETS) {
+                return (g_sidecar_offsets[i].bound_uncensor_rva == entry->bound_uncensor_rva &&
+                        g_sidecar_offsets[i].bound_cvar_ptr_rva == entry->bound_cvar_ptr_rva &&
+                        g_sidecar_offsets[i].cxa_guard_rva == entry->cxa_guard_rva &&
+                        g_sidecar_offsets[i].locale_db_rva == entry->locale_db_rva);
+            }
+            /* Dynamic entry: replace when re-binding to current main entry */
+            g_sidecar_offsets[i] = *entry;
+            return true;
+        }
+    }
+    if (g_sidecar_count >= MAX_OFFSETS) {
+        int evict_idx = BUILTIN_SIDECAR_OFFSETS;
+        if (evict_idx >= g_sidecar_count) return false;
+        memmove(&g_sidecar_offsets[evict_idx],
+                &g_sidecar_offsets[evict_idx + 1],
+                sizeof(g_sidecar_offsets[0]) * (size_t)(g_sidecar_count - evict_idx - 1));
+        g_sidecar_count--;
+        if (out_evicted) *out_evicted = true;
+    }
+    g_sidecar_offsets[g_sidecar_count++] = *entry;
+    return true;
+}
+
+int prune_orphan_sidecar_locked(void) {
+    int removed = 0;
+    int w = 0;
+    for (int i = 0; i < g_sidecar_count; i++) {
+        bool keep = (i < BUILTIN_SIDECAR_OFFSETS) ||
+                    main_has_exact_binding_locked(g_sidecar_offsets[i].uuid,
+                                                  g_sidecar_offsets[i].bound_uncensor_rva,
+                                                  g_sidecar_offsets[i].bound_cvar_ptr_rva);
+        if (keep) {
+            if (w != i) g_sidecar_offsets[w] = g_sidecar_offsets[i];
+            w++;
+        } else {
+            removed++;
+        }
+    }
+    g_sidecar_count = w;
+    return removed;
+}
+
+sidecar_match_status_t lookup_sidecar_for_main_locked(
+    const char *uuid,
+    uint64_t main_uncensor_rva,
+    uint64_t main_cvar_ptr_rva,
+    sidecar_offset_entry_t *out
+) {
+    if (out) memset(out, 0, sizeof(*out));
+    if (!uuid || !uuid[0] || main_uncensor_rva == 0) return SIDECAR_MATCH_NO_MAIN;
+    if (!main_has_exact_binding_locked(uuid, main_uncensor_rva, main_cvar_ptr_rva)) {
+        return SIDECAR_MATCH_NO_MAIN;
+    }
+    for (int i = 0; i < g_sidecar_count; i++) {
+        if (strcmp(g_sidecar_offsets[i].uuid, uuid) == 0) {
+            if (g_sidecar_offsets[i].schema_ver == SIDECAR_SCHEMA_VER &&
+                g_sidecar_offsets[i].bound_uncensor_rva == main_uncensor_rva &&
+                g_sidecar_offsets[i].bound_cvar_ptr_rva == main_cvar_ptr_rva) {
+                if (out) *out = g_sidecar_offsets[i];
+                return SIDECAR_MATCH_VALID;
+            }
+            return SIDECAR_MATCH_STALE;
+        }
+    }
+    return SIDECAR_MATCH_MISSING;
+}
+
+static size_t format_sidecar_tsv_locked(char *buf, size_t cap) {
+    size_t pos = 0;
+    for (int i = 0; i < g_sidecar_count; i++) {
+        int n = snprintf(buf + pos, cap - pos,
+                         "v%u\t%s\t%llX\t%llX\t%llX\t%llX\n",
+                         g_sidecar_offsets[i].schema_ver,
+                         g_sidecar_offsets[i].uuid,
+                         (unsigned long long)g_sidecar_offsets[i].bound_uncensor_rva,
+                         (unsigned long long)g_sidecar_offsets[i].bound_cvar_ptr_rva,
+                         (unsigned long long)g_sidecar_offsets[i].cxa_guard_rva,
+                         (unsigned long long)g_sidecar_offsets[i].locale_db_rva);
+        if (n < 0 || (size_t)n >= cap - pos) return (size_t)-1;
+        pos += (size_t)n;
+    }
+    return pos;
+}
+
+static void load_builtin_sidecar_locked(void) {
+    g_sidecar_count = 0;
+    sidecar_offset_entry_t b_forever = {
+        SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
+        0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL
+    };
+    sidecar_offset_entry_t b_retail = {
+        SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
+        0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL
+    };
+    (void)add_sidecar_offset_locked(&b_forever, NULL);
+    (void)add_sidecar_offset_locked(&b_retail, NULL);
+}
+
+cache_load_status_t load_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn
+) {
+    cache_io_acquire();
+
+    sidecar_offset_entry_t staged[MAX_OFFSETS];
+    int nstaged = 0;
+    cache_load_status_t st = read_sidecar_stage_from_dir(dir, path, required_uid, read_fn, staged, &nstaged);
+
+    pthread_mutex_lock(&g_lock);
+    g_sidecar_load_degraded = (st == CACHE_LOAD_FAILED);
+    load_builtin_sidecar_locked();
+    if (st == CACHE_LOAD_OK) {
+        for (int i = 0; i < nstaged; i++) {
+            if (is_builtin_sidecar_uuid_locked(staged[i].uuid)) continue;
+            /* Keep all valid-schema disk entries in table so lookup_sidecar_for_main_locked
+             * can distinguish SIDECAR_MATCH_STALE vs SIDECAR_MATCH_MISSING; orphans are pruned on persist. */
+            (void)add_sidecar_offset_locked(&staged[i], NULL);
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    cache_io_release();
+    return st;
+}
+
+bool persist_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_write_fn_t write_fn,
+    const sidecar_offset_entry_t *opt_add,
+    bool *out_accepted,
+    bool *out_evicted
+) {
+    if (out_accepted) *out_accepted = false;
+    if (out_evicted) *out_evicted = false;
+
+    cache_io_acquire();
+
+    bool accepted = true;
+    bool evicted = false;
+    char out_buf[MAX_OFFSETS * 160];
+    size_t out_len = 0;
+
+    pthread_mutex_lock(&g_lock);
+    (void)prune_orphan_sidecar_locked();
+    if (opt_add) {
+        if (opt_add->schema_ver != SIDECAR_SCHEMA_VER ||
+            !main_has_exact_binding_locked(opt_add->uuid, opt_add->bound_uncensor_rva, opt_add->bound_cvar_ptr_rva)) {
+            accepted = false;
+        } else {
+            accepted = add_sidecar_offset_locked(opt_add, &evicted);
+        }
+    }
+    if (accepted) {
+        out_len = format_sidecar_tsv_locked(out_buf, sizeof(out_buf));
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    bool wrote = false;
+    if (accepted && out_len != (size_t)-1) {
+        wrote = write_fn
+            ? write_fn(dir, path, out_buf, out_len, required_uid)
+            : atomic_write_file_in_dir(dir, path, out_buf, out_len, required_uid);
+    }
+
+    cache_io_release();
+    if (out_accepted) *out_accepted = accepted;
+    if (out_evicted) *out_evicted = evicted;
+    return wrote;
 }
 
