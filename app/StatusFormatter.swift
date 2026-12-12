@@ -1,8 +1,9 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v2.4.7"
-let kExpectedHelperVer    = "2.4.7"
+let kAppVersion           = "v3.0.0-alpha.1"
+let kExpectedHelperVer    = "3.0.0-alpha.1"
+let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
 // so concurrent starters always contend on the same inode (macOS clears /var/run on reboot).
@@ -13,7 +14,105 @@ let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.he
 let kMaintLockDir         = "/var/run/cnwow-patcher-maint.lock"
 let kHideDockKey          = "CNWoWHideDockIcon"
 
-// MARK: - Typed Connection & Display State
+// MARK: - SemVer Parsing & Comparison (R16: prevents reverse-downgrade prompts against newer daemons)
+struct SemVer: Equatable, Comparable {
+    enum PrereleaseToken: Equatable, Comparable {
+        case numeric(Int)
+        case text(String)
+
+        static func < (lhs: PrereleaseToken, rhs: PrereleaseToken) -> Bool {
+            switch (lhs, rhs) {
+            case (.numeric(let a), .numeric(let b)): return a < b
+            case (.numeric, .text):                  return true
+            case (.text, .numeric):                  return false
+            case (.text(let a), .text(let b)):       return a < b
+            }
+        }
+    }
+
+    let major: Int
+    let minor: Int
+    let patch: Int
+    let prerelease: [PrereleaseToken]
+
+    static func parse(_ raw: String) -> SemVer? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("v") || s.hasPrefix("V") {
+            s.removeFirst()
+        }
+        guard !s.isEmpty else { return nil }
+        // Strip optional +build metadata (ignored for SemVer precedence)
+        if let plusIdx = s.firstIndex(of: "+") {
+            s = String(s[..<plusIdx])
+        }
+        let corePart: String
+        let prePart: String?
+        if let dashIdx = s.firstIndex(of: "-") {
+            corePart = String(s[..<dashIdx])
+            let afterDash = String(s[s.index(after: dashIdx)...])
+            guard !afterDash.isEmpty else { return nil }
+            prePart = afterDash
+        } else {
+            corePart = s
+            prePart = nil
+        }
+
+        let nums = corePart.split(separator: ".", omittingEmptySubsequences: false)
+        guard nums.count == 2 || nums.count == 3 else { return nil }
+        var parsedNums: [Int] = []
+        for tok in nums {
+            guard !tok.isEmpty, tok.allSatisfy({ $0 >= "0" && $0 <= "9" }), let val = Int(tok) else {
+                return nil
+            }
+            parsedNums.append(val)
+        }
+        let maj = parsedNums[0]
+        let min = parsedNums[1]
+        let pat = (parsedNums.count == 3) ? parsedNums[2] : 0
+
+        var preTokens: [PrereleaseToken] = []
+        if let pre = prePart {
+            let parts = pre.split(separator: ".", omittingEmptySubsequences: false)
+            for p in parts {
+                guard !p.isEmpty else { return nil }
+                if p.allSatisfy({ $0 >= "0" && $0 <= "9" }), let iv = Int(p) {
+                    preTokens.append(.numeric(iv))
+                } else if p.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") || $0 == "-" }) {
+                    preTokens.append(.text(String(p)))
+                } else {
+                    return nil
+                }
+            }
+        }
+        return SemVer(major: maj, minor: min, patch: pat, prerelease: preTokens)
+    }
+
+    static func < (lhs: SemVer, rhs: SemVer) -> Bool {
+        if lhs.major != rhs.major { return lhs.major < rhs.major }
+        if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
+        if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+        if lhs.prerelease.isEmpty && rhs.prerelease.isEmpty { return false }
+        if lhs.prerelease.isEmpty { return false } // release > prerelease
+        if rhs.prerelease.isEmpty { return true }  // prerelease < release
+        let count = min(lhs.prerelease.count, rhs.prerelease.count)
+        for i in 0..<count {
+            if lhs.prerelease[i] != rhs.prerelease[i] {
+                return lhs.prerelease[i] < rhs.prerelease[i]
+            }
+        }
+        return lhs.prerelease.count < rhs.prerelease.count
+    }
+}
+
+enum DaemonVersionRelation: Equatable {
+    case exact
+    case older
+    case newer
+    case legacyOnDemand
+    case unknown
+}
+
+// MARK: - Typed Connection, Instance & Display State
 enum ConnectionPhase: Equatable {
     case disconnected
     case handshaking
@@ -39,6 +138,23 @@ enum SIPDebugStatus: Equatable {
     case restricted
 }
 
+/// Anonymous per-instance state delivered atomically via Protocol v2 (SNAP_BEGIN/INST/SNAP_END).
+/// Privacy invariant: contains zero raw PIDs, executable paths, memory addresses, or character names.
+struct HelperInstanceState: Equatable {
+    let id: UInt64
+    let flavor: String          // "forever" | "retail" | unknown
+    let state: String           // "active" | "locked" | "need_restart" | "calibrating" | "pinning" | ...
+    let needRestart: Bool
+    let restartReason: String   // "none" | "already_running" | "new_build_calibrated" | "unverified" | ...
+    let persisted: Bool
+    let firstEffect: String     // "na" | "unknown" | "verified" | "locked" | "failed"
+    let retailPatch: Int?       // nil for "na" (Forever or non-applicable); 0..6 for Retail
+    let retailCoverage: String  // "na" | "unknown" | "partial" | "complete" | "undecided" | "conflict"
+    let retailStability: String // "na" | "unchecked" | "pending" | "confirmed" | "invalidated"
+    let launchEpoch: Int64
+    let confirmEpoch: Int64
+}
+
 struct HelperState: Equatable {
     var phase: ConnectionPhase = .disconnected
     var daemonMode = false
@@ -57,18 +173,68 @@ struct HelperState: Equatable {
     var retailPatchState = 0   // 0=scanning, 1=confirmed_stable, 2=gave_up, 3=write_failed, 4=partial, 5=confirm_unverified, 6=written_verifying
     var anyPermDenied = false  // true if any running proc hit EPERM/EACCES even when another proc outranks it
 
+    // Protocol v2 negotiation, atomic snapshot ordering & freshness metadata (R10/R11)
+    var serverAdvertisedProto = 1
+    var serverAdvertisedInstV1 = false
+    var negotiatedProto = 1
+    var hasInstanceSnapshots = false
+    var protocolIncompatible = false
+    var serverEpoch: UInt64 = 0
+    var snapshotSeq: UInt64 = 0
+    var workerTickSeq: UInt64 = 0
+    var workerAgeMs: Int64 = -1
+    var capTruncated = false
+    var instances: [HelperInstanceState] = []
+    var lastPeerResponseAt: Date? = nil
+    var lastValidSnapshotAt: Date? = nil
+    var isStateStale = false
+    var staleReason = ""
+
     var sipOK: Bool {
         get { sipStatus == .allowed }
         set { sipStatus = newValue ? .allowed : .restricted }
     }
 
     var isConnected: Bool { phase == .ready }
-    var isDaemonOutdated: Bool {
-        phase == .ready && (!daemonMode || helperVersion != kExpectedHelperVer)
+
+    var daemonVersionRelation: DaemonVersionRelation {
+        guard phase == .ready else { return .unknown }
+        guard daemonMode else { return .legacyOnDemand }
+        if helperVersion == kExpectedHelperVer { return .exact }
+        guard let actual = SemVer.parse(helperVersion),
+              let expected = SemVer.parse(kExpectedHelperVer) else {
+            return .unknown
+        }
+        if actual < expected { return .older }
+        if actual > expected { return .newer }
+        return .exact
     }
+
+    var isDaemonNewer: Bool {
+        phase == .ready && daemonVersionRelation == .newer
+    }
+
+    var isDaemonOutdated: Bool {
+        guard phase == .ready else { return false }
+        switch daemonVersionRelation {
+        case .legacyOnDemand, .older, .unknown:
+            return true
+        case .exact, .newer:
+            return false
+        }
+    }
+
+    var isLegacySummaryOnly: Bool {
+        phase == .ready && !hasInstanceSnapshots && !protocolIncompatible &&
+        (isDaemonOutdated || (serverAdvertisedProto < 2 && lastValidSnapshotAt != nil))
+    }
+
     var hasPermDenied: Bool {
-        phase == .ready && gameRunning &&
-        (anyPermDenied || uncensorState == "perm_denied" || foreverState == "perm_denied" || retailState == "perm_denied")
+        guard phase == .ready && gameRunning else { return false }
+        if anyPermDenied || uncensorState == "perm_denied" || foreverState == "perm_denied" || retailState == "perm_denied" {
+            return true
+        }
+        return instances.contains(where: { $0.state == "perm_denied" })
     }
 }
 
@@ -92,7 +258,274 @@ struct BottomHint: Equatable {
 
 // MARK: - Pure UI Status Formatter (Fully Unit-Testable)
 enum StatusFormatter {
-    static func format(_ st: HelperState) -> DisplayStatus {
+    private static let knownStates: Set<String> = [
+        "active", "locked", "partial", "perm_denied", "region_unknown",
+        "pinning", "calibrating", "need_restart", "failed", "paused", "non_cn"
+    ]
+
+    static func formatClockTime(_ date: Date, timeZone: TimeZone = .current) -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = timeZone
+        fmt.dateFormat = "HH:mm:ss"
+        return fmt.string(from: date)
+    }
+
+    static func formatShortClockTime(epochSeconds: Int64, timeZone: TimeZone = .current) -> String {
+        guard epochSeconds > 0 else { return "--:--" }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = timeZone
+        fmt.dateFormat = "HH:mm"
+        return fmt.string(from: Date(timeIntervalSince1970: TimeInterval(epochSeconds)))
+    }
+
+    static func retailPatchDetailV2(_ code: Int?) -> (label: String, isFinalConfirmed: Bool, isProblem: Bool, isUnknown: Bool) {
+        guard let code = code else { return ("", true, false, false) }
+        switch code {
+        case 0: return ("12.0 扫描中", false, false, false)
+        case 1: return ("12.0 已确认", true, false, false)
+        case 2: return ("12.0 未匹配", false, true, false)
+        case 3: return ("12.0 写入失败", false, true, false)
+        case 4: return ("12.0 部分生效", false, true, false)
+        case 5: return ("12.0 末轮未复核", false, true, false)
+        case 6: return ("12.0 复核中", false, false, false)
+        default: return ("12.0 状态未知", false, true, true)
+        }
+    }
+
+    static func restartDetailText(reason: String, persisted: Bool) -> String {
+        switch reason {
+        case "new_build_calibrated":
+            return persisted ? "新版本已识别并缓存，请重启游戏生效" : "新版本已识别（未落盘，重开后台需重校），请重启游戏"
+        case "already_running":
+            return "启动早于后台服务，请重启一次游戏"
+        case "unverified":
+            return "首次结果未验证，请重启一次游戏"
+        default:
+            return "反和谐需在游戏启动前开启，请重启一次游戏"
+        }
+    }
+
+    /// Anonymous per-instance line for status bar menu / detail list (R10/R11/§2.2).
+    static func formatInstanceLine(_ inst: HelperInstanceState, index: Int, timeZone: TimeZone = .current) -> String {
+        let flavorLabel: String
+        switch inst.flavor {
+        case "forever": flavorLabel = "无限服"
+        case "retail":  flavorLabel = "正式服"
+        default:        flavorLabel = "未知客户端"
+        }
+        let launchStr = formatShortClockTime(epochSeconds: inst.launchEpoch, timeZone: timeZone)
+        let prefix = "\(flavorLabel) #\(index) (\(launchStr))"
+
+        let stateText: String
+        if !knownStates.contains(inst.state) {
+            stateText = "状态未知"
+        } else {
+            switch inst.state {
+            case "active":
+                if inst.flavor == "retail", let rp = inst.retailPatch {
+                    let rd = retailPatchDetailV2(rp)
+                    stateText = "已验证 · \(rd.label)"
+                } else {
+                    stateText = "已验证"
+                }
+            case "locked":
+                if inst.flavor == "retail", let rp = inst.retailPatch {
+                    let rd = retailPatchDetailV2(rp)
+                    stateText = "已锁定(未读回 CVar) · \(rd.label)"
+                } else {
+                    stateText = "已锁定(未读回 CVar)"
+                }
+            case "need_restart":
+                stateText = "需重启 · \(restartDetailText(reason: inst.restartReason, persisted: inst.persisted))"
+            case "calibrating":
+                stateText = "校准中…"
+            case "pinning":
+                stateText = "锁定中…"
+            case "failed":
+                stateText = "未命中"
+            case "perm_denied":
+                stateText = "磁盘权限受限"
+            case "region_unknown":
+                stateText = "区服未知（已跳过）"
+            case "paused":
+                stateText = "已暂停（原版）"
+            case "non_cn":
+                stateText = "外服已跳过"
+            case "partial":
+                stateText = "部分生效"
+            default:
+                stateText = "状态未知"
+            }
+        }
+
+        if inst.confirmEpoch > 0 && (inst.state == "active" || inst.state == "locked") {
+            let confirmStr = formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
+            return "\(prefix) · \(stateText) · 确认于 \(confirmStr)"
+        }
+        return "\(prefix) · \(stateText)"
+    }
+
+    static func formatInstanceLines(_ st: HelperState, timeZone: TimeZone = .current) -> [String] {
+        guard st.phase == .ready && st.hasInstanceSnapshots else { return [] }
+        var lines: [String] = []
+        var flavorCounters: [String: Int] = [:]
+        for inst in st.instances {
+            let nextIdx = (flavorCounters[inst.flavor] ?? 0) + 1
+            flavorCounters[inst.flavor] = nextIdx
+            lines.append(formatInstanceLine(inst, index: nextIdx, timeZone: timeZone))
+        }
+        if st.capTruncated {
+            lines.append("注意：已达追踪上限，部分运行窗口可能未完整列出")
+        }
+        return lines
+    }
+
+    private static func instanceBadgeV2(_ inst: HelperInstanceState) -> (label: String, isGreenFinal: Bool, isGreenProgress: Bool, isRed: Bool) {
+        guard knownStates.contains(inst.state) else {
+            return ("状态未知", false, false, false)
+        }
+        switch inst.state {
+        case "active":
+            if inst.flavor == "retail", let rp = inst.retailPatch {
+                let rd = retailPatchDetailV2(rp)
+                if rd.isUnknown { return ("状态未知", false, false, false) }
+                if rd.isProblem { return (rd.label, false, false, rp == 3) }
+                if rd.isFinalConfirmed { return ("已确认(12.0)", true, false, false) }
+                return ("已生效(\(rd.label))", false, true, false)
+            }
+            return ("已验证", true, false, false)
+        case "non_cn":
+            return ("外服跳过", true, false, false)
+        case "locked":         return ("已锁定(未验证)", false, false, false)
+        case "need_restart":   return ("需重启", false, false, false)
+        case "calibrating":    return ("校准中", false, false, false)
+        case "pinning":        return ("锁定中", false, false, false)
+        case "perm_denied":    return ("磁盘权限受限", false, false, false)
+        case "region_unknown": return ("区服未知", false, false, false)
+        case "paused":         return ("已暂停", false, false, false)
+        case "partial":        return ("部分生效", false, false, false)
+        case "failed":         return ("未命中", false, false, true)
+        default:               return ("状态未知", false, false, false)
+        }
+    }
+
+    private static func formatV2Instances(_ st: HelperState) -> DisplayStatus {
+        let truncSuffix = st.capTruncated ? "（已达追踪上限）" : ""
+        if st.instances.count == 1, let only = st.instances.first {
+            let badge = instanceBadgeV2(only)
+            if !knownStates.contains(only.state) {
+                let text = "检测到未知运行状态\(truncSuffix)"
+                return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+            }
+            if only.state == "need_restart" {
+                let text = "\(restartDetailText(reason: only.restartReason, persisted: only.persisted))\(truncSuffix)"
+                return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+            }
+            if only.state == "active" && only.flavor == "retail" {
+                let rd = retailPatchDetailV2(only.retailPatch)
+                let text: String
+                let tone: StatusTone
+                let tray: TrayMode
+                if rd.isUnknown {
+                    text = "正式服载入界面状态未知\(truncSuffix)"
+                    tone = .orange; tray = .ready
+                } else if only.retailPatch == 1 {
+                    text = "已生效 · 正式服反和谐 + 12.0 载入界面已确认\(truncSuffix)"
+                    tone = st.capTruncated ? .orange : .green
+                    tray = st.capTruncated ? .ready : .active
+                } else if only.retailPatch == 6 {
+                    text = "已生效 · 正式服反和谐 + 12.0 载入界面复核中…\(truncSuffix)"
+                    tone = st.capTruncated ? .orange : .green
+                    tray = .ready
+                } else if only.retailPatch == 5 {
+                    text = "已生效 · 正式服反和谐 + 载入界面已写入（末轮复核未验证）\(truncSuffix)"
+                    tone = .orange; tray = .ready
+                } else if only.retailPatch == 3 {
+                    text = "已生效 · 正式服反和谐 + 载入界面写入失败\(truncSuffix)"
+                    tone = .orange; tray = .ready
+                } else if only.retailPatch == 2 {
+                    text = "已生效 · 正式服反和谐 + 载入界面未匹配\(truncSuffix)"
+                    tone = .orange; tray = .ready
+                } else if only.retailPatch == 4 {
+                    text = "已生效 · 正式服反和谐 + 部分载入界面生效\(truncSuffix)"
+                    tone = .orange; tray = .ready
+                } else {
+                    text = "已生效 · 正式服反和谐 + 载入界面扫描中…\(truncSuffix)"
+                    tone = st.capTruncated ? .orange : .green
+                    tray = .ready
+                }
+                let menuTitle = (tray == .active) ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
+                return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
+            }
+            if only.state == "active" && only.flavor == "forever" {
+                let text = "已生效 · 反和谐已验证 (overrideArchive = 0)\(truncSuffix)"
+                let tone: StatusTone = st.capTruncated ? .orange : .green
+                let tray: TrayMode = st.capTruncated ? .ready : .active
+                let menuTitle = (tray == .active) ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
+                return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
+            }
+            // Fall through for single-window standard states (locked, failed, perm_denied, region_unknown, paused, non_cn, calibrating, pinning)
+            if badge.isRed {
+                let text = "反和谐未命中，请重启游戏重试（查看日志）\(truncSuffix)"
+                return DisplayStatus(text: text, tone: .red, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+            }
+        }
+
+        // Multi-instance (same-flavor or cross-flavor): summarize accurately without collapsing mixed same-flavor states!
+        var foreverInsts: [HelperInstanceState] = []
+        var retailInsts: [HelperInstanceState] = []
+        var otherInsts: [HelperInstanceState] = []
+        for inst in st.instances {
+            switch inst.flavor {
+            case "forever": foreverInsts.append(inst)
+            case "retail":  retailInsts.append(inst)
+            default:        otherInsts.append(inst)
+            }
+        }
+
+        func summarizeGroup(_ group: [HelperInstanceState], name: String, showCount: Bool) -> String {
+            var order: [String] = []
+            var counts: [String: Int] = [:]
+            for inst in group {
+                let lbl = instanceBadgeV2(inst).label
+                if counts[lbl] == nil { order.append(lbl) }
+                counts[lbl, default: 0] += 1
+            }
+            if group.count == 1, let onlyLbl = order.first {
+                return "\(name)：\(onlyLbl)"
+            }
+            if order.count == 1, let onlyLbl = order.first {
+                return showCount ? "\(name) \(group.count) 个窗口：全部\(onlyLbl)" : "\(name)：\(group.count) \(onlyLbl)"
+            }
+            let breakdown = order.map { "\($0 == "" ? "运行中" : "\(counts[$0] ?? 0) \($0)")" }.joined(separator: " / ")
+            return showCount ? "\(name) \(group.count) 个窗口：\(breakdown)" : "\(name)：\(breakdown)"
+        }
+
+        let singleFlavorOnly = ((foreverInsts.isEmpty ? 0 : 1) + (retailInsts.isEmpty ? 0 : 1) + (otherInsts.isEmpty ? 0 : 1)) == 1
+        var segs: [String] = []
+        if !foreverInsts.isEmpty { segs.append(summarizeGroup(foreverInsts, name: "无限服", showCount: singleFlavorOnly)) }
+        if !retailInsts.isEmpty  { segs.append(summarizeGroup(retailInsts, name: "正式服", showCount: singleFlavorOnly)) }
+        if !otherInsts.isEmpty   { segs.append(summarizeGroup(otherInsts, name: "未知端", showCount: singleFlavorOnly)) }
+        let text = segs.joined(separator: " · ") + truncSuffix
+
+        var anyRed = false
+        var allGreenFinal = !st.instances.isEmpty && !st.capTruncated
+        var allGreenOrProgress = !st.instances.isEmpty && !st.capTruncated
+        for inst in st.instances {
+            let b = instanceBadgeV2(inst)
+            if b.isRed { anyRed = true }
+            if !b.isGreenFinal { allGreenFinal = false }
+            if !(b.isGreenFinal || b.isGreenProgress) { allGreenOrProgress = false }
+        }
+        let tone: StatusTone = anyRed ? .red : (allGreenOrProgress ? .green : .orange)
+        let tray: TrayMode = allGreenFinal ? .active : .ready
+        let menuTitle = (tray == .active) ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
+        return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
+    }
+
+    static func format(_ st: HelperState, timeZone: TimeZone = .current) -> DisplayStatus {
         if st.phase == .handshaking {
             let text = "正在与后台服务握手验证…"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · 握手中…")
@@ -100,6 +533,19 @@ enum StatusFormatter {
         if st.phase != .ready {
             let text = "后台服务未连接，请点击右下角「安装后台服务」"
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+        if st.protocolIncompatible {
+            let text = "后台协议版本不兼容（只读模式，请使用配套版本）"
+            return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+        if st.isStateStale {
+            let text: String
+            if let lastAt = st.lastValidSnapshotAt {
+                text = "后台暂未更新（上次确认于 \(formatClockTime(lastAt, timeZone: timeZone))）"
+            } else {
+                text = "后台暂未更新，正在等待最新状态…"
+            }
+            return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         }
         switch st.sipStatus {
         case .restricted:
@@ -116,6 +562,17 @@ enum StatusFormatter {
             let tone: StatusTone = st.enabled ? .gray : .orange
             let tray: TrayMode = st.enabled ? .ready : .paused
             return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+
+        // Protocol v2 per-instance path (R10/R11/R12): disambiguates same-flavor multi-box, restart reasons, and code 6 vs 1
+        if st.hasInstanceSnapshots && !st.instances.isEmpty {
+            if st.instances.count > 1 ||
+               st.capTruncated ||
+               st.instances[0].state == "need_restart" ||
+               (st.instances[0].flavor == "retail" && st.instances[0].state == "active") ||
+               !knownStates.contains(st.instances[0].state) {
+                return formatV2Instances(st)
+            }
         }
 
         let retailSuffix: String
@@ -161,7 +618,7 @@ enum StatusFormatter {
                 case "failed":         return "未命中"
                 case "paused":         return "已暂停"
                 case "non_cn":         return "外服跳过"
-                default:               return "运行中"
+                default:               return "状态未知"
                 }
             }
             let text = "无限服：\(shortBadge(fState, isRetail: false)) · 正式服：\(shortBadge(rState, isRetail: true))"
@@ -239,12 +696,21 @@ enum StatusFormatter {
             let menuTitle = allVerified ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
             return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
         default:
-            let text = "检测到运行中游戏 (\(st.procCount) 个进程)"
+            let text = "检测到运行中游戏 (\(st.procCount) 个进程，状态未知)"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         }
     }
 
     static func daemonLabel(_ st: HelperState) -> String {
+        if st.protocolIncompatible {
+            return "后台协议不兼容"
+        }
+        if st.isDaemonNewer {
+            return "后台版本较新 (\(st.helperVersion))"
+        }
+        if st.isStateStale {
+            return "后台常驻 · 暂未更新"
+        }
         if !st.enabled {
             return "后台常驻 · 已暂停"
         }
@@ -255,6 +721,18 @@ enum StatusFormatter {
     }
 
     static func bottomHint(_ st: HelperState) -> BottomHint {
+        if st.protocolIncompatible {
+            return BottomHint(
+                text: "当前界面与后台协议主版本不兼容（只读），请升级至配套版本",
+                tone: .orange
+            )
+        }
+        if st.isStateStale {
+            return BottomHint(
+                text: "后台暂未返回最新有效状态，正在等待连接或工作线程恢复…",
+                tone: .orange
+            )
+        }
         if st.hasPermDenied {
             return BottomHint(
                 text: "请勾选 \(kLaunchDaemonLabel) 放行外置盘，再重启游戏",
@@ -265,6 +743,12 @@ enum StatusFormatter {
             return BottomHint(
                 text: "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效",
                 tone: .muted
+            )
+        }
+        if st.isLegacySummaryOnly && st.gameRunning {
+            return BottomHint(
+                text: "当前连接旧版后台，仅有总体状态（更新后台服务后可查看逐窗口状态）",
+                tone: .orange
             )
         }
         if st.bnetRunning {

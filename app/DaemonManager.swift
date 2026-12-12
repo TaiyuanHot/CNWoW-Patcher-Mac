@@ -48,6 +48,7 @@ enum DaemonPrimaryAction: Equatable {
     case update
     case reinstall
     case uninstall
+    case newerDaemon
 }
 
 struct DaemonControlsState: Equatable {
@@ -102,7 +103,7 @@ extension DaemonMaintenanceHost {
     func isTrayMenuRoleEnabled(_ role: DaemonTrayMenuRole) -> Bool {
         switch role {
         case .toggleEnable:
-            return daemonSession.latestState.isConnected
+            return daemonSession.latestState.isConnected && !daemonSession.latestState.protocolIncompatible
         case .maintenancePrimary:
             return daemonSession.controlsState(installed: isDaemonInstalled()).menuDaemonEnabled
         case .maintenanceUninstall:
@@ -348,6 +349,28 @@ struct DaemonLifecycleSession {
                 buttonTitle: btnTitle,
                 buttonEnabled: false,
                 menuDaemonTitle: menuTitle,
+                menuDaemonEnabled: false,
+                menuUninstallHidden: true,
+                menuUninstallEnabled: false
+            )
+        }
+        if latestState.isDaemonNewer {
+            return DaemonControlsState(
+                primaryAction: .newerDaemon,
+                buttonTitle: "后台版本较新",
+                buttonEnabled: false,
+                menuDaemonTitle: "后台版本较新 (\(latestState.helperVersion))，请使用配套新版维护",
+                menuDaemonEnabled: false,
+                menuUninstallHidden: true,
+                menuUninstallEnabled: false
+            )
+        }
+        if latestState.protocolIncompatible && !latestState.isDaemonOutdated {
+            return DaemonControlsState(
+                primaryAction: .newerDaemon,
+                buttonTitle: "协议不兼容",
+                buttonEnabled: false,
+                menuDaemonTitle: "后台协议不兼容（只读），请使用配套版本",
                 menuDaemonEnabled: false,
                 menuUninstallHidden: true,
                 menuUninstallEnabled: false

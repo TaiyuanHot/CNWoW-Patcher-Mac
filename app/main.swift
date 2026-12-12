@@ -103,6 +103,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var logTextView: NSTextView?
     private var statusItem: NSStatusItem!
     private var statusMenuInfoItem: NSMenuItem!
+    private var statusMenuInstanceItems: [NSMenuItem] = []
     private var statusMenuBnetItem: NSMenuItem!
     private var statusMenuEnableItem: NSMenuItem!
     private var statusMenuHideDockItem: NSMenuItem!
@@ -162,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var probingLocalSIP = false
     private var uncensorEnabled = true
     private var pollTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
 
     private var bundledHelperPath: String {
         let bundled = Bundle.main.bundlePath + "/Contents/Helpers/cnwow-helper"
@@ -202,7 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.client.isConnected {
-                self.client.sendCommand("PING")
+                self.client.sendPingAndCheckFreshness()
             } else if !self.client.isSocketOpen && !self.daemonOpInProgress {
                 if self.client.connect() {
                     self.appendLog("[系统] 已重新连接到后台服务")
@@ -211,6 +213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                     self.refreshLocalIndicators()
                 }
             }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.client.markWakeFromSleep()
         }
     }
 
@@ -561,12 +571,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         lblHint.textColor = bnet ? .hintGold : .textMuted
         statusItem.button?.image = makeTrayImage(mode: .paused)
         statusMenuInfoItem.title = ind.menuInfoTitle
+        updateTrayInstanceItems(HelperState())
+    }
+
+    private func updateTrayInstanceItems(_ st: HelperState) {
+        guard let menu = statusItem?.menu, let infoItem = statusMenuInfoItem else { return }
+        for item in statusMenuInstanceItems {
+            menu.removeItem(item)
+        }
+        statusMenuInstanceItems.removeAll()
+        guard st.phase == .ready else { return }
+        var lines: [String] = []
+        if st.hasInstanceSnapshots && !st.instances.isEmpty {
+            lines = StatusFormatter.formatInstanceLines(st)
+        } else if st.isLegacySummaryOnly && st.gameRunning {
+            lines = ["仅有总体状态（当前为旧版后台，更新后可查看逐窗口状态）"]
+        }
+        guard !lines.isEmpty else { return }
+        let baseIdx = menu.index(of: infoItem)
+        guard baseIdx >= 0 else { return }
+        for (offset, text) in lines.enumerated() {
+            let item = NSMenuItem(title: "  · \(text)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.insertItem(item, at: baseIdx + 1 + offset)
+            statusMenuInstanceItems.append(item)
+        }
     }
 
     private func applyState(_ st: HelperState) {
         latestState = st
-        swEnable.isEnabled = st.isConnected
-        statusMenuEnableItem?.isEnabled = st.isConnected
+        let canControl = st.isConnected && !st.protocolIncompatible
+        swEnable.isEnabled = canControl
+        statusMenuEnableItem?.isEnabled = canControl
         let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : "退出界面"
         statusMenuQuitItem?.title = quitTitle
         appMenuQuitItem?.title = quitTitle
@@ -580,6 +616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lblStatus.toolTip = disp.text
             statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
             statusMenuInfoItem.title = disp.menuTitle
+            updateTrayInstanceItems(st)
             updateDaemonButtonTitle()
             return
         }
@@ -612,9 +649,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lblSIP.stringValue = "SIP 状态：检测失败"
         }
 
-        dotHelper.color = st.isConnected ? (st.isDaemonOutdated ? .dotOrange : .dotGreen) : .dotOrange
+        let helperWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.protocolIncompatible || st.isStateStale
+        dotHelper.color = helperWarn ? .dotOrange : .dotGreen
         if !st.isConnected {
             lblHelper.stringValue = "后台服务：未连接"
+        } else if st.protocolIncompatible {
+            lblHelper.stringValue = "后台协议不兼容（只读）"
+        } else if st.isDaemonNewer {
+            lblHelper.stringValue = "后台版本较新 (\(st.helperVersion))"
         } else if st.isDaemonOutdated {
             let verLabel = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
             lblHelper.stringValue = st.daemonMode ? "后台服务待更新 (\(verLabel))" : "检测到旧按需服务，请安装常驻"
@@ -635,10 +677,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         let disp = StatusFormatter.format(st)
         lblStatus.stringValue = disp.text
-        lblStatus.toolTip = disp.text
+        let instLines = StatusFormatter.formatInstanceLines(st)
+        lblStatus.toolTip = instLines.isEmpty ? disp.text : ([disp.text] + instLines).joined(separator: "\n")
         dotStatus.color = .forTone(disp.tone)
         statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
         statusMenuInfoItem.title = disp.menuTitle
+        updateTrayInstanceItems(st)
         updateDaemonButtonTitle()
     }
 
@@ -750,6 +794,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         switch daemonSession.controlsState(installed: installed).primaryAction {
         case .busy:
             appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
+        case .newerDaemon:
+            appendLog("[提示] 当前后台服务版本较新或协议不兼容，请使用配套新版应用维护")
         case .uninstall:
             performUninstallDaemon()
         case .install, .update, .reinstall:
@@ -759,7 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     // MARK: - User Actions
     @objc private func onSwitchEnableChanged() {
-        guard latestState.isConnected else {
+        guard latestState.isConnected && !latestState.protocolIncompatible else {
             swEnable.state = uncensorEnabled ? .on : .off
             return
         }
@@ -769,7 +815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func onMenuToggleEnable() {
-        guard latestState.isConnected else { return }
+        guard latestState.isConnected && !latestState.protocolIncompatible else { return }
         let next = !uncensorEnabled
         uncensorEnabled = next
         swEnable.state = next ? .on : .off
