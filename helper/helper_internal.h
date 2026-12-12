@@ -89,9 +89,103 @@ typedef enum {
     BIN_ID_REJECTED = 2, /* instance/binary identity rejected or worker failed to start */
 } bin_id_state_t;
 
+typedef enum {
+    RESTART_REASON_NONE                 = 0,
+    RESTART_REASON_ALREADY_RUNNING      = 1, /* game was already running before helper started */
+    RESTART_REASON_NEW_BUILD_CALIBRATED = 2, /* newly calibrated unknown build (first_effect=unknown) */
+    RESTART_REASON_UNVERIFIED           = 3, /* first-launch effect could not be verified */
+} restart_reason_t;
+
+typedef enum {
+    FIRST_EFFECT_NA       = 0, /* skipped, paused, or not applicable */
+    FIRST_EFFECT_UNKNOWN  = 1, /* calibrated on unknown build or unverified */
+    FIRST_EFFECT_VERIFIED = 2, /* overrideArchive=0 verified after Phase 1 */
+    FIRST_EFFECT_LOCKED   = 3, /* default byte locked, CVar readback unavailable */
+    FIRST_EFFECT_FAILED   = 4, /* pin failed or CVar remained non-zero */
+} first_effect_state_t;
+
+typedef enum {
+    RV_COV_UNKNOWN   = 0,
+    RV_COV_PARTIAL   = 1,
+    RV_COV_COMPLETE  = 2,
+    RV_COV_UNDECIDED = 3, /* truncated / overflowed / capture gap */
+    RV_COV_CONFLICT  = 4, /* content conflict or revoked session */
+} rv_coverage_state_t;
+
+typedef enum {
+    RV_STAB_UNCHECKED   = 0,
+    RV_STAB_PENDING     = 1,
+    RV_STAB_CONFIRMED   = 2,
+    RV_STAB_INVALIDATED = 3, /* mutated or generation changed after prior confirm */
+} rv_stability_state_t;
+
+#define RV_MAX_HITS 64
+
+typedef struct {
+    uint64_t val_addr;
+    uint64_t desc_addr;
+    uint32_t cur_val;
+} rv_hit_entry_t;
+
+typedef struct {
+    rv_hit_entry_t items[RV_MAX_HITS];
+    int count;
+    uint64_t generation;
+    bool capacity_overflow;     /* R13: >= 65 distinct val_addr encountered */
+    bool node_budget_truncated; /* R13: BFS node budget exhausted */
+    bool capture_gap;           /* R13: snapshot/region read incomplete */
+    bool same_addr_conflict;    /* R13: duplicate val_addr with differing desc_addr or cur_val */
+} rv_hit_set_t;
+
+typedef enum {
+    RV_DIFF_EXACT_MATCH        = 0,
+    RV_DIFF_MISMATCH           = 1,
+    RV_DIFF_UNDECIDED          = 2, /* overflow / truncation / capture gap */
+    RV_DIFF_CONTENT_CONFLICT   = 3, /* same val_addr with different desc_addr or cur_val */
+    RV_DIFF_GEN_CONFLICT       = 4, /* generation mismatch between ref and cand */
+    RV_DIFF_BOTH_EMPTY_UNPROVEN = 5, /* both empty with no independent non-empty expectation */
+} rv_diff_verdict_t;
+
+typedef struct {
+    int intersection;
+    int ref_only;
+    int cand_only;
+    int content_mismatch;
+    bool generation_mismatch;
+    bool any_overflow_or_gap;
+    rv_diff_verdict_t verdict;
+} rv_diff_result_t;
+
+typedef struct {
+    bool session_valid;
+    bool sample_complete;
+    bool expected_set_closed;
+    bool cand_equals_expected;
+    bool partial_subset_seen;
+    bool any_conflict;
+    bool prior_confirmed;
+    bool recheck_clean_same_gen;
+    bool content_or_gen_changed;
+    bool phase_ended_or_retriggerable;
+} rv_contract_input_t;
+
+typedef struct {
+    rv_coverage_state_t coverage;
+    rv_stability_state_t stability;
+    bool allow_fallback_to_legacy;
+    bool allow_stop_waiting;
+    bool stop_immediately;
+} rv_contract_output_t;
+
 typedef struct {
     pid_t pid;
     uint64_t start_time_us;
+    uint64_t instance_id;       /* R10: monotonic unique ID within daemon server_epoch */
+    uint64_t session_gen;       /* R4: bumped/revoked to reject stale callbacks */
+    bool session_revoked;       /* R4: per-instance revocation barrier */
+    time_t launch_epoch_s;      /* R10: wall-clock launch timestamp for UI disambiguation */
+    time_t last_confirm_epoch_s;/* R11: wall-clock timestamp of last real instance confirmation */
+    uint64_t last_confirm_ms;   /* R11: monotonic timestamp of last real instance confirmation */
     cnwow_flavor_t flavor;
     char path[4096];
     bin_id_state_t bin_id_state;
@@ -101,6 +195,9 @@ typedef struct {
     int32_t cvar_val_after;     /* 0 = verified active, >0 = missed, -1 = unknown */
     bool calibrating;
     bool need_restart;
+    restart_reason_t restart_reason;
+    first_effect_state_t first_effect;
+    bool cal_persisted;         /* R3/R12: distinguishes in-memory accept vs disk persistence */
     bool paused_launch;         /* launched while anti-censorship was paused */
     bool non_cn_skipped;        /* portal != CN: non-CN servers are uncensored & unblocked natively */
     bool region_unknown;        /* Config.wtf missing or no valid portal: fail-closed skip */
@@ -128,6 +225,8 @@ typedef struct {
     bool retail_write_failed;   /* true if mach_vm_write failed on a matched parsed record */
     bool retail_done;           /* true after final confirmation pass -> stop all scanning */
     bool retail_gave_up;
+    rv_coverage_state_t retail_coverage;
+    rv_stability_state_t retail_stability;
 } tracked_proc_t;
 
 typedef struct {
@@ -239,6 +338,7 @@ extern uint64_t g_watch_wake_seq;
 extern uint64_t g_retail_wake_seq;
 extern tracked_proc_t g_procs[MAX_PROCS];
 extern int g_proc_count;
+extern uint64_t g_next_instance_id;
 extern bool g_bnet_running;
 extern bool g_uncensor_enabled;
 extern bool g_fast_gear;
@@ -248,6 +348,7 @@ bool helper_is_running(void);
 void helper_request_stop(void);
 uint64_t wall_now_us(void);
 uint64_t helper_monotonic_ms(void);
+uint64_t alloc_instance_id_locked(void);
 
 /* ---- Shared State & API Owned by helper/ipc_server.c ---- */
 extern client_slot_t g_clients[MAX_CLIENTS];
@@ -390,6 +491,10 @@ bool persist_sidecar_at_ex(
 );
 
 /* ---- Pure Result Verification API Owned by helper/result_verifier.c ---- */
+void rv_hit_set_init(rv_hit_set_t *s, uint64_t generation);
+void rv_hit_set_add(rv_hit_set_t *s, uint64_t val_addr, uint64_t desc_addr, uint32_t cur_val);
+void rv_compare_sets(const rv_hit_set_t *ref, const rv_hit_set_t *cand, rv_diff_result_t *out);
+void rv_evaluate_contract(const rv_contract_input_t *in, rv_contract_output_t *out);
 bool retail_in_t2_burst(const tracked_proc_t *p, uint64_t now_ms);
 int retail_stats_parsed_patched(const cnwow_retail_scan_t *stats);
 retail_plan_t retail_plan_next(
@@ -428,6 +533,7 @@ bool real_pin_target_binary(
     cnwow_pin_report_t *rep
 );
 void set_tracked_bin_id_state(pid_t pid, uint64_t start_time_us, bin_id_state_t state);
+void revoke_tracked_session_locked(tracked_proc_t *p);
 bool is_tracked_bin_id_verified(pid_t pid, uint64_t expected_start_us);
 void run_uncensor_target_with_ops(
     pid_t pid,

@@ -24,6 +24,7 @@ uint64_t g_retail_wake_seq = 0;
 
 tracked_proc_t g_procs[MAX_PROCS] = {{0}};
 int g_proc_count = 0;
+uint64_t g_next_instance_id = 1;
 
 bool g_bnet_running = false;
 bool g_uncensor_enabled = true;
@@ -54,6 +55,11 @@ uint64_t helper_monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+uint64_t alloc_instance_id_locked(void) {
+    if (g_next_instance_id == 0) g_next_instance_id = 1;
+    return g_next_instance_id++;
 }
 
 

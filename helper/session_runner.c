@@ -222,14 +222,36 @@ typedef struct {
 typedef struct {
     pid_t pid;
     uint64_t start_time_us;
+    uint64_t instance_id;
+    uint64_t session_gen;
     cnwow_flavor_t flavor;
     uint64_t rva;
 } phase1_ctx_t;
 
+void revoke_tracked_session_locked(tracked_proc_t *p) {
+    if (!p) return;
+    p->session_revoked = true;
+    p->bin_id_state = BIN_ID_REJECTED;
+    p->session_gen++;
+}
+
+static bool proc_matches_session_locked(
+    const tracked_proc_t *p,
+    pid_t pid,
+    uint64_t start_time_us,
+    uint64_t instance_id,
+    uint64_t session_gen
+) {
+    if (!p || p->pid != pid || p->start_time_us != start_time_us) return false;
+    if (instance_id != 0 && p->instance_id != instance_id) return false;
+    if (session_gen != 0 && p->session_gen != session_gen) return false;
+    return true;
+}
+
 static void apply_identity_fail_locked(tracked_proc_t *p, cnwow_id_fail_t id_fail) {
     if (!p) return;
     if (id_fail == CNWOW_ID_FAIL_MISMATCH) {
-        p->bin_id_state = BIN_ID_REJECTED;
+        revoke_tracked_session_locked(p);
     } else if (id_fail == CNWOW_ID_FAIL_UNREADABLE && p->bin_id_state == BIN_ID_VERIFIED) {
         p->bin_id_state = BIN_ID_PENDING;
     }
@@ -237,18 +259,43 @@ static void apply_identity_fail_locked(tracked_proc_t *p, cnwow_id_fail_t id_fai
 
 static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     const phase1_ctx_t *ctx = (const phase1_ctx_t *)vctx;
+    uint64_t now_ms = helper_monotonic_ms();
+    time_t now_s = time(NULL);
+    bool applied = false;
+
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_proc_count; i++) {
-        if (g_procs[i].pid == ctx->pid && g_procs[i].start_time_us == ctx->start_time_us) {
-            if (rep->identity_fail != CNWOW_ID_FAIL_NONE) {
-                apply_identity_fail_locked(&g_procs[i], rep->identity_fail);
-            }
-            g_procs[i].pin_done = true;
-            g_procs[i].pin_ok = rep->ok;
-            g_procs[i].cvar_val_after = rep->cvar_val_after;
+        if (!proc_matches_session_locked(&g_procs[i], ctx->pid, ctx->start_time_us,
+                                         ctx->instance_id, ctx->session_gen)) {
+            continue;
         }
+        if (g_procs[i].session_revoked) {
+            /* R4: Discard stale callback for an already-revoked instance */
+            break;
+        }
+        applied = true;
+        if (rep->identity_fail != CNWOW_ID_FAIL_NONE) {
+            apply_identity_fail_locked(&g_procs[i], rep->identity_fail);
+        }
+        g_procs[i].pin_done = true;
+        g_procs[i].pin_ok = rep->ok;
+        g_procs[i].cvar_val_after = rep->cvar_val_after;
+        if (rep->ok && rep->cvar_val_after == 0) {
+            g_procs[i].first_effect = FIRST_EFFECT_VERIFIED;
+            g_procs[i].last_confirm_ms = now_ms;
+            g_procs[i].last_confirm_epoch_s = now_s;
+        } else if (rep->ok && rep->cvar_val_after < 0) {
+            g_procs[i].first_effect = FIRST_EFFECT_LOCKED;
+            g_procs[i].last_confirm_ms = now_ms;
+            g_procs[i].last_confirm_epoch_s = now_s;
+        } else {
+            g_procs[i].first_effect = FIRST_EFFECT_FAILED;
+        }
+        break;
     }
     pthread_mutex_unlock(&g_lock);
+
+    if (!applied) return;
 
     if (rep->ok) {
         const char *mode_str = rep->used_remap ? "共享内存直写" : "内核直写";
@@ -281,11 +328,15 @@ void set_tracked_bin_id_state(pid_t pid, uint64_t start_time_us, bin_id_state_t 
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
-            g_procs[i].bin_id_state = state;
-            if (state == BIN_ID_VERIFIED &&
-                g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
-                g_uncensor_enabled) {
-                wake_retail = true;
+            if (state == BIN_ID_REJECTED) {
+                revoke_tracked_session_locked(&g_procs[i]);
+            } else if (!g_procs[i].session_revoked) {
+                g_procs[i].bin_id_state = state;
+                if (state == BIN_ID_VERIFIED &&
+                    g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
+                    g_uncensor_enabled) {
+                    wake_retail = true;
+                }
             }
             break;
         }
@@ -303,7 +354,7 @@ bool is_tracked_bin_id_verified(pid_t pid, uint64_t expected_start_us) {
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].pid == pid && g_procs[i].start_time_us == expected_start_us) {
-            ok = (g_procs[i].bin_id_state == BIN_ID_VERIFIED);
+            ok = (g_procs[i].bin_id_state == BIN_ID_VERIFIED && !g_procs[i].session_revoked);
             break;
         }
     }
@@ -432,8 +483,13 @@ void run_uncensor_target_with_ops(
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_proc_count; i++) {
                 if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
-                    g_procs[i].calibrating = false;
-                    g_procs[i].need_restart = true;
+                    if (!g_procs[i].session_revoked) {
+                        g_procs[i].calibrating = false;
+                        g_procs[i].need_restart = true;
+                        g_procs[i].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
+                        g_procs[i].first_effect = FIRST_EFFECT_UNKNOWN;
+                        g_procs[i].cal_persisted = cache_saved;
+                    }
                 }
             }
             pthread_mutex_unlock(&g_lock);
@@ -448,8 +504,10 @@ void run_uncensor_target_with_ops(
                     g_procs[i].calibrating = false;
                     g_procs[i].pin_done = true;
                     g_procs[i].pin_ok = false;
+                    g_procs[i].first_effect = FIRST_EFFECT_FAILED;
                     if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
                         g_procs[i].bin_id_state == BIN_ID_VERIFIED &&
+                        !g_procs[i].session_revoked &&
                         g_uncensor_enabled) {
                         wake_retail = true;
                     }
@@ -484,7 +542,18 @@ void run_uncensor_target_with_ops(
      * independent of whether pin_target succeeds or fails. */
     set_tracked_bin_id_state(pid, start_time_us, BIN_ID_VERIFIED);
 
-    phase1_ctx_t pctx = { pid, start_time_us, flavor, rva };
+    uint64_t inst_id = 0, sess_gen = 0;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == start_time_us) {
+            inst_id = g_procs[i].instance_id;
+            sess_gen = g_procs[i].session_gen;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+
+    phase1_ctx_t pctx = { pid, start_time_us, inst_id, sess_gen, flavor, rva };
     cnwow_pin_report_t rep;
     memset(&rep, 0, sizeof(rep));
     ops->pin_target(pid, start_time_us, &bin, rva, cvar_ptr_rva, on_uncensor_phase1, &pctx, &rep);
@@ -621,6 +690,8 @@ void *retail_thread(void *arg) {
     while (helper_is_running()) {
         pid_t todo_pid[MAX_PROCS];
         uint64_t todo_start[MAX_PROCS];
+        uint64_t todo_inst_id[MAX_PROCS];
+        uint64_t todo_session_gen[MAX_PROCS];
         retail_plan_t todo_plan[MAX_PROCS];
         uint64_t todo_t2_addrs[MAX_PROCS][CNWOW_RETAIL_MAX_RAW_ADDRS];
         int todo_t2_count[MAX_PROCS];
@@ -662,6 +733,10 @@ void *retail_thread(void *arg) {
                 } else if (plan == RETAIL_PLAN_DONE_SINGLE) {
                     bool bcast_one = false;
                     bool confirmed = retail_finish_single_copy(&g_procs[i], &bcast_one);
+                    if (confirmed) {
+                        g_procs[i].last_confirm_ms = now_ms;
+                        g_procs[i].last_confirm_epoch_s = time(NULL);
+                    }
                     if (bcast_one) single_need_broadcast = true;
                     single_done_pids[nsingle] = g_procs[i].pid;
                     single_done_peak[nsingle] = g_procs[i].retail_parsed_peak;
@@ -676,6 +751,8 @@ void *retail_thread(void *arg) {
                     }
                     todo_pid[ntodo] = g_procs[i].pid;
                     todo_start[ntodo] = g_procs[i].start_time_us;
+                    todo_inst_id[ntodo] = g_procs[i].instance_id;
+                    todo_session_gen[ntodo] = g_procs[i].session_gen;
                     todo_plan[ntodo] = plan;
                     todo_t2_count[ntodo] = 0;
                     if (plan == RETAIL_PLAN_SCAN_NEAR_T2) {
@@ -741,10 +818,19 @@ void *retail_thread(void *arg) {
 
             pthread_mutex_lock(&g_lock);
             for (int j = 0; j < g_proc_count; j++) {
-                if (g_procs[j].pid == todo_pid[i] && g_procs[j].start_time_us == todo_start[i]) {
+                if (proc_matches_session_locked(&g_procs[j], todo_pid[i], todo_start[i],
+                                                todo_inst_id[i], todo_session_gen[i])) {
+                    if (g_procs[j].session_revoked || g_procs[j].bin_id_state != BIN_ID_VERIFIED) {
+                        /* R4: Session was revoked while scan was in-flight -> discard stale scan result */
+                        break;
+                    }
                     found = true;
                     evt = retail_apply_scan_result(&g_procs[j], todo_plan[i], &stats, done_ms,
                                                    &need_broadcast);
+                    if (evt == RETAIL_EVT_CONFIRM_DONE) {
+                        g_procs[j].last_confirm_ms = done_ms;
+                        g_procs[j].last_confirm_epoch_s = time(NULL);
+                    }
                     is_done_now = g_procs[j].retail_done;
                     peak_now = g_procs[j].retail_parsed_peak;
                     t2_count_now = g_procs[j].retail_t2_count;

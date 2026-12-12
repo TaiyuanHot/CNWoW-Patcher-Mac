@@ -1928,7 +1928,17 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
-        /* (d) Current live & verified instance #2 proceeds cleanly */
+        /* (c2) R4 monotonic revocation: a revoked session MUST refuse resurrection via set_tracked_bin_id_state */
+        set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
+        assert(!is_tracked_bin_id_verified(8888, 2000000ULL));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(g_mock_retail_op_calls == 0);
+
+        /* (d) Fresh live & verified instance #2 proceeds cleanly */
+        pthread_mutex_lock(&g_lock);
+        g_procs[0].session_revoked = false;
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        pthread_mutex_unlock(&g_lock);
         set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
         assert(retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 1 && rstats.patched == 1);
@@ -1965,6 +1975,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         g_id_test.pin_calls = 0;
         snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
         pthread_mutex_lock(&g_lock);
+        g_procs[0].session_revoked = false;
         g_procs[0].bin_id_state = BIN_ID_PENDING;
         g_procs[0].pin_done = false;
         g_procs[0].pin_ok = false;
@@ -2035,6 +2046,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                 snprintf(g_02a_late_fixture, sizeof(g_02a_late_fixture), "%s", fail_unreadable ? "" : other_fix);
 
                 pthread_mutex_lock(&g_lock);
+                g_procs[0].session_revoked = false;
                 g_procs[0].bin_id_state = BIN_ID_PENDING;
                 g_procs[0].calibrating = false;
                 g_procs[0].need_restart = false;
@@ -2077,6 +2089,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                     pthread_mutex_lock(&g_lock);
                     g_procs[0].pid = 8890;
                     g_procs[0].start_time_us = 3000000ULL;
+                    g_procs[0].session_revoked = false;
                     g_procs[0].bin_id_state = BIN_ID_PENDING;
                     g_procs[0].calibrating = false;
                     g_procs[0].need_restart = false;
@@ -2133,6 +2146,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                         pthread_mutex_lock(&g_lock);
                         g_procs[0].pid = spid;
                         g_procs[0].start_time_us = sstart;
+                        g_procs[0].session_revoked = false;
                         g_procs[0].bin_id_state = BIN_ID_PENDING;
                         g_procs[0].calibrating = false;
                         g_procs[0].need_restart = false;
@@ -4390,6 +4404,250 @@ static void test_sidecar_r5(const char *tmpdir) {
     printf("  [OK] R5 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, stale/orphan/corrupt/NUL/evict/builtin\n");
 }
 
+static void test_result_verifier_r6_r13(void) {
+    /* 1. R13: 1 vs 1 different address */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x100CULL, 0x2000ULL, 6);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_MISMATCH && d.intersection == 0 && d.ref_only == 1 && d.cand_only == 1);
+    }
+
+    /* 2. R13: 64 vs 63 (first 63 identical) -> catches 64th diff cleanly without overflow */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        for (uint64_t i = 0; i < 64; i++) rv_hit_set_add(&a, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        for (uint64_t i = 0; i < 63; i++) rv_hit_set_add(&b, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        assert(!a.capacity_overflow && !b.capacity_overflow);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_MISMATCH && d.intersection == 63 && d.ref_only == 1 && d.cand_only == 0);
+    }
+
+    /* 3. R13: 65 vs 64 (first 64 identical) -> MUST mark capacity_overflow & RV_DIFF_UNDECIDED! */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        for (uint64_t i = 0; i < 65; i++) rv_hit_set_add(&a, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        for (uint64_t i = 0; i < 64; i++) rv_hit_set_add(&b, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        assert(a.capacity_overflow && !b.capacity_overflow);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.any_overflow_or_gap && d.verdict == RV_DIFF_UNDECIDED);
+    }
+
+    /* 4. R13: 65 vs 65 (only 65th differs) -> both overflow -> RV_DIFF_UNDECIDED */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        for (uint64_t i = 0; i < 64; i++) {
+            rv_hit_set_add(&a, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+            rv_hit_set_add(&b, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        }
+        rv_hit_set_add(&a, 0x90000ULL, 0x20000ULL, 6);
+        rv_hit_set_add(&b, 0x91000ULL, 0x20000ULL, 6);
+        assert(a.capacity_overflow && b.capacity_overflow);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_UNDECIDED);
+    }
+
+    /* 5. R13: Same val_addr with different cur_val OR different desc_addr -> RV_DIFF_CONTENT_CONFLICT */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1004ULL, 0x2000ULL, 11);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_CONTENT_CONFLICT && d.intersection == 1 && d.content_mismatch == 1);
+
+        rv_hit_set_init(&b, 1);
+        rv_hit_set_add(&b, 0x1004ULL, 0x3000ULL, 6);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_CONTENT_CONFLICT && d.intersection == 1 && d.content_mismatch == 1);
+
+        /* Duplicate within same set with conflicting cur_val */
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 11);
+        assert(a.same_addr_conflict);
+    }
+
+    /* 6. R13: Generation mismatch, both empty, node truncation preserving seen diffs, A/B vs A/C */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 2);
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1004ULL, 0x2000ULL, 6);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.generation_mismatch && d.verdict == RV_DIFF_GEN_CONFLICT);
+
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_BOTH_EMPTY_UNPROVEN);
+
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&a, 0x100CULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1014ULL, 0x2000ULL, 6); /* {A,B} vs {A,C}: same cardinality, different set */
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_MISMATCH && d.intersection == 1 && d.ref_only == 1 && d.cand_only == 1);
+
+        b.node_budget_truncated = true;
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_UNDECIDED && d.ref_only == 1 && d.cand_only == 1);
+    }
+
+    /* 7. R6 formal contract evaluation */
+    {
+        rv_contract_input_t in;
+        rv_contract_output_t out;
+
+        /* Revoked session -> conflict, stop immediately, no fallback */
+        memset(&in, 0, sizeof(in));
+        in.session_valid = false;
+        in.prior_confirmed = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.coverage == RV_COV_CONFLICT && out.stability == RV_STAB_INVALIDATED &&
+               out.stop_immediately && !out.allow_fallback_to_legacy && !out.allow_stop_waiting);
+
+        /* Partial hit -> allow fallback, do NOT stop waiting */
+        memset(&in, 0, sizeof(in));
+        in.session_valid = true;
+        in.sample_complete = true;
+        in.partial_subset_seen = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.coverage == RV_COV_PARTIAL && out.stability == RV_STAB_PENDING &&
+               out.allow_fallback_to_legacy && !out.allow_stop_waiting);
+
+        /* Complete + confirmed + phase ended -> stop waiting cleanly, no fallback */
+        memset(&in, 0, sizeof(in));
+        in.session_valid = true;
+        in.sample_complete = true;
+        in.expected_set_closed = true;
+        in.cand_equals_expected = true;
+        in.recheck_clean_same_gen = true;
+        in.phase_ended_or_retriggerable = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.coverage == RV_COV_COMPLETE && out.stability == RV_STAB_CONFIRMED &&
+               !out.allow_fallback_to_legacy && out.allow_stop_waiting);
+
+        /* Mutation after confirm -> invalidated, cannot stop waiting */
+        in.content_or_gen_changed = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.stability == RV_STAB_INVALIDATED && !out.allow_stop_waiting);
+    }
+
+    printf("  [OK] R6/R13 pure result_verifier: 63/64/65 overflow, content/gen conflict, empty-unproven & contract\n");
+}
+
+static bool pin_revoke_midflight_stub(
+    pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+    uint64_t rva, uint64_t cvar_ptr_rva, cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx, cnwow_pin_report_t *rep
+) {
+    (void)bin; (void)rva; (void)cvar_ptr_rva;
+    /* Revoke the instance BEFORE delivering Phase 1 callback -> callback MUST be discarded! */
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == expected_start_us) {
+            revoke_tracked_session_locked(&g_procs[i]);
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    memset(rep, 0, sizeof(*rep));
+    rep->ok = true;
+    rep->cvar_val_after = 0;
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return true;
+}
+
+static bool stub_r4_verify_true(pid_t pid, uint64_t st) { (void)pid; (void)st; return true; }
+static bool stub_r4_inspect_ok(const char *path, bool scan, cnwow_binary_info_t *out, char *err, size_t cap) {
+    (void)path; (void)scan; (void)err; (void)cap;
+    memset(out, 0, sizeof(*out));
+    out->valid = true;
+    snprintf(out->uuid_str, sizeof(out->uuid_str), "5289A0CD-ACD6-3AF0-82C4-2528928A1C50");
+    out->data_rva_start = 0x3B00000ULL;
+    out->data_rva_end   = 0x6500000ULL;
+    return true;
+}
+static bool stub_r4_inspect_running_ok(pid_t pid, uint64_t st, const char *path, bool scan,
+                                       cnwow_binary_info_t *out, char *err, size_t cap) {
+    (void)pid; (void)st;
+    return stub_r4_inspect_ok(path, scan, out, err, cap);
+}
+
+static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
+    char cdir[512], mfile[600], cmd[700];
+    uid_t my_uid = geteuid();
+    snprintf(cdir, sizeof(cdir), "%s/cache_r4", tmpdir);
+    snprintf(mfile, sizeof(mfile), "%s/offsets.tsv", cdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", cdir, cdir, cdir);
+    assert(system(cmd) == 0);
+    bool save_ok = false;
+    assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING);
+
+    /* 1. Dual Forever instances: revoking A mid-pin discards A's stale callback and leaves B untouched! */
+    pthread_mutex_lock(&g_lock);
+    g_proc_count = 2;
+    memset(g_procs, 0, sizeof(g_procs));
+    g_procs[0].pid = 7001; g_procs[0].start_time_us = 1700000001000000ULL;
+    g_procs[0].instance_id = alloc_instance_id_locked(); g_procs[0].session_gen = 1;
+    g_procs[0].flavor = CNWOW_FLAVOR_FOREVER; g_procs[0].pin_started = true; g_procs[0].cvar_val_after = -1;
+
+    g_procs[1].pid = 7002; g_procs[1].start_time_us = 1700000002000000ULL;
+    g_procs[1].instance_id = alloc_instance_id_locked(); g_procs[1].session_gen = 1;
+    g_procs[1].flavor = CNWOW_FLAVOR_FOREVER; g_procs[1].bin_id_state = BIN_ID_VERIFIED;
+    g_procs[1].pin_done = true; g_procs[1].pin_ok = true; g_procs[1].cvar_val_after = 0;
+    g_procs[1].first_effect = FIRST_EFFECT_VERIFIED;
+    assert(g_procs[0].instance_id != g_procs[1].instance_id);
+    /* Forever MUST NEVER be eligible for Retail track */
+    assert(!retail_proc_eligible_locked(&g_procs[1]));
+    pthread_mutex_unlock(&g_lock);
+
+    uncensor_target_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.verify_instance = stub_r4_verify_true;
+    ops.inspect_disk    = stub_r4_inspect_ok;
+    ops.inspect_running = stub_r4_inspect_running_ok;
+    ops.pin_target      = pin_revoke_midflight_stub;
+
+    run_uncensor_target_with_ops(7001, 1700000001000000ULL, CNWOW_FLAVOR_FOREVER,
+                                 "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft",
+                                 &ops, cdir, mfile, my_uid);
+
+    pthread_mutex_lock(&g_lock);
+    /* A was revoked mid-flight: stale Phase 1 callback was discarded (pin_done stays false!), gen bumped */
+    assert(g_procs[0].session_revoked);
+    assert(g_procs[0].bin_id_state == BIN_ID_REJECTED);
+    assert(g_procs[0].session_gen == 2);
+    assert(!g_procs[0].pin_done && !g_procs[0].pin_ok);
+    /* B remains 100% untouched & verified */
+    assert(!g_procs[1].session_revoked);
+    assert(g_procs[1].bin_id_state == BIN_ID_VERIFIED);
+    assert(g_procs[1].pin_done && g_procs[1].pin_ok && g_procs[1].cvar_val_after == 0);
+    assert(g_procs[1].first_effect == FIRST_EFFECT_VERIFIED);
+
+    /* Retail instance becomes ineligible immediately on revocation */
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[0].bin_id_state = BIN_ID_VERIFIED;
+    g_procs[0].session_revoked = false;
+    assert(retail_proc_eligible_locked(&g_procs[0]));
+    revoke_tracked_session_locked(&g_procs[0]);
+    assert(!retail_proc_eligible_locked(&g_procs[0]));
+    pthread_mutex_unlock(&g_lock);
+    assert(!is_tracked_bin_id_verified(7001, 1700000001000000ULL));
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+    assert(system(cmd) == 0);
+    printf("  [OK] R4/R12 per-instance revocation, stale-callback discard & Forever isolation\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -4420,6 +4678,8 @@ int main(int argc, char **argv) {
     test_offset_cache(argv[1]);
     test_07_nul_corrupted_cache_lines(argv[1]);
     test_sidecar_r5(argv[1]);
+    test_result_verifier_r6_r13();
+    test_session_revocation_and_r12_attribution(argv[1]);
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_calibration_e2e_retry_and_cache(argv[1]);
     test_04c_submit_rejection_vs_write_error(argv[1]);

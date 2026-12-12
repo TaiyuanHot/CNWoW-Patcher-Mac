@@ -2,6 +2,136 @@
 
 #include <string.h>
 
+/* ---- R6 / Q5 / R13 Pure Implementation-Agnostic Verification & Set-Diff Primitives ---- */
+void rv_hit_set_init(rv_hit_set_t *s, uint64_t generation) {
+    if (!s) return;
+    memset(s, 0, sizeof(*s));
+    s->generation = generation;
+}
+
+void rv_hit_set_add(rv_hit_set_t *s, uint64_t val_addr, uint64_t desc_addr, uint32_t cur_val) {
+    if (!s || val_addr == 0) return;
+    for (int i = 0; i < s->count; i++) {
+        if (s->items[i].val_addr == val_addr) {
+            /* Same address with differing descriptor or value is an explicit content conflict */
+            if ((desc_addr != 0 && s->items[i].desc_addr != 0 && s->items[i].desc_addr != desc_addr) ||
+                s->items[i].cur_val != cur_val) {
+                s->same_addr_conflict = true;
+            } else if (desc_addr != 0 && s->items[i].desc_addr == 0) {
+                s->items[i].desc_addr = desc_addr;
+            }
+            return;
+        }
+    }
+    if (s->count >= RV_MAX_HITS) {
+        /* R13: Never silently drop the 65th distinct hit — always mark capacity overflow */
+        s->capacity_overflow = true;
+        return;
+    }
+    s->items[s->count].val_addr = val_addr;
+    s->items[s->count].desc_addr = desc_addr;
+    s->items[s->count].cur_val = cur_val;
+    s->count++;
+}
+
+void rv_compare_sets(const rv_hit_set_t *ref, const rv_hit_set_t *cand, rv_diff_result_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!ref || !cand) {
+        out->any_overflow_or_gap = true;
+        out->verdict = RV_DIFF_UNDECIDED;
+        return;
+    }
+    out->generation_mismatch = (ref->generation != cand->generation);
+    out->any_overflow_or_gap = (ref->capacity_overflow || cand->capacity_overflow ||
+                                ref->node_budget_truncated || cand->node_budget_truncated ||
+                                ref->capture_gap || cand->capture_gap);
+
+    for (int i = 0; i < ref->count; i++) {
+        bool matched = false;
+        for (int j = 0; j < cand->count; j++) {
+            if (cand->items[j].val_addr == ref->items[i].val_addr) {
+                matched = true;
+                out->intersection++;
+                if (cand->items[j].cur_val != ref->items[i].cur_val ||
+                    cand->items[j].desc_addr != ref->items[i].desc_addr) {
+                    out->content_mismatch++;
+                }
+                break;
+            }
+        }
+        if (!matched) out->ref_only++;
+    }
+    for (int j = 0; j < cand->count; j++) {
+        bool matched = false;
+        for (int i = 0; i < ref->count; i++) {
+            if (ref->items[i].val_addr == cand->items[j].val_addr) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) out->cand_only++;
+    }
+
+    if (out->generation_mismatch) {
+        out->verdict = RV_DIFF_GEN_CONFLICT;
+    } else if (out->any_overflow_or_gap) {
+        /* R13: Preserve already-observed ref_only/cand_only/content_mismatch counts, verdict UNDECIDED */
+        out->verdict = RV_DIFF_UNDECIDED;
+    } else if (ref->same_addr_conflict || cand->same_addr_conflict || out->content_mismatch > 0) {
+        out->verdict = RV_DIFF_CONTENT_CONFLICT;
+    } else if (out->ref_only > 0 || out->cand_only > 0) {
+        out->verdict = RV_DIFF_MISMATCH;
+    } else if (ref->count == 0 && cand->count == 0) {
+        /* R13: Both empty without independent non-empty expectation cannot prove completeness */
+        out->verdict = RV_DIFF_BOTH_EMPTY_UNPROVEN;
+    } else {
+        out->verdict = RV_DIFF_EXACT_MATCH;
+    }
+}
+
+void rv_evaluate_contract(const rv_contract_input_t *in, rv_contract_output_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!in || !in->session_valid || in->any_conflict) {
+        out->coverage = RV_COV_CONFLICT;
+        out->stability = in && in->prior_confirmed ? RV_STAB_INVALIDATED : RV_STAB_UNCHECKED;
+        out->allow_fallback_to_legacy = false; /* Never lower validation on revoked/conflicting session */
+        out->allow_stop_waiting = false;
+        out->stop_immediately = true;
+        return;
+    }
+    if (!in->sample_complete) {
+        out->coverage = RV_COV_UNDECIDED;
+        out->stability = in->content_or_gen_changed ? RV_STAB_INVALIDATED : RV_STAB_PENDING;
+        out->allow_fallback_to_legacy = true;
+        out->allow_stop_waiting = false;
+        return;
+    }
+    if (in->expected_set_closed && in->cand_equals_expected) {
+        out->coverage = RV_COV_COMPLETE;
+    } else if (in->partial_subset_seen) {
+        out->coverage = RV_COV_PARTIAL;
+    } else {
+        out->coverage = RV_COV_UNKNOWN;
+    }
+
+    if (in->content_or_gen_changed) {
+        out->stability = RV_STAB_INVALIDATED;
+    } else if (out->coverage == RV_COV_COMPLETE && in->recheck_clean_same_gen) {
+        out->stability = RV_STAB_CONFIRMED;
+    } else if (out->coverage == RV_COV_COMPLETE || out->coverage == RV_COV_PARTIAL) {
+        out->stability = RV_STAB_PENDING;
+    } else {
+        out->stability = RV_STAB_UNCHECKED;
+    }
+
+    out->allow_fallback_to_legacy = (out->coverage != RV_COV_COMPLETE);
+    out->allow_stop_waiting = (out->coverage == RV_COV_COMPLETE &&
+                               out->stability == RV_STAB_CONFIRMED &&
+                               in->phase_ended_or_retriggerable);
+}
+
 bool retail_in_t2_burst(const tracked_proc_t *p, uint64_t now_ms) {
     return (p && !p->retail_patched && !p->retail_done && !p->retail_gave_up &&
             p->retail_t2_count > 0 && p->retail_t2_first_ms > 0 &&
@@ -132,14 +262,20 @@ bool retail_finish_single_copy(tracked_proc_t *p, bool *out_broadcast) {
     p->retail_done = true;
     if (p->retail_write_failed) {
         p->retail_confirmed = false;
+        p->retail_coverage = RV_COV_CONFLICT;
+        p->retail_stability = RV_STAB_INVALIDATED;
         return false;
     }
     if (p->retail_patched && p->retail_single_verified) {
         p->retail_confirmed = true;
         p->retail_unverified = false;
+        p->retail_coverage = RV_COV_COMPLETE;
+        p->retail_stability = RV_STAB_CONFIRMED;
     } else {
         p->retail_confirmed = false;
         p->retail_unverified = true;
+        p->retail_coverage = p->retail_patched ? RV_COV_PARTIAL : RV_COV_UNKNOWN;
+        p->retail_stability = RV_STAB_PENDING;
     }
     if (out_broadcast) *out_broadcast = true;
     return p->retail_confirmed;
@@ -198,6 +334,8 @@ retail_evt_t retail_apply_scan_result(
         bool still_writing = (parsed_writes > 0);
         if (missing_copies || still_writing) {
             p->retail_confirmed = false;
+            p->retail_coverage = (stats->parsed_matched > 0) ? RV_COV_PARTIAL : RV_COV_UNKNOWN;
+            p->retail_stability = still_writing ? RV_STAB_INVALIDATED : RV_STAB_PENDING;
             if (since_first < RETAIL_COMPLETION_LIMIT_MS) {
                 if (p->retail_write_failed && !missing_copies) {
                     p->retail_write_failed = false;
@@ -217,6 +355,8 @@ retail_evt_t retail_apply_scan_result(
         p->retail_unverified = false;
         p->retail_confirmed = true;
         p->retail_done = true;
+        p->retail_coverage = RV_COV_COMPLETE;
+        p->retail_stability = RV_STAB_CONFIRMED;
         if (out_broadcast) *out_broadcast = true;
         return RETAIL_EVT_CONFIRM_DONE;
     }
@@ -231,17 +371,23 @@ retail_evt_t retail_apply_scan_result(
         if (stats->parsed_matched > p->retail_parsed_peak) {
             p->retail_parsed_peak = stats->parsed_matched;
         }
+        p->retail_coverage = (p->retail_parsed_peak >= RETAIL_EXPECTED_PARSED) ? RV_COV_COMPLETE : RV_COV_PARTIAL;
         if (parsed_writes > 0) {
             p->retail_last_write_ms = done_ms;
             p->retail_single_verified = false;
+            p->retail_stability = was_patched ? RV_STAB_INVALIDATED : RV_STAB_PENDING;
         } else if (was_patched && stats->parsed_matched >= p->retail_parsed_peak) {
             uint64_t stable_since = p->retail_last_write_ms ? p->retail_last_write_ms : p->retail_first_parsed_ms;
             if (stable_since > 0 && done_ms >= stable_since &&
                 (done_ms - stable_since) >= RETAIL_CONFIRM_DELAY_MS) {
                 p->retail_single_verified = true;
+                p->retail_stability = RV_STAB_CONFIRMED;
+            } else {
+                p->retail_stability = RV_STAB_PENDING;
             }
         } else {
             p->retail_single_verified = false;
+            p->retail_stability = RV_STAB_PENDING;
         }
         if (p->retail_parsed_peak >= RETAIL_EXPECTED_PARSED) {
             p->parsed_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
@@ -266,6 +412,7 @@ bool retail_proc_eligible_locked(const tracked_proc_t *p) {
     return (p &&
             p->flavor == CNWOW_FLAVOR_RETAIL &&
             p->bin_id_state == BIN_ID_VERIFIED &&
+            !p->session_revoked &&
             !p->paused_launch &&
             !p->need_restart &&
             !p->calibrating &&

@@ -46,9 +46,15 @@ static void init_boot_tracked_proc(
     uint64_t boot_us,
     int *need_restart_cnt
 ) {
+    uint64_t keep_id = tp->instance_id;
     memset(tp, 0, sizeof(*tp));
     tp->pid = proc->pid;
     tp->start_time_us = proc->start_time_us;
+    tp->instance_id = keep_id ? keep_id : alloc_instance_id_locked();
+    tp->session_gen = 1;
+    tp->launch_epoch_s = (proc->start_time_us > 0)
+                             ? (time_t)(proc->start_time_us / 1000000ULL)
+                             : (time_t)(boot_us / 1000000ULL);
     tp->flavor = proc->flavor;
     snprintf(tp->path, sizeof(tp->path), "%s", proc->path);
     tp->cvar_val_after = -1;
@@ -69,7 +75,11 @@ static void init_boot_tracked_proc(
     tp->region_perm_denied = (reg == REGION_PERM_DENIED);
     tp->region_unknown = (reg == REGION_UNKNOWN);
     tp->need_restart   = (reg == REGION_CN);
-    if (tp->need_restart && need_restart_cnt) (*need_restart_cnt)++;
+    if (tp->need_restart) {
+        tp->restart_reason = RESTART_REASON_ALREADY_RUNNING;
+        tp->first_effect = FIRST_EFFECT_UNKNOWN;
+        if (need_restart_cnt) (*need_restart_cnt)++;
+    }
     uint64_t age_ms = (proc->start_time_us > 0 && boot_us > proc->start_time_us)
                           ? ((boot_us - proc->start_time_us) / 1000ULL)
                           : 0;
@@ -283,6 +293,11 @@ void watch_step(
         memset(tp, 0, sizeof(*tp));
         tp->pid = cur[i].pid;
         tp->start_time_us = cur[i].start_time_us;
+        tp->instance_id = alloc_instance_id_locked();
+        tp->session_gen = 1;
+        tp->launch_epoch_s = (cur[i].start_time_us > 0)
+                                 ? (time_t)(cur[i].start_time_us / 1000000ULL)
+                                 : (time_t)(now_us / 1000000ULL);
         tp->flavor = cur[i].flavor;
         snprintf(tp->path, sizeof(tp->path), "%s", cur[i].path);
         tp->cvar_val_after = -1;
@@ -304,10 +319,12 @@ void watch_step(
             tp->paused_launch = true;
         } else {
             tp->pin_started = true;
+            tp->first_effect = FIRST_EFFECT_UNKNOWN;
             if (!ops->spawn_worker(cur[i].pid, cur[i].start_time_us, cur[i].flavor, cur[i].path)) {
-                tp->bin_id_state = BIN_ID_REJECTED;
+                revoke_tracked_session_locked(tp);
                 tp->pin_done = true;
                 tp->pin_ok = false;
+                tp->first_effect = FIRST_EFFECT_FAILED;
                 gates[k].spawn_failed = true;
             }
         }
