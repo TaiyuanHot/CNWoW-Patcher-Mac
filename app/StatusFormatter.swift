@@ -653,9 +653,9 @@ enum StatusFormatter {
                 return "\(name)：\(onlyLbl)"
             }
             if order.count == 1, let onlyLbl = order.first {
-                return showCount ? "\(name) \(group.count) 个窗口：全部\(onlyLbl)" : "\(name)：\(group.count) \(onlyLbl)"
+                return showCount ? "\(name) \(group.count) 个窗口：全部\(onlyLbl)" : "\(name)：\(group.count) 个\(onlyLbl)"
             }
-            let breakdown = order.map { "\($0 == "" ? "运行中" : "\(counts[$0] ?? 0) \($0)")" }.joined(separator: " / ")
+            let breakdown = order.map { "\($0 == "" ? "运行中" : "\(counts[$0] ?? 0) 个\($0)")" }.joined(separator: " / ")
             return showCount ? "\(name) \(group.count) 个窗口：\(breakdown)" : "\(name)：\(breakdown)"
         }
 

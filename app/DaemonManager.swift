@@ -131,6 +131,17 @@ struct ToggleFeedbackSession: Equatable {
     private(set) var bannerText: String? = nil
     private var seqCounter: UInt64 = 0
 
+    /// Compact inline label shown beside the Toggle while awaiting daemon confirmation (0pt layout shift).
+    var pendingShortLabel: String? {
+        guard case .pending(_, let desiredTarget, _, _, _, _, _) = phase else { return nil }
+        return desiredTarget ? "开启中…" : "暂停中…"
+    }
+
+    func isPending(seq expectedSeq: UInt64) -> Bool {
+        guard case .pending(_, _, _, _, _, _, let seq) = phase else { return false }
+        return seq == expectedSeq
+    }
+
     /// Shared next-target computation for BOTH tray menu clicks and panel Toggle clicks:
     /// while a toggle is pending, flips `desiredTarget` (e.g., 关 → 开 → 关); otherwise flips daemon-confirmed state.
     func nextToggleTarget(confirmedEnabled: Bool) -> Bool {

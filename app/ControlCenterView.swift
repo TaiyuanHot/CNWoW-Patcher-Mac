@@ -43,6 +43,7 @@ final class PatcherViewModel: ObservableObject {
     @Published var externalWoWVolumes: [String] = []
     @Published var instanceCards: [InstanceCardItem] = []
     @Published var showSIPGuide = false
+    @Published var togglePendingLabel: String? = nil
     @Published var toggleFeedback: String? = nil
     @Published var copiedCmd: String? = nil
     @Published var logQuery = ""
@@ -332,9 +333,9 @@ struct ControlCenterView: View {
                         .foregroundColor(.white.opacity(0.62))
                     Spacer()
                     HStack(spacing: 6) {
-                        Text(model.state.enabled ? "反和谐" : "已暂停")
+                        Text(model.togglePendingLabel ?? (model.state.enabled ? "反和谐" : "已暂停"))
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(model.state.enabled ? .cGreen : .cOrange)
+                            .foregroundColor(model.togglePendingLabel != nil ? .cGold : (model.state.enabled ? .cGreen : .cOrange))
                         Toggle("", isOn: Binding(
                             get: { model.state.enabled },
                             set: { newVal in
@@ -357,13 +358,6 @@ struct ControlCenterView: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white.opacity(0.96))
                     .fixedSize(horizontal: false, vertical: true)
-
-                if let fb = model.toggleFeedback {
-                    Text(fb)
-                        .font(.system(size: 11))
-                        .foregroundColor(.cGold.opacity(0.92))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
 
                 // Dynamic Per-Instance Cards (Protocol v2)
                 if !model.instanceCards.isEmpty {
@@ -588,11 +582,11 @@ struct ControlCenterView: View {
             .fixedSize(horizontal: false, vertical: true)
             .layoutPriority(1)
 
-            // 5. Dynamic Bottom Hint + External-Drive / TCC Action Buttons (ALWAYS visible)
+            // 5. Dynamic Bottom Hint (also hosts zero-bounce toggle feedback in the same 1-line slot) + External-Drive / TCC Action Buttons
             VStack(alignment: .leading, spacing: 6) {
-                Text(model.hintText)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.hint(model.hintTone))
+                Text(model.toggleFeedback ?? model.hintText)
+                    .font(.system(size: 11.5, weight: model.toggleFeedback != nil ? .medium : .regular))
+                    .foregroundColor(model.toggleFeedback != nil ? .cGold.opacity(0.95) : .hint(model.hintTone))
                     .fixedSize(horizontal: false, vertical: true)
 
                 if model.showPermActions || !model.externalWoWVolumes.isEmpty {

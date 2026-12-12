@@ -514,6 +514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         toggleSession.handleDisconnect()
         viewModel.isSocketOpen = false
         viewModel.state = daemonSession.latestState
+        viewModel.togglePendingLabel = nil
         viewModel.toggleFeedback = nil
         viewModel.sipText = ind.sipText
         viewModel.sipTone = ind.sipTone
@@ -586,6 +587,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let disp = StatusFormatter.format(st)
             viewModel.isSocketOpen = true
             viewModel.state = st
+            viewModel.togglePendingLabel = toggleSession.pendingShortLabel
             viewModel.toggleFeedback = tfPlan.bannerText
             viewModel.helperText = "后台服务：握手中…"
             viewModel.helperTone = .orange
@@ -624,12 +626,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         for cmd in tfPlan.outgoingCommands {
             client.sendCommand(cmd)
         }
-        viewModel.toggleFeedback = tfPlan.bannerText
+        viewModel.togglePendingLabel = toggleSession.pendingShortLabel
+        if let pendingSeq = tfPlan.schedulePendingTimeoutSeq {
+            // Keep zero-flicker inline pending label; surface full pending banner only if still pending after 150ms.
+            scheduleTogglePendingBannerIfStillWaiting(expectedSeq: pendingSeq)
+            scheduleTogglePendingTimeout(expectedSeq: pendingSeq)
+        } else if toggleSession.pendingShortLabel == nil {
+            viewModel.toggleFeedback = tfPlan.bannerText
+        }
         if let dismissSeq = tfPlan.scheduleAutoDismissSeq {
             scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 5.5)
-        }
-        if let pendingSeq = tfPlan.schedulePendingTimeoutSeq {
-            scheduleTogglePendingTimeout(expectedSeq: pendingSeq)
         }
 
         uncensorEnabled = st.enabled
@@ -890,12 +896,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func scheduleTogglePendingBannerIfStillWaiting(expectedSeq: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self, self.toggleSession.isPending(seq: expectedSeq) else { return }
+            self.viewModel.toggleFeedback = self.toggleSession.bannerText
+        }
+    }
+
     private func scheduleTogglePendingTimeout(expectedSeq: UInt64) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
             guard let self = self else { return }
             if let tmoPlan = self.toggleSession.handlePendingTimeout(expectedSeq: expectedSeq, currentState: self.latestState) {
+                self.viewModel.togglePendingLabel = self.toggleSession.pendingShortLabel
                 self.viewModel.toggleFeedback = tmoPlan.bannerText
-                self.resizeMainWindowToFit()
                 if let dismissSeq = tmoPlan.scheduleAutoDismissSeq {
                     self.scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 3.5)
                 }
@@ -907,11 +920,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard let plan = toggleSession.beginToggle(target: next, currentState: latestState) else { return }
         // R38: Never optimistically flip uncensorEnabled or statusMenuEnableItem.state;
         // both panel Toggle and menu checkmark strictly reflect daemon-confirmed state.
+        // Zero-bounce UX: show inline pending label immediately (0pt shift) and reveal full banner only if >150ms.
         for cmd in plan.commands {
             client.sendCommand(cmd)
         }
-        viewModel.toggleFeedback = plan.bannerText
-        resizeMainWindowToFit()
+        viewModel.togglePendingLabel = toggleSession.pendingShortLabel
+        scheduleTogglePendingBannerIfStillWaiting(expectedSeq: plan.pendingSeq)
         scheduleTogglePendingTimeout(expectedSeq: plan.pendingSeq)
     }
 

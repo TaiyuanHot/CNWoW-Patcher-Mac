@@ -3707,7 +3707,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
 
         let dDual = StatusFormatter.format(sess.state, timeZone: utc)
         check(dDual.tone == .orange && dDual.trayMode == .ready &&
-              dDual.text.contains("无限服 2 个窗口") && dDual.text.contains("1 已验证") && dDual.text.contains("1 需重启"),
+              dDual.text.contains("无限服 2 个窗口") && dDual.text.contains("1 个已验证") && dDual.text.contains("1 个需重启"),
               "R10 same-flavor dual Forever disambiguated: \(dDual.text)")
         let instLines = StatusFormatter.formatInstanceLines(sess.state, timeZone: utc)
         check(instLines.count == 2 &&
@@ -5713,7 +5713,62 @@ func testR38V2R41R42AndUnifiedGates() {
               "R38-tmo user retry recovers & confirms cleanly")
     }
 
-    print("  [OK] R38(v2 coalescing+priorPing+late-tmo) + R41(incompatible read-only+uninstall guard) + R42(wseq=0 bnet) + R43(bottomHint) + R33-busy + empty-ver diag passed")
+    // 8. Gate 3 UX Polish: Zero-bounce toggle height stability (0.0pt height delta across ON/pending/OFF/confirmed/timeout/lateMismatch)
+    //    and natural Chinese counter copy ("2 个已验证", "2 个已生效")
+    do {
+        _ = NSApplication.shared
+        let vm = PatcherViewModel()
+        vm.maxWindowHeight = 680
+        var stIdle = HelperState()
+        stIdle.phase = .ready; stIdle.daemonMode = true; stIdle.helperVersion = kExpectedHelperVer; stIdle.helperBuild = kExpectedHelperBuild
+        stIdle.sipOK = true; stIdle.bnetRunning = true; stIdle.enabled = true; stIdle.negotiationState = .v2Ready
+        stIdle.hasInstanceSnapshots = true; stIdle.hasCompletedInitialScan = true
+        vm.state = stIdle
+        vm.statusText = StatusFormatter.format(stIdle).text
+        vm.hintText = StatusFormatter.bottomHint(stIdle).text
+
+        let host = NSHostingView(rootView: ControlCenterView(model: vm))
+        host.frame = NSRect(x: 0, y: 0, width: 444, height: 680)
+        func measureHeight() -> CGFloat {
+            host.layoutSubtreeIfNeeded()
+            return ceil(host.fittingSize.height)
+        }
+        let hOn = measureHeight()
+        vm.togglePendingLabel = "暂停中…"
+        let hPendingInline = measureHeight()
+        vm.toggleFeedback = "正在暂停反和谐，等待后台确认…"
+        let hPendingBanner = measureHeight()
+        vm.togglePendingLabel = nil
+        vm.toggleFeedback = "已暂停：后续新启动的游戏将保持原版（已运行窗口不受影响）"
+        stIdle.enabled = false; vm.state = stIdle
+        vm.statusText = StatusFormatter.format(stIdle).text
+        vm.hintText = StatusFormatter.bottomHint(stIdle).text
+        let hConfirmedOff = measureHeight()
+        vm.toggleFeedback = "收到延迟回复：当前已暂停，请重新开启反和谐以恢复预期状态"
+        let hLateMismatch = measureHeight()
+        vm.toggleFeedback = nil
+        let hOffClean = measureHeight()
+        check(abs(hOn - hPendingInline) < 0.5 &&
+              abs(hOn - hPendingBanner) < 0.5 &&
+              abs(hOn - hConfirmedOff) < 0.5 &&
+              abs(hOn - hLateMismatch) < 0.5 &&
+              abs(hOn - hOffClean) < 0.5,
+              "Gate3 zero-bounce toggle heights must match (hOn=\(hOn), hPI=\(hPendingInline), hPB=\(hPendingBanner), hCO=\(hConfirmedOff), hLM=\(hLateMismatch), hOC=\(hOffClean))")
+
+        // Verify cross-flavor 2+2 natural Chinese counter copy
+        var stQuad = stIdle; stQuad.enabled = true; stQuad.gameRunning = true; stQuad.procCount = 4
+        stQuad.instances = [
+            HelperInstanceState(id: 1, flavor: "forever", state: "active", needRestart: false, restartReason: "none", persisted: false, firstEffect: "verified", retailPatch: nil, retailCoverage: "na", retailStability: "na", launchEpoch: 1700500000, confirmEpoch: 1700500001),
+            HelperInstanceState(id: 2, flavor: "forever", state: "active", needRestart: false, restartReason: "none", persisted: false, firstEffect: "verified", retailPatch: nil, retailCoverage: "na", retailStability: "na", launchEpoch: 1700500002, confirmEpoch: 1700500003),
+            HelperInstanceState(id: 3, flavor: "retail", state: "active", needRestart: false, restartReason: "none", persisted: false, firstEffect: "verified", retailPatch: 6, retailCoverage: "partial", retailStability: "pending", launchEpoch: 1700500004, confirmEpoch: 1700500005),
+            HelperInstanceState(id: 4, flavor: "retail", state: "active", needRestart: false, restartReason: "none", persisted: false, firstEffect: "verified", retailPatch: 6, retailCoverage: "partial", retailStability: "pending", launchEpoch: 1700500006, confirmEpoch: 1700500007)
+        ]
+        let dQuad = StatusFormatter.format(stQuad, timeZone: utc)
+        check(dQuad.text == "无限服：2 个已验证 · 正式服：2 个已生效(12.0 复核中)",
+              "Gate3 natural counter copy: \(dQuad.text)")
+    }
+
+    print("  [OK] R38(v2 coalescing+priorPing+late-tmo) + R41(incompatible read-only+uninstall guard) + R42(wseq=0 bnet) + R43(bottomHint) + R33-busy + empty-ver diag + zero-bounce toggle passed")
 }
 
 @main
