@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var probingLocalSIP = false
     private var didAutoExpandSIPGuide = false
     private var uncensorEnabled = true
+    private var isLaunchingBattleNet = false // R34: coalesces concurrent Battle.net launch attempts
     private var pollTimer: Timer?
     private var wakeObserver: NSObjectProtocol?
     private var mountObserver: NSObjectProtocol?
@@ -606,7 +607,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             for msg in readyPlan.logs { appendLog(msg) }
             if readyPlan.shouldOpenBattleNet {
                 client.sendCommand("WAKE")
-                launchBattleNetNow()
+                launchBattleNetNow(isManualTrigger: false)
             }
         }
 
@@ -630,7 +631,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if st.protocolIncompatible {
             helperText = "后台协议不兼容（只读）"
         } else if st.negotiationState == .negotiatingV2 {
-            helperText = (st.isStateStale || daemonSession.daemonHandshakeTimedOut) ? "后台服务：同步超时" : "后台服务：同步中…"
+            helperText = daemonSession.isNegotiationSyncTimedOut ? "后台服务：同步超时" : "后台服务：同步中…"
         } else if st.isDaemonNewer {
             helperText = "后台版本较新 (\(st.helperVersion))"
         } else if st.isDaemonVersionUnknown {
@@ -684,8 +685,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
         statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
         let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
-        statusMenuReconnectItem?.isHidden = !syncTimedOut
-        statusMenuReconnectItem?.isEnabled = syncTimedOut && !daemonOpInProgress && !pendingDaemonVerify
+        let showReconnect = daemonSession.shouldOfferTrayReconnect
+        statusMenuReconnectItem?.isHidden = !showReconnect
+        statusMenuReconnectItem?.isEnabled = showReconnect && !daemonOpInProgress && !pendingDaemonVerify
         if syncTimedOut {
             viewModel.helperText = "后台服务：同步超时"
             viewModel.helperTone = .orange
@@ -694,6 +696,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 : "后台同步超时，未收到首份有效状态（可点击「\(ctl.buttonTitle)」或在菜单栏重新连接）"
             viewModel.statusTone = .orange
             viewModel.statusPulse = false
+        } else if daemonSession.isInitialScanPendingAfterConnect && (daemonSession.daemonHandshakeTimedOut || latestState.isStateStale) {
+            viewModel.helperText = "后台服务：等待首扫…"
+            viewModel.helperTone = .orange
+            viewModel.statusText = "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」/卸载）"
+            viewModel.statusTone = .orange
+            viewModel.statusPulse = true
         }
     }
 
@@ -878,20 +886,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func onOpenBattleNet() {
         let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
         let ctlAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
-        if !client.isConnected || (syncTimedOut && ctlAction != .newerDaemon) {
+
+        // R34: If an install or handshake verification is currently active (even if connected before first scan),
+        // confirm with the user; choosing "仍打开战网" will consume the pending auto-launch once manual launch succeeds.
+        if daemonOpInProgress || pendingDaemonVerify {
             NSApp.activate(ignoringOtherApps: true)
-            if daemonOpInProgress || pendingDaemonVerify {
-                let alert = NSAlert()
-                alert.messageText = "后台服务正在部署中"
-                alert.informativeText = "后台服务维护操作尚未完成，请等待片刻亮绿灯后再进游戏；也可以先打开战网。"
-                alert.addButton(withTitle: "好，稍候再开")
-                alert.addButton(withTitle: "仍打开战网")
-                if alert.runModal() != .alertSecondButtonReturn {
-                    return
-                }
-                launchBattleNetNow()
+            let alert = NSAlert()
+            alert.messageText = "后台服务正在部署中"
+            alert.informativeText = "后台服务维护与首扫校验尚未完成，请等待片刻亮绿灯后再进游戏；也可以先手动打开战网。"
+            alert.addButton(withTitle: "好，稍候再开")
+            alert.addButton(withTitle: "仍打开战网")
+            if alert.runModal() != .alertSecondButtonReturn {
                 return
             }
+            launchBattleNetNow(isManualTrigger: true)
+            return
+        }
+
+        // R33: Connected & negotiated v2, waiting on initial watcher scan -> explain accurately instead of prompting reinstall.
+        if client.isConnected && daemonSession.isInitialScanPendingAfterConnect {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "后台服务正在完成首次扫描"
+            alert.informativeText = "后台服务已连接，但尚未完成首次进程扫描。建议稍候片刻待亮绿灯后再进游戏，或先手动打开战网；如持续等待可在菜单栏点击「重新连接后台」。"
+            alert.addButton(withTitle: "好，稍候再开")
+            alert.addButton(withTitle: "仍打开战网")
+            if alert.runModal() != .alertSecondButtonReturn {
+                return
+            }
+            launchBattleNetNow(isManualTrigger: true)
+            return
+        }
+
+        if !client.isConnected || (syncTimedOut && ctlAction != .newerDaemon) {
+            NSApp.activate(ignoringOtherApps: true)
             let actionTitle = DaemonManager.isLaunchDaemonInstalled ? "重装后台服务" : "安装后台服务"
             let alert = NSAlert()
             alert.messageText = syncTimedOut ? "后台服务同步超时" : "后台服务尚未运行"
@@ -903,6 +931,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             alert.addButton(withTitle: "取消")
             let resp = alert.runModal()
             if resp == .alertFirstButtonReturn {
+                // Re-validate current live state after modal returns (prevents overwriting newer/unknown daemon arriving mid-modal)
+                let latestAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
+                guard latestAction == .install || latestAction == .update || latestAction == .reinstall else {
+                    appendLog("[提示] 弹窗期间后台状态已变化，已取消自动安装（请以当前界面状态为准）")
+                    updateDaemonButtonTitle()
+                    return
+                }
                 installOrUpdateDaemon(openBattleNetOnReady: true)
                 return
             } else if resp != .alertSecondButtonReturn {
@@ -911,15 +946,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else if latestState.isControlsEnabled {
             client.sendCommand("WAKE")
         }
-        launchBattleNetNow()
+        launchBattleNetNow(isManualTrigger: true)
     }
 
-    private func launchBattleNetNow() {
+    private func launchBattleNetNow(isManualTrigger: Bool) {
+        guard !isLaunchingBattleNet else { return }
+        isLaunchingBattleNet = true
         BattleNetLauncher.openBattleNet { [weak self] wasRunning, pid, error in
             guard let self = self else { return }
+            self.isLaunchingBattleNet = false
             if let error = error {
                 self.appendLog("[错误] 打开战网失败: \(error)")
             } else if let pid = pid {
+                if isManualTrigger {
+                    self.daemonSession.recordManualBattleNetLaunch(succeeded: true)
+                }
                 let action = wasRunning ? "已切换到战网客户端" : "已启动战网客户端"
                 self.appendLog("[战网] \(action) (PID \(pid))")
             } else {
@@ -949,7 +990,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             daemonInstalled: isDaemonInstalled(),
             macOSVersion: osStr,
             externalWoWDetected: !viewModel.externalWoWVolumes.isEmpty,
-            recentLogs: logLines
+            recentLogs: logLines,
+            localBattleNetRunning: isBattleNetRunningLocally(),
+            lastSeenHelperVersion: daemonSession.lastSeenHelperVersion,
+            lastSeenVersionRelation: daemonSession.lastSeenVersionRelation
         )
     }
 

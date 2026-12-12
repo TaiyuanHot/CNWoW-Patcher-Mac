@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-alpha.1.1"
 let kExpectedHelperVer    = "3.0.0-alpha.1.1"
-let kExpectedHelperBuild  = 3003
+let kExpectedHelperBuild  = 3004
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -228,6 +228,7 @@ struct HelperState: Equatable {
     var lastValidSnapshotAt: Date? = nil
     var isStateStale = false
     var staleReason = ""
+    var initialSyncTimedOut = false // R32: decoupled from wake/staleness so pre-first-frame wake can neither fake nor erase sync timeout
 
     var protocolIncompatible: Bool {
         get { negotiationState == .incompatible }
@@ -650,15 +651,26 @@ enum StatusFormatter {
         var anyRed = false
         var allGreenFinal = !st.instances.isEmpty && !st.capTruncated
         var allGreenOrProgress = !st.instances.isEmpty && !st.capTruncated
+        var allNonCN = !st.instances.isEmpty
         for inst in st.instances {
             let b = instanceBadgeV2(inst)
             if b.isRed { anyRed = true }
             if !b.isGreenFinal { allGreenFinal = false }
             if !(b.isGreenFinal || b.isGreenProgress) { allGreenOrProgress = false }
+            if inst.state != "non_cn" { allNonCN = false }
         }
         let tone: StatusTone = anyRed ? .red : (allGreenOrProgress ? .green : .orange)
-        let tray: TrayMode = allGreenFinal ? .active : .ready
-        let menuTitle = (tray == .active) ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
+        // R35: When ALL running instances are skipped non-CN clients, keep green indicator in panel
+        // but NEVER claim "已生效 · 反和谐运行中" in the menu bar tray!
+        let tray: TrayMode = (allGreenFinal && !allNonCN) ? .active : .ready
+        let menuTitle: String
+        if allNonCN && !st.capTruncated {
+            menuTitle = "CN-WoW Patcher · 外服已跳过，无需处理"
+        } else if tray == .active {
+            menuTitle = "已生效 · 反和谐运行中"
+        } else {
+            menuTitle = "CN-WoW Patcher · \(text)"
+        }
         return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
     }
 
@@ -675,15 +687,18 @@ enum StatusFormatter {
             let text = "后台协议版本不兼容（只读模式，请使用配套版本）"
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
         }
-        // R17 / R31: Never publish legacy summary or green .active while negotiating v2 before first trusted snapshot
+        // R17 / R31 / R32: Never publish legacy summary or green .active while negotiating v2 before first trusted snapshot.
+        // Only claim sync timeout & recovery buttons when initialSyncTimedOut is actually true (not merely on wake!).
         if st.negotiationState == .negotiatingV2 {
             let text: String
-            if st.isStateStale {
+            if st.initialSyncTimedOut {
                 if st.isDaemonNewer || st.isDaemonVersionUnknown {
                     text = "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
                 } else {
                     text = "后台同步超时，未收到首份有效状态（可点击「重装后台服务」或在菜单栏重新连接）"
                 }
+            } else if st.isStateStale && st.staleReason == "wake" {
+                text = "系统唤醒，正在等待后台首份状态…"
             } else {
                 text = "正在同步后台状态…"
             }
@@ -819,7 +834,7 @@ enum StatusFormatter {
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
         case "non_cn":
             let text = "非国服客户端（无需处理，已自动跳过）"
-            return DisplayStatus(text: text, tone: .green, trayMode: .active, menuTitle: "CN-WoW Patcher · \(text)")
+            return DisplayStatus(text: text, tone: .green, trayMode: .ready, menuTitle: "CN-WoW Patcher · 外服已跳过，无需处理")
         case "active", "locked":
             let isVerified = (effState == "active")
             let retailComplete = !st.hasRetail || st.retailPatchState == 1 || st.retailPatchState == 6

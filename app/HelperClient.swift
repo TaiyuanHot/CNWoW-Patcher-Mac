@@ -113,6 +113,7 @@ struct HelperProtocolSession {
         state.hasInstanceSnapshots = false
         state.hasReceivedLegacyState = false
         state.hasCompletedInitialScan = false
+        state.initialSyncTimedOut = false
     }
 
     /// Strict tab-separated `key=value` parser: rejects missing `=`, empty keys, and duplicate keys (§2.2).
@@ -277,6 +278,7 @@ struct HelperProtocolSession {
             state.capTruncated = false
             state.isStateStale = false
             state.staleReason = ""
+            state.initialSyncTimedOut = false
             state.lastPeerResponseAt = now
             state.lastValidSnapshotAt = nil
             state.helperBuildState = HelperClient.parseBuildState(kv["build"])
@@ -328,10 +330,12 @@ struct HelperProtocolSession {
                 state.negotiatedProto = 1
                 state.hasInstanceSnapshots = false
                 state.negotiationState = .v1Settled
+                state.initialSyncTimedOut = false
                 return HelperIngestResult(event: .state(state), outgoingCommands: ["STATUS"])
             } else {
                 state.negotiationState = .incompatible
                 state.hasInstanceSnapshots = false
+                state.initialSyncTimedOut = false
                 return HelperIngestResult(event: .state(state), outgoingCommands: [])
             }
 
@@ -347,6 +351,7 @@ struct HelperProtocolSession {
             }
             state.negotiationState = .incompatible
             state.hasInstanceSnapshots = false
+            state.initialSyncTimedOut = false
             return HelperIngestResult(event: .state(state), outgoingCommands: [])
 
         case "STATE":
@@ -589,6 +594,7 @@ struct HelperProtocolSession {
             state.hasInstanceSnapshots = true
             state.negotiatedProto = kClientProtocolMajor
             state.negotiationState = .v2Ready
+            state.initialSyncTimedOut = false
 
             committedEpoch = snap.epoch
             committedSeq = snap.seq
@@ -623,11 +629,35 @@ struct HelperProtocolSession {
         }
     }
 
-    /// Periodic 2-second monotonic liveness/freshness evaluation (R11/R18 C01 & C03).
+    /// Periodic 2-second monotonic liveness/freshness evaluation (R11/R18 C01 & C03 / R32).
     /// Evaluates elapsed monotonic time FIRST before consuming `receivedFreshSinceLastTick`.
     mutating func onPingTick(now: Date = Date(), monoNow: TimeInterval? = nil) -> HelperState? {
         guard state.phase == .ready && state.negotiationState != .incompatible else { return nil }
         let mono = monoNow ?? now.timeIntervalSinceReferenceDate
+
+        // R32: Initial v2 sync timeout is tracked independently via `initialSyncTimedOut` so a pre-first-frame
+        // system wake (isStateStale=true, staleReason="wake") can NEVER block or erase sync timeout recovery!
+        if state.negotiationState == .negotiatingV2 {
+            let elapsedTimedOut = (readyMonoSec != nil && mono - readyMonoSec! >= Self.silentStaleWallSeconds)
+            if !elapsedTimedOut {
+                if receivedFreshSinceLastTick {
+                    receivedFreshSinceLastTick = false
+                    missedFreshCycles = 0
+                    return nil
+                }
+                missedFreshCycles += 1
+            }
+            if elapsedTimedOut || missedFreshCycles >= 3 {
+                receivedFreshSinceLastTick = false
+                if !state.initialSyncTimedOut || !state.isStateStale || state.staleReason != "sync_timeout" {
+                    state.initialSyncTimedOut = true
+                    state.isStateStale = true
+                    state.staleReason = "sync_timeout"
+                    return state
+                }
+            }
+            return nil
+        }
 
         // 1. Monotonic elapsed deadline check ALWAYS runs first (R18 C03: delayed timer cannot miss staleness!)
         if let lastMono = lastFreshMonoSec {
@@ -645,7 +675,7 @@ struct HelperProtocolSession {
                 receivedFreshSinceLastTick = false
                 if !state.isStateStale {
                     state.isStateStale = true
-                    state.staleReason = (state.negotiationState == .negotiatingV2) ? "sync_timeout" : "initial_scan_pending"
+                    state.staleReason = "initial_scan_pending"
                     return state
                 }
                 return nil
@@ -661,17 +691,14 @@ struct HelperProtocolSession {
         missedFreshCycles += 1
         if missedFreshCycles >= 3 && !state.isStateStale {
             state.isStateStale = true
-            if lastFreshMonoSec == nil {
-                state.staleReason = (state.negotiationState == .negotiatingV2) ? "sync_timeout" : "initial_scan_pending"
-            } else {
-                state.staleReason = "silent"
-            }
+            state.staleReason = (lastFreshMonoSec == nil) ? "initial_scan_pending" : "silent"
             return state
         }
         return nil
     }
 
     /// Invoked on system sleep wake: immediately mark stale until a fresh post-wake snapshot arrives (§2.2).
+    /// R32: Never clears an already-established `initialSyncTimedOut` and never prematurely sets it.
     mutating func markWakeFromSleep() -> HelperState? {
         guard state.phase == .ready else { return nil }
         pendingSnapshot = nil

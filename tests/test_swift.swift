@@ -4109,7 +4109,7 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
 }
 
 func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
-    // 1. DiagnosticsBuilder privacy sanitization (R28 C31 + C44: slash paths AND standalone paths with spaces/apostrophes/Chinese, all PID formats, 64-bit VA; preserves small RVA)
+    // 1. DiagnosticsBuilder privacy sanitization (R28 C31 + C44: slash paths AND fail-closed standalone paths incl. commas/parens/equals/Chinese)
     let dirtyLogs = [
         "[系统] PID 53279 pid=53279 path=/Users/alice/Games/WoW vol=/Volumes/MySecretSSD/World of Warcraft base=0x104C40000 rva=0x63616B8",
         "[系统] /Volumes/Lab EvidenceSeaglass/World of Warcraft/_retail_",
@@ -4119,8 +4119,10 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
         "[系统] /Volumes/O'ExampleDisk",
         "[系统] /Users/Fake TestLocal",
         "[系统] /Volumes/测试 盘号二",
-        "[系统] (在 /Volumes/测试 盘号二) err=13 rva=0x63616B8",
-        "[系统] vol=/Volumes/Lab EvidenceSeaglass base=0x104C40000 rva=0x63616B8",
+        "[系统] /Volumes/Test, BlueMarker",
+        "[系统] /Volumes/Test) BlueMarker",
+        "[系统] /Volumes/Lab owner=BlueMarker",
+        "[系统] /Volumes/Test, BlueMarker/World of Warcraft/_retail_",
         "[系统] PID=24680 pid 13579 pid:99887"
     ]
     let forbiddenTokens = [
@@ -4129,6 +4131,7 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
         "O'ExampleDisk", "ExampleDisk",
         "Fake TestLocal", "TestLocal",
         "测试 盘号二", "盘号二",
+        "BlueMarker",
         "24680", "13579", "99887"
     ]
     for dl in dirtyLogs {
@@ -4138,14 +4141,11 @@ func testDiagnosticsReleaseLinksAndExternalDrivePrecheck() {
         }
     }
     let clean0 = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[0])
-    let cleanKv = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[9])
-    let cleanParen = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[8])
+    let cleanCommaSlash = DiagnosticsBuilder.sanitizeLogLine(dirtyLogs[11])
     check(clean0.contains("0x63616B8") && clean0.contains("/Users/<user>") && clean0.contains("/Volumes/<volume>"),
           "R28 preserves small RVA & redaction tokens: \(clean0)")
-    check(cleanKv.contains("/Volumes/<volume>") && cleanKv.contains("base=0x<addr>") && cleanKv.contains("rva=0x63616B8"),
-          "C44 key=val boundary preserved: \(cleanKv)")
-    check(cleanParen.contains("(/Volumes/<volume>)" ) || (cleanParen.contains("/Volumes/<volume>)") && cleanParen.contains("err=13") && cleanParen.contains("0x63616B8")),
-          "C44 paren delimiter preserves err & rva: \(cleanParen)")
+    check(cleanCommaSlash == "[系统] /Volumes/<volume>/World of Warcraft/_retail_",
+          "C44 slash-delimited comma volume preserves WoW suffix: \(cleanCommaSlash)")
 
     // R28 C35: 16 instances + capTruncated MUST report "Instances (16, truncated):" (NOT 17)
     var st = HelperState()
@@ -4794,6 +4794,234 @@ func testR18R19R21HardeningC22ToC36() {
     print("  [OK] R18/R19/R21 hardening (C22-C27, C36) passed")
 }
 
+func testR32ToR36AndDesignHardenings() {
+    let t0 = Date(timeIntervalSince1970: 1_700_300_000)
+    let utc = TimeZone(secondsFromGMT: 0)!
+
+    // R32 (P1): Pre-first-frame wake MUST neither prematurely claim timeout nor prevent/erase sync_timeout recovery!
+    do {
+        // 1. wake-first: READY + HELLO_OK -> wake at t=1s -> honest wake text (NOT timeout!), then at t=7s -> sync_timeout unlocks recovery!
+        var p1 = HelperProtocolSession()
+        var d1 = DaemonLifecycleSession()
+        p1.resetForHandshake()
+        if case .state(let stR) = p1.ingestLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=320\tcaps=inst_v1", now: t0, monoNow: 100.0).event {
+            _ = d1.applyReadyState(stR)
+        }
+        _ = p1.ingestLine("HELLO_OK\tproto=2\tepoch=320\tcaps=inst_v1", now: t0, monoNow: 100.1)
+        if let stWake = p1.markWakeFromSleep() {
+            _ = d1.applyReadyState(stWake)
+            let dispWake = StatusFormatter.format(stWake, timeZone: utc)
+            check(!stWake.initialSyncTimedOut && !d1.isNegotiationSyncTimedOut && !d1.shouldOfferTrayReconnect,
+                  "R32 wake-first at t=1s MUST NOT falsely claim sync timeout yet")
+            check(dispWake.text.contains("系统唤醒") && !dispWake.text.contains("重装"),
+                  "R32 wake-first text matches locked busy state: \(dispWake.text)")
+            check(d1.controlsState(installed: true).primaryAction == .busy, "R32 wake-first stays .busy before deadline")
+        } else {
+            check(false, "R32 wake-first expected wake state")
+        }
+        // Now monotonic clock reaches 107s (past 6.5s deadline) while isStateStale is ALREADY true from wake!
+        if let stTmo = p1.onPingTick(now: t0.addingTimeInterval(7), monoNow: 107.0) {
+            _ = d1.applyReadyState(stTmo)
+            check(stTmo.initialSyncTimedOut && d1.isNegotiationSyncTimedOut && d1.shouldOfferTrayReconnect,
+                  "R32 wake-first MUST still set initialSyncTimedOut at 7s even though wake already set isStateStale!")
+            let ctlTmo = d1.controlsState(installed: true)
+            let dispTmo = StatusFormatter.format(stTmo, timeZone: utc)
+            check(ctlTmo.primaryAction == .reinstall && ctlTmo.buttonEnabled && !ctlTmo.menuUninstallHidden && !d1.latestState.isControlsEnabled,
+                  "R32 wake-first unlocks reinstall+uninstall at 7s while toggle stays disabled: \(ctlTmo)")
+            check(dispTmo.text.contains("同步超时"), "R32 wake-first timeout text matches buttons: \(dispTmo.text)")
+        } else {
+            check(false, "R32 wake-first expected sync_timeout transition at 7s")
+        }
+
+        // 2. wake-later: timeout unlocks at 8s, THEN wake at 9s MUST NOT erase initialSyncTimedOut or hide recovery buttons!
+        var p2 = HelperProtocolSession()
+        var d2 = DaemonLifecycleSession()
+        p2.resetForHandshake()
+        if case .state(let stR) = p2.ingestLine("READY\tpid=2\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=321\tcaps=inst_v1", now: t0, monoNow: 200.0).event {
+            _ = d2.applyReadyState(stR)
+        }
+        _ = p2.ingestLine("HELLO_OK\tproto=2\tepoch=321\tcaps=inst_v1", now: t0, monoNow: 200.1)
+        if let stTmo = p2.onPingTick(now: t0.addingTimeInterval(8), monoNow: 208.0) {
+            _ = d2.applyReadyState(stTmo)
+        }
+        check(d2.isNegotiationSyncTimedOut && d2.controlsState(installed: true).primaryAction == .reinstall,
+              "R32 wake-later unlocked at 8s")
+        if let stWake2 = p2.markWakeFromSleep() {
+            _ = d2.applyReadyState(stWake2)
+            check(stWake2.initialSyncTimedOut && d2.isNegotiationSyncTimedOut && d2.shouldOfferTrayReconnect,
+                  "R32 wake-later at 9s MUST preserve initialSyncTimedOut & reconnect!")
+            let ctlAfterWake = d2.controlsState(installed: true)
+            check(ctlAfterWake.primaryAction == .reinstall && ctlAfterWake.buttonEnabled && !ctlAfterWake.menuUninstallHidden,
+                  "R32 wake-later at 9s MUST keep reinstall+uninstall unlocked: \(ctlAfterWake)")
+        }
+        // Valid slow snapshot at 12s clears initialSyncTimedOut & recovers cleanly with 0 auto-launch
+        _ = p2.ingestLine("SNAP_BEGIN\tepoch=321\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(12), monoNow: 212.0)
+        if case .state(let stOk) = p2.ingestLine("SNAP_END\tepoch=321\tseq=1\tcount=0", now: t0.addingTimeInterval(12), monoNow: 212.0).event {
+            let plan = d2.applyReadyState(stOk)
+            check(!stOk.initialSyncTimedOut && !d2.isNegotiationSyncTimedOut && !d2.shouldOfferTrayReconnect &&
+                  !plan.shouldOpenBattleNet && d2.controlsState(installed: true).primaryAction == .uninstall && stOk.isControlsEnabled,
+                  "R32 wake-later slow recovery clears timeout cleanly")
+        }
+
+        // 3. half-frame + wake -> discards half-frame, then 8s timeout unlocks recovery
+        var p3 = HelperProtocolSession()
+        var d3 = DaemonLifecycleSession()
+        p3.resetForHandshake()
+        if case .state(let stR) = p3.ingestLine("READY\tpid=3\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=322\tcaps=inst_v1", now: t0, monoNow: 300.0).event {
+            _ = d3.applyReadyState(stR)
+        }
+        _ = p3.ingestLine("HELLO_OK\tproto=2\tepoch=322\tcaps=inst_v1", now: t0, monoNow: 300.1)
+        _ = p3.ingestLine("SNAP_BEGIN\tepoch=322\tseq=1\tcount=1\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 300.2)
+        if let stW3 = p3.markWakeFromSleep() { _ = d3.applyReadyState(stW3) }
+        check(!p3.hasPendingSnapshot, "R32 half-frame discarded on wake")
+        if let stT3 = p3.onPingTick(now: t0.addingTimeInterval(8), monoNow: 308.0) { _ = d3.applyReadyState(stT3) }
+        check(d3.isNegotiationSyncTimedOut && d3.controlsState(installed: true).primaryAction == .reinstall,
+              "R32 half-frame + wake still unlocks recovery at 8s")
+
+        // 4. Newer/unknown daemon + wake + timeout -> stays protected .newerDaemon!
+        for protV in ["3.1.0", "weird-ver"] {
+            var pp = HelperProtocolSession(); var dp = DaemonLifecycleSession()
+            pp.resetForHandshake()
+            if case .state(let stR) = pp.ingestLine("READY\tpid=4\tsip=1\tdaemon=1\tver=\(protV)\tenabled=1\tproto=2\tepoch=323\tcaps=inst_v1", now: t0, monoNow: 400.0).event {
+                _ = dp.applyReadyState(stR)
+            }
+            if let sw = pp.markWakeFromSleep() { _ = dp.applyReadyState(sw) }
+            if let st = pp.onPingTick(now: t0.addingTimeInterval(8), monoNow: 408.0) { _ = dp.applyReadyState(st) }
+            let ctlP = dp.controlsState(installed: true)
+            check(dp.isNegotiationSyncTimedOut && ctlP.primaryAction == .newerDaemon && !ctlP.buttonEnabled && ctlP.menuUninstallHidden,
+                  "R32(\(protV)) newer/unknown protection survives wake + sync_timeout")
+        }
+    }
+
+    // R33 (P2): Connected with full snapshot wseq=0 (initial scan pending) -> accurate verify timeout message & tray reconnect without bogus "未返回握手"
+    do {
+        var proto = HelperProtocolSession()
+        var daemon = DaemonLifecycleSession()
+        check(daemon.beginInstall(openBattleNetOnReady: true), "R33 beginInstall")
+        let ip = daemon.applyInstallCompletion(ok: true, stderr: "")
+        proto.resetForHandshake()
+        _ = proto.ingestLine("READY\tpid=33\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=330\tcaps=inst_v1", now: t0, monoNow: 500.0)
+        _ = proto.ingestLine("HELLO_OK\tproto=2\tepoch=330\tcaps=inst_v1", now: t0, monoNow: 500.1)
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=330\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 500.2)
+        if case .state(let st0) = proto.ingestLine("SNAP_END\tepoch=330\tseq=1\tcount=0", now: t0, monoNow: 500.2).event {
+            let p0 = daemon.applyReadyState(st0)
+            check(daemon.pendingDaemonVerify && !p0.shouldOpenBattleNet && daemon.isInitialScanPendingAfterConnect,
+                  "R33 wseq=0 enters v2Ready with initial scan pending")
+        }
+        let warn = daemon.handleVerifyTimeout(expectedGen: ip.verifyGen) ?? ""
+        check(warn.contains("已连接并完成握手") && warn.contains("尚未完成首次扫描") && !warn.contains("未返回握手"),
+              "R33 timeout log accurately reports pending initial scan: \(warn)")
+        check(daemon.controlsState(installed: true).primaryAction == .uninstall && daemon.shouldOfferTrayReconnect && !daemon.latestState.isControlsEnabled,
+              "R33 exposes uninstall + zero-password tray reconnect while keeping switch disabled")
+        // Late first scan completes after timeout -> 0 late auto-launch, clears tray reconnect
+        _ = proto.ingestLine("SNAP_BEGIN\tepoch=330\tseq=2\tcount=0\tcap_trunc=0\twseq=1\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(8), monoNow: 508.0)
+        if case .state(let st1) = proto.ingestLine("SNAP_END\tepoch=330\tseq=2\tcount=0", now: t0.addingTimeInterval(8), monoNow: 508.0).event {
+            let p1 = daemon.applyReadyState(st1)
+            check(!p1.shouldOpenBattleNet && !daemon.shouldOfferTrayReconnect && st1.isControlsEnabled,
+                  "R33 late first scan restores normal state with 0 auto-launches")
+        }
+    }
+
+    // R34 (P2): Manual Battle.net launch success consumes pending automatic launch for same install transaction; failure preserves retry
+    do {
+        var daemon = DaemonLifecycleSession()
+        check(daemon.beginInstall(openBattleNetOnReady: true), "R34 beginInstall")
+        _ = daemon.applyInstallCompletion(ok: true, stderr: "")
+        check(daemon.pendingOpenBattleNet, "R34 armed auto-open")
+        // Manual launch fails -> MUST keep auto-open armed!
+        daemon.recordManualBattleNetLaunch(succeeded: false)
+        check(daemon.pendingOpenBattleNet, "R34 failed manual launch keeps retry armed")
+        // Manual launch succeeds -> consumes auto-open intent while keeping pendingDaemonVerify active!
+        daemon.recordManualBattleNetLaunch(succeeded: true)
+        check(!daemon.pendingOpenBattleNet && daemon.pendingDaemonVerify, "R34 manual success consumes auto-open but keeps verify active")
+
+        var stReady = HelperState()
+        stReady.phase = .ready; stReady.daemonMode = true; stReady.helperVersion = kExpectedHelperVer; stReady.helperBuild = kExpectedHelperBuild
+        stReady.sipOK = true; stReady.negotiationState = .v2Ready; stReady.hasInstanceSnapshots = true; stReady.hasCompletedInitialScan = true
+        let plan = daemon.applyReadyState(stReady)
+        check(!daemon.pendingDaemonVerify && !plan.shouldOpenBattleNet && plan.logs.contains(where: { $0.contains("握手校验通过") }),
+              "R34 verify still logs success with 0 duplicate auto-open after manual launch succeeded")
+    }
+
+    // R35 (P2): All-non_cn windows MUST NOT report "已生效 · 反和谐运行中" in menu bar (both single/multi & enabled on/off)
+    do {
+        for en in [true, false] {
+            for flavors in [["forever"], ["retail"], ["forever", "forever"], ["forever", "retail"]] {
+                var st = HelperState()
+                st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.helperBuild = kExpectedHelperBuild
+                st.sipOK = true; st.enabled = en; st.negotiationState = .v2Ready; st.hasInstanceSnapshots = true; st.hasCompletedInitialScan = true
+                st.gameRunning = true; st.procCount = flavors.count; st.uncensorState = "non_cn"
+                st.instances = flavors.enumerated().map { idx, fl in
+                    HelperInstanceState(id: UInt64(idx + 1), flavor: fl, state: "non_cn", needRestart: false, restartReason: "none",
+                                        persisted: false, firstEffect: "na", retailPatch: nil, retailCoverage: "na", retailStability: "na",
+                                        launchEpoch: 1700300000 + Int64(idx), confirmEpoch: 0)
+                }
+                let disp = StatusFormatter.format(st, timeZone: utc)
+                check(disp.tone == .green && disp.trayMode == .ready &&
+                      disp.menuTitle == "CN-WoW Patcher · 外服已跳过，无需处理" && !disp.menuTitle.contains("已生效"),
+                      "R35 all-non_cn (en=\(en), \(flavors)) MUST NOT claim active: \(disp)")
+            }
+        }
+        // Mixed verified active + non_cn keeps green .active + "已生效 · 反和谐运行中"
+        var stMix = HelperState()
+        stMix.phase = .ready; stMix.daemonMode = true; stMix.helperVersion = kExpectedHelperVer; stMix.helperBuild = kExpectedHelperBuild
+        stMix.sipOK = true; stMix.negotiationState = .v2Ready; stMix.hasInstanceSnapshots = true; stMix.hasCompletedInitialScan = true
+        stMix.gameRunning = true; stMix.procCount = 2; stMix.uncensorState = "active"
+        stMix.instances = [
+            HelperInstanceState(id: 1, flavor: "forever", state: "active", needRestart: false, restartReason: "none",
+                                persisted: false, firstEffect: "verified", retailPatch: nil, retailCoverage: "na", retailStability: "na",
+                                launchEpoch: 1700300000, confirmEpoch: 1700300001),
+            HelperInstanceState(id: 2, flavor: "retail", state: "non_cn", needRestart: false, restartReason: "none",
+                                persisted: false, firstEffect: "na", retailPatch: nil, retailCoverage: "na", retailStability: "na",
+                                launchEpoch: 1700300005, confirmEpoch: 0)
+        ]
+        let dispMix = StatusFormatter.format(stMix, timeZone: utc)
+        check(dispMix.tone == .green && dispMix.trayMode == .active && dispMix.menuTitle == "已生效 · 反和谐运行中",
+              "R35 mixed active+non_cn keeps active tray & title: \(dispMix)")
+    }
+
+    // R36 (P2) + Question #1 + beginInstall protection: Disconnected diagnostics & lastSeen version visibility
+    do {
+        var daemon = DaemonLifecycleSession()
+        var stNew = HelperState()
+        stNew.phase = .ready; stNew.daemonMode = true; stNew.helperVersion = "3.1.0"; stNew.sipOK = true
+        stNew.bnetRunning = true; stNew.enabled = true; stNew.workerTickSeq = 7; stNew.isStateStale = false
+        stNew.lastValidSnapshotAt = t0
+        _ = daemon.applyReadyState(stNew)
+
+        // Defense in depth: beginInstall MUST reject while connected to newer daemon (covers mid-modal arrival!)
+        check(!daemon.beginInstall(openBattleNetOnReady: true), "beginInstall MUST reject while connected to newer daemon 3.1.0")
+
+        // Disconnect -> lastSeen preserved in indicators & diagnostics, stale helper bnet/enabled/stale=no NEVER reported as live!
+        daemon.handleDisconnect()
+        let ind = daemon.disconnectedIndicatorsState(cachedLocalSIP: .allowed, installed: true)
+        check(ind.statusText.contains("上次识别为较新版 3.1.0") && daemon.controlsState(installed: true).primaryAction == .reinstall,
+              "Question #1 disconnected indicator names lastSeen newer version while allowing deliberate recovery: \(ind.statusText)")
+        let diag = DiagnosticsBuilder.buildReport(
+            state: daemon.latestState,
+            cachedLocalSIP: .allowed,
+            daemonInstalled: true,
+            macOSVersion: "15.2.0",
+            externalWoWDetected: false,
+            recentLogs: [],
+            localBattleNetRunning: false,
+            lastSeenHelperVersion: daemon.lastSeenHelperVersion,
+            lastSeenVersionRelation: daemon.lastSeenVersionRelation,
+            now: t0.addingTimeInterval(30),
+            timeZone: utc
+        )
+        check(diag.contains("Helper Version: none (disconnected) | last_seen=3.1.0 (newer)") &&
+              diag.contains("Enabled: unknown (disconnected)") &&
+              diag.contains("Battle.net (local): stopped") &&
+              !diag.contains("Battle.net: running") &&
+              diag.contains("Freshness: disconnected (not live)") &&
+              !diag.contains("stale=no"),
+              "R36 disconnected diagnostics separates local/historical facts and never reports stale=no: \(diag)")
+    }
+
+    print("  [OK] R32-R36 (pre-frame wake, wseq=0 timeout, R34 launch merge, R35 all-non_cn, R36 disconnected diag & modal guard) passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -4805,6 +5033,7 @@ struct SwiftTestRunner {
         testControlCenterViewModel()
         testR25R26R27LifecycleAndBuildIdentity()
         testR18R19R21HardeningC22ToC36()
+        testR32ToR36AndDesignHardenings()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()

@@ -26,13 +26,13 @@ enum DiagnosticsBuilder {
     static func sanitizeLogLine(_ line: String) -> String {
         var s = line
         let rules: [(String, String)] = [
-            // 1. Slash-delimited path segments first (handles spaces, apostrophes, quotes, Unicode inside folder/volume names)
+            // 1. Slash-delimited path segments first (handles spaces, apostrophes, commas, quotes, Unicode inside folder/volume names)
             (#"/Users/[^/\r\n]+(?=/)"#, "/Users/<user>"),
             (#"/Volumes/[^/\r\n]+(?=/)"#, "/Volumes/<volume>"),
             // 2. R28 C44 fail-closed standalone /Users/<name> or /Volumes/<name> (no trailing slash):
-            //    consumes spaces, apostrophes, quotes & Unicode up to EOL, structural delimiter, or next key=value token.
-            (#"/Users/(?:(?![,;\|\t\)\]\r\n])(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^/\r\n])+"#, "/Users/<user>"),
-            (#"/Volumes/(?:(?![,;\|\t\)\]\r\n])(?!\s+[A-Za-z_][A-Za-z0-9_]*=)[^/\r\n])+"#, "/Volumes/<volume>"),
+            //    redacts strictly to EOL so commas/parens/equals inside arbitrary volume names can NEVER leak fragments.
+            (#"/Users/[^/\r\n]+"#, "/Users/<user>"),
+            (#"/Volumes/[^/\r\n]+"#, "/Volumes/<volume>"),
             // 3. Case-insensitive PID with space, '=', or ':' separator (e.g. PID 123, pid=123, PID=123, pid 123, pid:123)
             (#"(?i)\bpid\s*[=:]?\s*\d+"#, "PID=<redacted>"),
             // 4. 9+ hex digits (runtime virtual address like 0x104C40000 or 0x600001234000) -> 0x<addr>
@@ -54,6 +54,9 @@ enum DiagnosticsBuilder {
         macOSVersion: String,
         externalWoWDetected: Bool,
         recentLogs: [String],
+        localBattleNetRunning: Bool? = nil,
+        lastSeenHelperVersion: String = "",
+        lastSeenVersionRelation: DaemonVersionRelation? = nil,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -87,7 +90,38 @@ enum DiagnosticsBuilder {
         case .incompatible:  negDesc = "incompatible"
         }
 
-        let buildSuffix = state.isConnected ? " \(state.helperBuildDiagnosticLabel)" : ""
+        // R36: When disconnected/handshaking, NEVER present stale helper fields (Battle.net/enabled/wseq/stale=no) as live truth.
+        let helperVerLine: String
+        let statusFactsLine: String
+        let freshnessLine: String
+        if state.isConnected {
+            let buildSuffix = " \(state.helperBuildDiagnosticLabel)"
+            helperVerLine = "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))"
+            statusFactsLine = "SIP Debug: \(sipDesc) (helper) | Enabled: \(state.enabled ? "on" : "off") | Battle.net (helper): \(state.bnetRunning ? "running" : "stopped")"
+            let syncTag = state.initialSyncTimedOut ? " | initial_sync_timed_out=yes" : ""
+            freshnessLine = "Freshness: stale=\(state.isStateStale ? "yes" : "no")\(state.staleReason.isEmpty ? "" : " (\(state.staleReason))")\(syncTag) | wseq=\(state.workerTickSeq) | wage_ms=\(state.workerAgeMs)"
+        } else {
+            let lastSeenTag: String
+            if !lastSeenHelperVersion.isEmpty {
+                let relStr = lastSeenVersionRelation.map { " (\($0))" } ?? ""
+                lastSeenTag = " | last_seen=\(lastSeenHelperVersion)\(relStr)"
+            } else if !state.helperVersion.isEmpty {
+                lastSeenTag = " | last_seen=\(state.helperVersion)"
+            } else {
+                lastSeenTag = ""
+            }
+            helperVerLine = "Helper Version: none (\(phaseDesc))\(lastSeenTag)"
+            let localBnetStr: String
+            if let localBnet = localBattleNetRunning {
+                localBnetStr = localBnet ? "running" : "stopped"
+            } else {
+                localBnetStr = "unknown"
+            }
+            statusFactsLine = "SIP Debug: \(sipDesc) (local_cache) | Enabled: unknown (\(phaseDesc)) | Battle.net (local): \(localBnetStr)"
+            let lastConfirmedStr = state.lastValidSnapshotAt.map { fmt.string(from: $0) } ?? "none"
+            freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_wseq=\(state.workerTickSeq)"
+        }
+
         var lines: [String] = [
             "=== CN-WoW Patcher for macOS · 脱敏诊断报告 ===",
             "Generated: \(ts)",
@@ -96,9 +130,9 @@ enum DiagnosticsBuilder {
             "LaunchDaemon Installed: \(daemonInstalled ? "yes" : "no")",
             "External Volume WoW Precheck (standard paths): \(externalWoWDetected ? "detected" : "none")",
             "Connection: phase=\(phaseDesc) | negotiation=\(negDesc) | proto=\(state.negotiatedProto) | daemon_mode=\(state.daemonMode ? 1 : 0)",
-            "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))",
-            "SIP Debug: \(sipDesc) | Enabled: \(state.enabled ? "on" : "off") | Battle.net: \(state.bnetRunning ? "running" : "stopped")",
-            "Freshness: stale=\(state.isStateStale ? "yes" : "no")\(state.staleReason.isEmpty ? "" : " (\(state.staleReason))") | wseq=\(state.workerTickSeq) | wage_ms=\(state.workerAgeMs)",
+            helperVerLine,
+            statusFactsLine,
+            freshnessLine,
             "Summary: \(StatusFormatter.format(state, timeZone: timeZone).text)"
         ]
 

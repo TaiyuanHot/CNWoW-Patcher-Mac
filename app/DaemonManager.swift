@@ -150,14 +150,24 @@ struct DaemonLifecycleSession {
     }
     var daemonVerifyGen: UInt64 = 0
     var daemonHandshakeTimedOut = false
+    var lastSeenHelperVersion: String = "" // Question #1: preserved across disconnect so users see what version just disconnected
+    var lastSeenVersionRelation: DaemonVersionRelation = .unknown
 
     /// Unified busy predicate shared by UI controls, install entry, and uninstall entry.
     var isMaintenanceBusy: Bool {
         daemonOpInProgress || pendingDaemonVerify
     }
 
+    /// True if currently connected to a newer, unknown, or incompatible daemon that must not be overwritten.
+    var isProtectedNonReplaceableConnected: Bool {
+        latestState.isConnected &&
+        (latestState.isDaemonNewer ||
+         latestState.isDaemonVersionUnknown ||
+         (latestState.protocolIncompatible && !latestState.isDaemonOutdated))
+    }
+
     mutating func beginInstall(openBattleNetOnReady: Bool) -> Bool {
-        guard !isMaintenanceBusy else { return false }
+        guard !isMaintenanceBusy && !isProtectedNonReplaceableConnected else { return false }
         daemonOpInProgress = true
         pendingDaemonVerify = false
         requestedBattleNetForInstall = openBattleNetOnReady
@@ -165,6 +175,15 @@ struct DaemonLifecycleSession {
         daemonVerifyGen &+= 1
         daemonHandshakeTimedOut = false
         return true
+    }
+
+    /// R34: Once the user manually opens Battle.net successfully during an install/verify transaction,
+    /// consume the pending automatic launch intent so verification completion won't steal focus a second time.
+    /// Manual launch failures (succeeded == false) do NOT consume retry or block subsequent user clicks.
+    mutating func recordManualBattleNetLaunch(succeeded: Bool) {
+        guard succeeded else { return }
+        requestedBattleNetForInstall = false
+        armedBattleNetVerifyGen = nil
     }
 
     mutating func applyInstallCompletion(ok: Bool, stderr: String) -> DaemonInstallCompletionPlan {
@@ -177,6 +196,8 @@ struct DaemonLifecycleSession {
             pendingDaemonVerify = true
             armedBattleNetVerifyGen = requestedBattleNetForInstall ? expectedGen : nil
             requestedBattleNetForInstall = false
+            lastSeenHelperVersion = ""
+            lastSeenVersionRelation = .unknown
             var logs: [String] = []
             if let w = warning, !w.isEmpty {
                 logs.append("[警告] \(w)")
@@ -238,6 +259,14 @@ struct DaemonLifecycleSession {
         requestedBattleNetForInstall = false
         armedBattleNetVerifyGen = nil
         daemonHandshakeTimedOut = true
+        // R33: Tailor timeout guidance to the actual last completed stage instead of claiming missing handshake
+        // when handshake already succeeded and only the first watcher scan is still pending.
+        if isInitialScanPendingAfterConnect {
+            return "[警告] 后台服务已连接并完成握手，但 5 秒内尚未完成首次扫描（可继续等待扫描完成，或在菜单栏点击「重新连接后台」/卸载）"
+        }
+        if latestState.isConnected && latestState.negotiationState == .negotiatingV2 {
+            return "[警告] 后台服务已连接但 5 秒内未返回首份状态，可点击「重装后台服务」、卸载或在菜单栏重新连接"
+        }
         return "[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装后台服务」或卸载"
     }
 
@@ -245,6 +274,10 @@ struct DaemonLifecycleSession {
         latestState = st
         guard st.phase == .ready else {
             return DaemonReadyPlan(logs: [], shouldOpenBattleNet: false)
+        }
+        if !st.helperVersion.isEmpty || st.daemonVersionRelation != .unknown {
+            lastSeenHelperVersion = st.helperVersion
+            lastSeenVersionRelation = st.daemonVersionRelation
         }
         var logs: [String] = []
         var openBnet = false
@@ -324,6 +357,8 @@ struct DaemonLifecycleSession {
             requestedBattleNetForInstall = false
             armedBattleNetVerifyGen = nil
             daemonVerifyGen &+= 1
+            lastSeenHelperVersion = ""
+            lastSeenVersionRelation = .unknown
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
                 outcome: outcome,
@@ -335,6 +370,8 @@ struct DaemonLifecycleSession {
             requestedBattleNetForInstall = false
             armedBattleNetVerifyGen = nil
             daemonVerifyGen &+= 1
+            lastSeenHelperVersion = ""
+            lastSeenVersionRelation = .unknown
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
                 outcome: outcome,
@@ -364,6 +401,7 @@ struct DaemonLifecycleSession {
         latestState.hasInstanceSnapshots = false
         latestState.hasReceivedLegacyState = false
         latestState.hasCompletedInitialScan = false
+        latestState.initialSyncTimedOut = false
         if !daemonOpInProgress && !pendingDaemonVerify {
             requestedBattleNetForInstall = false
             armedBattleNetVerifyGen = nil
@@ -377,17 +415,32 @@ struct DaemonLifecycleSession {
         latestState.hasInstanceSnapshots = false
         latestState.hasReceivedLegacyState = false
         latestState.hasCompletedInitialScan = false
+        latestState.initialSyncTimedOut = false
         if !daemonOpInProgress && !pendingDaemonVerify {
             requestedBattleNetForInstall = false
             armedBattleNetVerifyGen = nil
         }
     }
 
-    /// R31 (C41): True when connected & negotiating v2, but initial sync/handshake has timed out without a valid first snapshot.
+    /// R31 (C41) & R32: True when connected & negotiating v2, and initial sync/verify actually timed out.
+    /// Reads `latestState.initialSyncTimedOut` (independent of `staleReason == "wake"`) so sleep wake never fakes or erases timeout!
     var isNegotiationSyncTimedOut: Bool {
         latestState.isConnected &&
         latestState.negotiationState == .negotiatingV2 &&
-        (daemonHandshakeTimedOut || (latestState.isStateStale && latestState.staleReason == "sync_timeout"))
+        (daemonHandshakeTimedOut || latestState.initialSyncTimedOut)
+    }
+
+    /// R33: Connected and negotiated v2, with a full snapshot received (e.g. wseq=0), waiting for first watcher scan.
+    var isInitialScanPendingAfterConnect: Bool {
+        latestState.isConnected &&
+        latestState.negotiationState == .v2Ready &&
+        !latestState.hasCompletedInitialScan
+    }
+
+    /// Unified predicate for exposing zero-password "重新连接后台" in the tray menu (R32 & R33).
+    var shouldOfferTrayReconnect: Bool {
+        isNegotiationSyncTimedOut ||
+        (isInitialScanPendingAfterConnect && (daemonHandshakeTimedOut || latestState.isStateStale))
     }
 
     func controlsState(installed: Bool) -> DaemonControlsState {
@@ -538,6 +591,10 @@ struct DaemonLifecycleSession {
                     statusText = "正在连接并校验后台服务，请稍候…"
                 } else if daemonHandshakeTimedOut && installed {
                     statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
+                } else if installed && lastSeenVersionRelation == .newer && !lastSeenHelperVersion.isEmpty {
+                    statusText = "后台服务已断开（上次识别为较新版 \(lastSeenHelperVersion)），若确认替换可点击「重装后台服务」"
+                } else if installed && lastSeenVersionRelation == .unknown && !lastSeenHelperVersion.isEmpty {
+                    statusText = "后台服务已断开（上次识别为未知版本 \(lastSeenHelperVersion)），请核对后决定是否重装或卸载"
                 } else if installed {
                     statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
                 } else {
