@@ -11,6 +11,18 @@
 #include <mach/mach_vm.h>
 #include <mach/mach_error.h>
 
+/*
+ * R8 Clock Contract (macOS Darwin CLOCK_MONOTONIC):
+ *  - Timeout origin (`start_ms`): captured right before Phase 1 starts (after task attach,
+ *    base resolution, live Mach-O UUID verification, and remap setup).
+ *  - System sleep: macOS CLOCK_MONOTONIC continues advancing during system sleep. Waking
+ *    past `hard_end_ms` / `guard_end_ms` exits immediately and releases the task port;
+ *    waking inside the budget triggers an immediate liveness & memory re-check.
+ *  - Time-driven checks: deadline & liveness checks are gated strictly by monotonic elapsed
+ *    time rather than high iteration counts so changing loop-body latency never stretches
+ *    timeout/liveness intervals. Note: check cadence is a polling interval, not a hard
+ *    real-time worst-case bound under OS scheduler preemption.
+ */
 static uint64_t monotonic_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -380,6 +392,9 @@ bool cnwow_pin_uncensor_inst_ex(
         uint64_t last_cvar_check_iter = 0;
         bool cvar_checked_once = false;
 
+        uint64_t next_liveness_ms = start_ms + 100ULL;
+        uint64_t last_clock_ms = start_ms;
+
         while (is_running_flag(running_flag)) {
             uint8_t v = atomic_load_explicit(default_ptr, memory_order_acquire);
             if (v != 0) {
@@ -404,8 +419,8 @@ bool cnwow_pin_uncensor_inst_ex(
                     } else if (cptr != last_unverified_cptr) {
                         /* Brand-new pointer: verify immediately */
                         do_check = true;
-                    } else if ((iters & 4095ULL) == 0 && monotonic_ms() >= next_cvar_verify_ms) {
-                        /* Retry same unverified pointer every 20ms without slowing Layer 1 */
+                    } else if (last_clock_ms >= next_cvar_verify_ms) {
+                        /* Retry same unverified pointer every 20ms (time-driven) */
                         do_check = true;
                     }
 
@@ -438,9 +453,16 @@ bool cnwow_pin_uncensor_inst_ex(
             if ((iters & 4095ULL) == 0) {
                 atomic_store_explicit(default_ptr, 0, memory_order_release);
                 report->writes_ok++;
+            }
+            /* R8: Sample monotonic clock in small bounded batches (64 iters) so deadline
+             * & liveness checks remain time-driven independent of loop-body latency. */
+            if ((iters & 63ULL) == 0) {
                 uint64_t now = monotonic_ms();
+                bool wake_jump = (now > last_clock_ms && (now - last_clock_ms) > 200ULL);
+                last_clock_ms = now;
                 if (now >= post_cvar_end_ms || now >= hard_end_ms) break;
-                if ((iters & 65535ULL) == 0) {
+                if (now >= next_liveness_ms || wake_jump) {
+                    next_liveness_ms = now + 100ULL;
                     if (kill(pid, 0) != 0 && errno == ESRCH) {
                         break;
                     }
@@ -448,11 +470,19 @@ bool cnwow_pin_uncensor_inst_ex(
             }
         }
     } else {
-        /* Fallback: zero-sleep tight mach_vm_write loop */
+        /* Fallback: zero-sleep tight mach_vm_write loop (time-driven deadline & liveness) */
         uint64_t end_ms = start_ms + (uint64_t)duration_ms;
+        uint64_t next_liveness_ms = start_ms + 100ULL;
         uint64_t iters = 0;
         while (is_running_flag(running_flag)) {
-            if ((iters & 63ULL) == 0 && monotonic_ms() >= end_ms) break;
+            if ((iters & 15ULL) == 0) {
+                uint64_t now = monotonic_ms();
+                if (now >= end_ms) break;
+                if (now >= next_liveness_ms) {
+                    next_liveness_ms = now + 100ULL;
+                    if (kill(pid, 0) != 0 && errno == ESRCH) break;
+                }
+            }
             iters++;
 
             kern_return_t wkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
@@ -494,11 +524,20 @@ bool cnwow_pin_uncensor_inst_ex(
     if (report->ok && guard_total_ms > 0 && is_running_flag(running_flag)) {
         pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
         uint64_t guard_end_ms = start_ms + (uint64_t)guard_total_ms;
-        uint32_t ticks = 0;
-        while (monotonic_ms() < guard_end_ms && is_running_flag(running_flag)) {
-            usleep(50000); /* 50ms */
-            ticks++;
-            if ((ticks % 20u) == 0) {
+        uint64_t prev_guard_ms = monotonic_ms();
+        uint64_t next_liveness_ms = prev_guard_ms + 1000ULL;
+        while (is_running_flag(running_flag)) {
+            uint64_t now_before = monotonic_ms();
+            if (now_before >= guard_end_ms) break;
+            uint64_t rem_ms = guard_end_ms - now_before;
+            usleep((rem_ms < 50ULL) ? (useconds_t)(rem_ms * 1000ULL) : 50000u);
+            if (!is_running_flag(running_flag)) break;
+            uint64_t now_after = monotonic_ms();
+            bool wake_jump = (now_after > prev_guard_ms && (now_after - prev_guard_ms) > 200ULL);
+            prev_guard_ms = now_after;
+            if (now_after >= guard_end_ms) break;
+            if (now_after >= next_liveness_ms || wake_jump) {
+                next_liveness_ms = now_after + 1000ULL;
                 if (kill(pid, 0) != 0 && errno == ESRCH) break;
             }
             if (remapped && default_ptr) {
