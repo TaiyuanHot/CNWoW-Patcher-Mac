@@ -4099,6 +4099,80 @@ func testProtocolV2SnapshotsFreshnessAndR10R11R16() {
     print("  [OK] R10/R11/R16/R17-R21 Protocol v2 snapshots, handshake isolation, monotonic freshness, C01-C21 & EOF safety passed")
 }
 
+func testDiagnosticsUpdateCheckerAndExternalDrivePrecheck() {
+    // 1. DiagnosticsBuilder privacy sanitization (strictly redacts user home, volume name, PID, 64-bit VA; preserves small RVA)
+    let dirtyLog = "[系统] PID 53279 pid=53279 path=/Users/alice/Games/WoW vol=/Volumes/MySecretSSD/World of Warcraft base=0x104C40000 rva=0x63616B8"
+    let cleanLog = DiagnosticsBuilder.sanitizeLogLine(dirtyLog)
+    check(!cleanLog.contains("53279"), "PID must be redacted: \(cleanLog)")
+    check(!cleanLog.contains("alice"), "username must be redacted: \(cleanLog)")
+    check(!cleanLog.contains("MySecretSSD"), "external volume name must be redacted: \(cleanLog)")
+    check(!cleanLog.contains("0x104C40000"), "64-bit runtime VA must be redacted: \(cleanLog)")
+    check(cleanLog.contains("0x63616B8"), "small offset RVA preserved: \(cleanLog)")
+    check(cleanLog.contains("/Users/<user>") && cleanLog.contains("/Volumes/<volume>"), "redaction tokens present: \(cleanLog)")
+
+    var st = HelperState()
+    st.phase = .ready; st.daemonMode = true; st.helperVersion = kExpectedHelperVer; st.sipOK = true
+    st.negotiationState = .v2Ready; st.negotiatedProto = 2; st.hasInstanceSnapshots = true
+    st.gameRunning = true; st.hasForever = true; st.procCount = 1; st.uncensorState = "active"
+    st.instances = [HelperInstanceState(id: 1, flavor: "forever", state: "active", needRestart: false, restartReason: "none", persisted: false, firstEffect: "verified", retailPatch: nil, retailCoverage: "na", retailStability: "na", launchEpoch: 1700000100, confirmEpoch: 1700000102)]
+    st.instanceOrdinals = [1: 1]
+    let report = DiagnosticsBuilder.buildReport(
+        state: st, cachedLocalSIP: .allowed, daemonInstalled: true,
+        macOSVersion: "15.2.0", externalWoWDetected: true,
+        recentLogs: [dirtyLog], now: Date(timeIntervalSince1970: 1700000200),
+        timeZone: TimeZone(secondsFromGMT: 0)!
+    )
+    check(report.contains(kAppVersion) && report.contains("15.2.0") && report.contains("v2_ready") &&
+          !report.contains("53279") && !report.contains("alice") && !report.contains("MySecretSSD") && !report.contains("0x104C40000"),
+          "full diagnostics report sanitized cleanly")
+
+    // 2. UpdateChecker SemVer comparison (newer -> updateAvailable; older stable vs prerelease -> upToDate, zero downgrade!)
+    let newerJSON = #"{"tag_name":"v3.1.0","name":"v3.1.0 Release","body":"Fast g_LocaleDB","html_url":"https://github.com/example/r","draft":false}"#.data(using: .utf8)!
+    if case .updateAvailable(let info) = UpdateChecker.parseGitHubReleaseJSON(newerJSON, currentVersion: "3.0.0-alpha.1") {
+        check(info.tag == "v3.1.0" && info.notesSummary.contains("Fast g_LocaleDB"), "newer release detected")
+    } else {
+        check(false, "expected updateAvailable for v3.1.0 > 3.0.0-alpha.1")
+    }
+
+    let olderJSON = #"{"tag_name":"v2.4.7","name":"v2.4.7","body":"Old stable","html_url":"https://github.com/example/r","draft":false}"#.data(using: .utf8)!
+    if case .upToDate(let cur, let latest) = UpdateChecker.parseGitHubReleaseJSON(olderJSON, currentVersion: "3.0.0-alpha.1") {
+        check(cur == "3.0.0-alpha.1" && latest == "v2.4.7", "older v2.4.7 MUST NOT suggest downgrade for 3.0.0-alpha.1")
+    } else {
+        check(false, "expected upToDate when remote v2.4.7 < current 3.0.0-alpha.1")
+    }
+
+    let draftJSON = #"{"tag_name":"v9.9.9","draft":true}"#.data(using: .utf8)!
+    if case .upToDate = UpdateChecker.parseGitHubReleaseJSON(draftJSON, currentVersion: "3.0.0-alpha.1") {
+    } else {
+        check(false, "draft release must be ignored")
+    }
+
+    let badJSON = Data("not json".utf8)
+    if case .failed = UpdateChecker.parseGitHubReleaseJSON(badJSON, currentVersion: "3.0.0-alpha.1") {
+    } else {
+        check(false, "corrupt JSON must fail cleanly")
+    }
+
+    // 3. ExternalDrivePrecheck: skips symlinked root volume, detects real external WoW volume
+    let fm = FileManager.default
+    let fakeVols = "/tmp/cnwow-vols-test-\(getpid())"
+    try? fm.removeItem(atPath: fakeVols)
+    try! fm.createDirectory(atPath: fakeVols, withIntermediateDirectories: true)
+    try! fm.createSymbolicLink(atPath: fakeVols + "/Macintosh HD", withDestinationPath: "/")
+    try! fm.createDirectory(atPath: fakeVols + "/GameSSD/World of Warcraft/_retail_", withIntermediateDirectories: true)
+    try! fm.createDirectory(atPath: fakeVols + "/EmptyUSB", withIntermediateDirectories: true)
+    let detected = ExternalDrivePrecheck.detectExternalWoWVolumes(volumesRoot: fakeVols)
+    check(detected == ["GameSSD"], "external WoW volume detection: got \(detected)")
+    try? fm.removeItem(atPath: fakeVols)
+
+    // 4. SIPGuide commands & steps
+    check(SIPGuide.enableDebugCommand == "csrutil enable --without debug" &&
+          SIPGuide.restoreDefaultCommand == "csrutil enable" &&
+          SIPGuide.appleSiliconSteps.count == 4, "SIPGuide data verified")
+
+    print("  [OK] Diagnostics privacy sanitization, manual SemVer UpdateChecker, ExternalDrivePrecheck & SIPGuide passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -4106,6 +4180,7 @@ struct SwiftTestRunner {
         testReadyAndUpgradeDetection()
         testStatusFormatterMatrix()
         testProtocolV2SnapshotsFreshnessAndR10R11R16()
+        testDiagnosticsUpdateCheckerAndExternalDrivePrecheck()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()
