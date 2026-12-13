@@ -206,6 +206,7 @@ static void compute_state_summary_locked(state_summary_t *out) {
     bool any_retail_scanning = false;
     bool any_retail_gave_up = false;
     bool any_retail_write_failed = false;
+    bool any_retail_conflict = false;
 
     for (int i = 0; i < g_proc_count; i++) {
         if (g_procs[i].unsupported_flavor_skipped) continue;
@@ -223,6 +224,8 @@ static void compute_state_summary_locked(state_summary_t *out) {
                 !(g_procs[i].bin_id_state != BIN_ID_VERIFIED && g_procs[i].pin_done && !g_procs[i].pin_ok)) {
                 if (g_procs[i].retail_write_failed) {
                     any_retail_write_failed = true;
+                } else if (g_procs[i].retail_conflict) {
+                    any_retail_conflict = true;
                 } else if (g_procs[i].retail_patched) {
                     if (g_procs[i].retail_unverified) any_retail_unverified = true;
                     else if (g_procs[i].retail_confirmed) any_retail_confirmed = true;
@@ -240,6 +243,7 @@ static void compute_state_summary_locked(state_summary_t *out) {
 
     int rpatch = 0;
     if (any_retail_write_failed) rpatch = 3;
+    else if (any_retail_conflict) rpatch = 7;
     else if (any_retail_touched && (any_retail_gave_up || any_retail_scanning)) rpatch = 4;
     else if (any_retail_unverified) rpatch = 5;
     else if (any_retail_verifying) rpatch = 6;
@@ -325,6 +329,7 @@ static const char *proc_retail_rpatch_token(const tracked_proc_t *p) {
         return "na";
     }
     if (p->retail_write_failed) return "3";
+    if (p->retail_conflict) return "7";
     if (p->retail_patched) {
         if (p->retail_unverified) return "5";
         if (p->retail_confirmed)  return "1";
@@ -580,7 +585,7 @@ void handle_client_cmd(int fd, const char *line) {
         pthread_mutex_unlock(&g_lock);
         if (changed) {
             emit_log(next ? "反和谐已启用（后续新启动的游戏将自动生效）"
-                          : "反和谐已暂停（后续新启动的游戏将保持原版，不会介入）");
+                          : "反和谐已暂停（仅影响后续新启动的游戏，已运行窗口不受影响）");
             broadcast_state();
         }
     } else if (strcmp(line, "WAKE") == 0) {

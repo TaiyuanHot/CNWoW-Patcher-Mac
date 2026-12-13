@@ -35,15 +35,29 @@ static uint64_t thread_cpu_us(void) {
     return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-static size_t read_cvar_prefix(mach_port_t task, uint64_t addr, uint8_t *buf, size_t cap) {
-    if (!cnwow_int_is_valid_user_ptr(addr) || cap == 0) return 0;
-    if (cnwow_vm_read(task, addr, buf, cap)) return cap;
+static bool pin_task_read_adapter(void *ctx, uint64_t addr, void *buf, size_t len) {
+    if (!ctx) return false;
+    return cnwow_vm_read(*(const mach_port_t *)ctx, addr, buf, len);
+}
+
+static size_t read_cvar_prefix_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t addr,
+    uint8_t *buf,
+    size_t cap,
+    uint64_t *io_vm_reads
+) {
+    if (!read_fn || !cnwow_int_is_valid_user_ptr(addr) || cap == 0) return 0;
+    if (io_vm_reads) (*io_vm_reads)++;
+    if (read_fn(read_ctx, addr, buf, cap)) return cap;
     /* Fallback: if [addr, addr + cap) crosses into an unmapped next page, read up to page end */
     uint64_t page_sz = (uint64_t)vm_page_size;
     if (page_sz == 0) page_sz = 16384ULL;
     uint64_t page_rem = page_sz - (addr & (page_sz - 1ULL));
     if (page_rem < cap && page_rem >= 0x20ULL) {
-        if (cnwow_vm_read(task, addr, buf, (size_t)page_rem)) {
+        if (io_vm_reads) (*io_vm_reads)++;
+        if (read_fn(read_ctx, addr, buf, (size_t)page_rem)) {
             return (size_t)page_rem;
         }
     }
@@ -60,12 +74,19 @@ static bool is_ident_byte(uint8_t b) {
  * before reading/writing its fields: checks both inline ASCII name inside cptr[0..0x400)
  * (Retail/Forever inline SSO/char buffer, e.g. +0x88) and out-of-line `const char *`
  * pointers inside cptr[0..0x200).
+ * R48: Every underlying VM read call (initial prefix, page-boundary retry, and each
+ * out-of-line pointer dereference) increments `io_vm_reads` 1:1.
  */
-static bool cvar_obj_is_override_archive(mach_port_t task, uint64_t cptr) {
-    if (!cnwow_int_is_valid_user_ptr(cptr)) return false;
+bool cnwow_cvar_verify_override_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t cptr,
+    uint64_t *io_vm_reads
+) {
+    if (!read_fn || !cnwow_int_is_valid_user_ptr(cptr)) return false;
 
     uint8_t buf[0x400];
-    size_t got = read_cvar_prefix(task, cptr, buf, sizeof(buf));
+    size_t got = read_cvar_prefix_with_reader(read_fn, read_ctx, cptr, buf, sizeof(buf), io_vm_reads);
     if (got < 0x18) return false;
 
     static const char kName[] = "overrideArchive";
@@ -94,13 +115,18 @@ static bool cvar_obj_is_override_archive(mach_port_t task, uint64_t cptr) {
         }
         if (dup) continue;
         char sbuf[16];
-        if (cnwow_vm_read(task, p, sbuf, sizeof(sbuf)) &&
+        if (io_vm_reads) (*io_vm_reads)++;
+        if (read_fn(read_ctx, p, sbuf, sizeof(sbuf)) &&
             memcmp(sbuf, "overrideArchive\0", 16) == 0) {
             return true;
         }
     }
 
     return false;
+}
+
+static bool cvar_obj_is_override_archive(mach_port_t task, uint64_t cptr, uint64_t *io_vm_reads) {
+    return cnwow_cvar_verify_override_with_reader(pin_task_read_adapter, &task, cptr, io_vm_reads);
 }
 
 /*
@@ -134,8 +160,7 @@ static cvar_guard_res_t try_zero_cvar_val(
         return CVAR_GUARD_UNVERIFIED;
     }
     if (!verified_cptr || *verified_cptr != cptr) {
-        if (io_vm_reads) (*io_vm_reads)++;
-        if (!cvar_obj_is_override_archive(task, cptr)) {
+        if (!cvar_obj_is_override_archive(task, cptr, io_vm_reads)) {
             return CVAR_GUARD_UNVERIFIED;
         }
         if (verified_cptr) *verified_cptr = cptr;
@@ -186,7 +211,7 @@ int32_t cnwow_int_read_cvar_int_value_at_slot(mach_port_t task, uint64_t cvar_sl
     if (!cnwow_vm_read(task, cvar_slot_addr, &ptr, sizeof(ptr))) {
         return -1;
     }
-    if (!cvar_obj_is_override_archive(task, ptr)) {
+    if (!cvar_obj_is_override_archive(task, ptr, NULL)) {
         return -1;
     }
     uint32_t pair[2] = {0, 0};
@@ -333,7 +358,10 @@ bool cnwow_pin_uncensor_inst_ex(
      */
     uint8_t zero = 0;
     kern_return_t fkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
-    if (fkr == KERN_SUCCESS) report->writes_ok++;
+    if (fkr == KERN_SUCCESS) {
+        report->default_zero_writes++;
+        report->writes_ok++;
+    }
 
     uint64_t page_mask = ~((uint64_t)vm_page_size - 1ULL);
     bool cvar_same_page = (cvar_slot_addr != 0 &&
@@ -393,8 +421,14 @@ bool cnwow_pin_uncensor_inst_ex(
             ? (_Atomic uint64_t *)(uintptr_t)(local_addr + (cvar_slot_addr - map_start))
             : NULL;
 
-        atomic_store_explicit(default_ptr, 0, memory_order_release);
-        if (report->writes_ok == 0) report->writes_ok++;
+        /* R48: Only emit initial remapped store if fault-in did not succeed or byte already changed,
+         * keeping writes_ok == default_zero_writes + cvar_zero_writes strictly 1:1 with physical writes. */
+        if (report->default_zero_writes == 0 ||
+            atomic_load_explicit(default_ptr, memory_order_acquire) != 0) {
+            atomic_store_explicit(default_ptr, 0, memory_order_release);
+            report->default_zero_writes++;
+            report->writes_ok++;
+        }
 
         bool saw_cvar = false;
         uint64_t last_unverified_cptr = 0;
@@ -415,6 +449,7 @@ bool cnwow_pin_uncensor_inst_ex(
             if (v != 0) {
                 atomic_store_explicit(default_ptr, 0, memory_order_release);
                 report->saw_nonzero_cnt++;
+                report->default_zero_writes++;
                 report->writes_ok++;
                 default_flipped = true;
             }
@@ -507,6 +542,7 @@ bool cnwow_pin_uncensor_inst_ex(
 
             kern_return_t wkr = mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1);
             if (wkr == KERN_SUCCESS) {
+                report->default_zero_writes++;
                 report->writes_ok++;
             } else {
                 report->writes_fail++;
@@ -571,6 +607,7 @@ bool cnwow_pin_uncensor_inst_ex(
                 if (v != 0) {
                     atomic_store_explicit(default_ptr, 0, memory_order_release);
                     report->late_intercepts++;
+                    report->default_zero_writes++;
                     report->writes_ok++;
                     default_reset = true;
                 }
@@ -580,6 +617,7 @@ bool cnwow_pin_uncensor_inst_ex(
                 if (v != 0) {
                     if (mach_vm_write(task, (mach_vm_address_t)target_addr, (vm_offset_t)(uintptr_t)&zero, 1) == KERN_SUCCESS) {
                         report->late_intercepts++;
+                        report->default_zero_writes++;
                         report->writes_ok++;
                         default_reset = true;
                     }

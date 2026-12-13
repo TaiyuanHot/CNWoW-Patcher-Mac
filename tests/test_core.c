@@ -430,6 +430,58 @@ static int mock_io_read(void *cookie, char *buf, int n) {
     return 0;
 }
 
+/* ---- R48: Exact 1:1 VM-read counter mock for cnwow_cvar_verify_override_with_reader ---- */
+typedef struct {
+    uint64_t obj_va;
+    uint8_t  obj_bytes[0x400];
+    size_t   obj_mapped_len; /* < 0x400 triggers page-boundary short-read retry */
+    uint64_t str_va;
+    char     str_bytes[32];
+    bool     str_mapped;
+    uint64_t actual_reads;
+} r48_cvar_mock_t;
+
+static bool r48_mock_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    r48_cvar_mock_t *m = (r48_cvar_mock_t *)ctx;
+    m->actual_reads++;
+    if (addr >= m->obj_va && addr < m->obj_va + m->obj_mapped_len) {
+        size_t off = (size_t)(addr - m->obj_va);
+        if (off + len <= m->obj_mapped_len && off + len <= sizeof(m->obj_bytes)) {
+            memcpy(buf, m->obj_bytes + off, len);
+            return true;
+        }
+        return false;
+    }
+    if (m->str_mapped && addr >= m->str_va && addr < m->str_va + sizeof(m->str_bytes)) {
+        size_t off = (size_t)(addr - m->str_va);
+        if (off + len <= sizeof(m->str_bytes)) {
+            memcpy(buf, m->str_bytes + off, len);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+/* ---- R49: Controlled thread-spawner mock for partial/non-contiguous/zero worker counts ---- */
+typedef struct {
+    bool allow[4];
+    pthread_t th[4];
+} r49_spawn_ctx_t;
+
+static bool r49_spawn_fn(int slot, void *(*fn)(void *), void *arg, void *ctx) {
+    r49_spawn_ctx_t *sc = (r49_spawn_ctx_t *)ctx;
+    if (!sc || slot < 0 || slot >= 4 || !sc->allow[slot]) return false;
+    return pthread_create(&sc->th[slot], NULL, fn, arg) == 0;
+}
+
+static void r49_join_fn(int slot, void *ctx) {
+    r49_spawn_ctx_t *sc = (r49_spawn_ctx_t *)ctx;
+    if (sc && slot >= 0 && slot < 4 && sc->allow[slot]) {
+        pthread_join(sc->th[slot], NULL);
+    }
+}
+
 int main(int argc, char **argv) {
     (void)argc;
     setvbuf(stdout, NULL, _IOLBF, 0);
@@ -3206,10 +3258,180 @@ int main(int argc, char **argv) {
                 printf("  FAIL Test 7b-3 conflicting g_LocaleDB candidates must fail-closed on locale_db!\n");
                 fails++;
             }
+
+            /* 7e (R49): Parallel text scan partial / non-contiguous / zero worker spawn accounting */
+            {
+                static const struct {
+                    bool allow[4];
+                    uint32_t expected_threads;
+                    const char *label;
+                } r49_cases[] = {
+                    { { true,  true,  true,  true  }, 4u, "4/4_full" },
+                    { { true,  true,  true,  false }, 3u, "3/4_contig" },
+                    { { true,  true,  false, false }, 2u, "2/4_contig" },
+                    { { true,  false, false, false }, 1u, "1/4_slot0" },
+                    { { false, true,  false, true  }, 2u, "2/4_noncontig_1_3" },
+                    { { false, false, false, true  }, 1u, "1/4_noncontig_slot3" },
+                    { { false, false, false, false }, 1u, "0/4_caller_fallback" },
+                };
+                int r49_ok = 1;
+                for (size_t ci = 0; ci < sizeof(r49_cases) / sizeof(r49_cases[0]); ci++) {
+                    r49_spawn_ctx_t sc;
+                    memset(&sc, 0, sizeof(sc));
+                    memcpy(sc.allow, r49_cases[ci].allow, sizeof(sc.allow));
+                    cnwow_str_ref_t refs[16];
+                    uint32_t ret_cnt = 0, failed_pg = 0, scan_th = 0;
+                    bool trunc = false;
+                    int nref = cnwow_calibrate_find_refs_with_spawner(
+                        mock_cal_vm_read, &vm, vm.base, &vm.bin,
+                        refs, 16, &ret_cnt, &trunc, &failed_pg, &scan_th,
+                        r49_spawn_fn, r49_join_fn, &sc
+                    );
+                    if (nref != 1 || refs[0].ref_rva != OV_SITE_RVA + 12ULL ||
+                        scan_th != r49_cases[ci].expected_threads || failed_pg != 0 || trunc) {
+                        printf("  FAIL Test 7e (R49 %s): nref=%d scan_th=%u (exp=%u)\n",
+                               r49_cases[ci].label, nref, scan_th, r49_cases[ci].expected_threads);
+                        r49_ok = 0;
+                        fails++;
+                    }
+                }
+                printf("[Test 7e R49 Threads]  all_7_patterns_ok=%d\n", r49_ok);
+            }
         }
         free(tmem);
         free(dmem);
         free(dcmem);
+    }
+
+    /* ---- Test 7f (R48): Exact 1:1 VM-read accounting for inline, out-of-line, short-read retry & fail ---- */
+    {
+        int r48_ok = 1;
+        /* Case 1: Inline name -> exact 1 VM read */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            m.obj_va = 0x100004000ULL;
+            m.obj_mapped_len = 0x400;
+            memcpy(m.obj_bytes + 0x88, "overrideArchive", 16);
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (!ok || m.actual_reads != 1ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-1 (R48 inline): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        /* Case 2: Out-of-line name pointer -> 1 prefix read + 1 ptr deref = 2 VM reads */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            m.obj_va = 0x100004000ULL;
+            m.obj_mapped_len = 0x400;
+            m.str_va = 0x100020000ULL;
+            m.str_mapped = true;
+            memcpy(m.str_bytes, "overrideArchive", 16);
+            write_u64(m.obj_bytes + 0x20, m.str_va);
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (!ok || m.actual_reads != 2ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-2 (R48 out-of-line): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        /* Case 3: Page-boundary short-read retry (inline name in remaining 0x200 bytes) -> 2 VM reads */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            uint64_t psz = (uint64_t)vm_page_size;
+            if (psz == 0) psz = 16384ULL;
+            m.obj_va = 0x100004000ULL + (psz - 0x200ULL);
+            m.obj_mapped_len = 0x200;
+            memcpy(m.obj_bytes + 0x88, "overrideArchive", 16);
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (!ok || m.actual_reads != 2ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-3 (R48 short-read retry): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        /* Case 4: Unmapped/failed object -> returns false AND actual_reads == reported */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            m.obj_va = 0x100004000ULL;
+            m.obj_mapped_len = 0;
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (ok || m.actual_reads != 1ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-4 (R48 unmapped fail): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        printf("[Test 7f R48 VMReads]  all_4_cases_ok=%d\n", r48_ok);
+    }
+
+    /* ---- Test 7g (R44-core): Dependent bucket read failure vs child branch failure vs root short read ---- */
+    {
+        const size_t SZ = 0x10000u;
+        uint8_t *amem = (uint8_t *)calloc(1, SZ);
+        if (!amem) {
+            fails++;
+        } else {
+            bfs_arena_t ar = { .base_va = 0x600008000000ULL, .mem = amem, .size = SZ };
+            uint64_t root_va = ar.base_va + 0x1000ULL;
+            uint64_t c1_va   = ar.base_va + 0x2000ULL;
+            uint64_t c2_va   = ar.base_va + 0x3000ULL;
+            uint64_t b1_va   = ar.base_va + 0x4000ULL;
+            uint64_t b2_va   = ar.base_va + 0x4100ULL;
+            uint64_t b3_va   = ar.base_va + 0x4200ULL;
+            uint64_t b1_2_va = ar.base_va + 0x4400ULL;
+            uint64_t bad_va  = ar.base_va + SZ + 0x1000ULL;
+
+            setup_b1_table(amem + 0x4000, 3, 11);
+            setup_b2_table(amem + 0x4100, true);
+            setup_b3_table(amem + 0x4200);
+            setup_b1_table(amem + 0x4400, 2, 11);
+            setup_desc_array(amem + 0x2000 + 0x98, b1_va, b2_va, b3_va, 0);
+            setup_desc_array(amem + 0x3000 + 0x98, b1_2_va, b2_va, b3_va, 0);
+
+            /* 7g-1: Both visible */
+            write_u64(amem + 0x1000 + 0x58, c1_va);
+            write_u64(amem + 0x1000 + 0x60, c2_va);
+            cnwow_retail_bfs_result_t r_both;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_both);
+
+            /* 7g-2: Child 2 unreadable -> child_read_failures == 1, count == 1 */
+            write_u64(amem + 0x1000 + 0x60, bad_va);
+            cnwow_retail_bfs_result_t r_child_fail;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_child_fail);
+
+            /* 7g-3: Child 2 readable, but its dependent bucket b2 unreadable -> dependent_read_failures == 1 */
+            write_u64(amem + 0x1000 + 0x60, c2_va);
+            setup_desc_array(amem + 0x3000 + 0x98, b1_2_va, bad_va, b3_va, 0);
+            cnwow_retail_bfs_result_t r_dep_fail;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_dep_fail);
+
+            /* 7g-4: Root near end of mapped arena (only 0x200 bytes readable) -> root_short_read == true */
+            uint64_t short_root_va = ar.base_va + SZ - 0x200ULL;
+            write_u64(amem + SZ - 0x200ULL + 0x58, c1_va);
+            cnwow_retail_bfs_result_t r_root_short;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, short_root_va, 1, 64, 1024, &r_root_short);
+
+            int ok7g = (r_both.count == 2 && r_both.child_read_failures == 0 && r_both.dependent_read_failures == 0 &&
+                        r_child_fail.count == 1 && r_child_fail.child_read_failures == 1 && r_child_fail.dependent_read_failures == 0 &&
+                        r_dep_fail.count == 1 && r_dep_fail.dependent_read_failures == 1 &&
+                        r_root_short.count == 1 && r_root_short.root_short_read);
+            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d\n",
+                   ok7g, r_both.count,
+                   (unsigned long long)r_child_fail.child_read_failures,
+                   (unsigned long long)r_dep_fail.dependent_read_failures,
+                   r_root_short.root_short_read ? 1 : 0);
+            if (!ok7g) fails++;
+            free(amem);
+        }
     }
 
     printf("\n=== CORE TESTS: %s (fails=%d) ===\n", fails == 0 ? "ALL PASSED" : "FAILED", fails);

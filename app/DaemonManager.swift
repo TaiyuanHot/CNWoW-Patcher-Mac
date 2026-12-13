@@ -2,6 +2,104 @@ import Foundation
 #if canImport(AppKit)
 import AppKit
 #endif
+#if canImport(ServiceManagement)
+import ServiceManagement
+#endif
+
+/// M03: System-level registration/approval status queried via SMAppService.statusForLegacyPlist(at:).
+enum LegacyDaemonRegistrationStatus: Equatable {
+    case notFound
+    case enabled
+    case requiresApproval
+    case notRegistered
+    case unknown
+
+    var diagnosticLabel: String {
+        switch self {
+        case .notFound:         return "not_found"
+        case .enabled:          return "enabled"
+        case .requiresApproval: return "requires_approval"
+        case .notRegistered:    return "not_registered"
+        case .unknown:          return "unknown"
+        }
+    }
+
+    var displayText: String {
+        switch self {
+        case .enabled:          return "系统已批准"
+        case .requiresApproval: return "等待系统登录项批准"
+        case .notRegistered:    return "未在系统注册"
+        case .notFound:         return "未安装"
+        case .unknown:          return "未检测"
+        }
+    }
+}
+
+/// M02: Decoupled launch-window policy — Dock visibility & launch-window visibility are 100% independent.
+enum AppLaunchWindowPolicy {
+    static func shouldShowMainWindowOnLaunch(hideDockIcon: Bool, launchMinimized: Bool) -> Bool {
+        _ = hideDockIcon
+        return !launchMinimized
+    }
+}
+
+/// M05: Window frame clamping helper keeping top-edge anchoring while guaranteeing the entire window
+/// stays strictly inside `visibleFrame` across height growth, Dock changes & monitor unplugs.
+enum WindowGeometry {
+    static func clampedFrame(
+        currentFrame: NSRect,
+        targetContentSize: NSSize,
+        frameForContent: (NSRect) -> NSRect,
+        visibleFrame: NSRect
+    ) -> NSRect {
+        let newRect = frameForContent(NSRect(origin: .zero, size: targetContentSize))
+        let dh = newRect.height - currentFrame.height
+        var frame = currentFrame
+        frame.origin.y -= dh
+        frame.size = newRect.size
+
+        let maxX = max(visibleFrame.minX, visibleFrame.maxX - frame.width)
+        let maxY = max(visibleFrame.minY, visibleFrame.maxY - frame.height)
+        frame.origin.x = min(max(frame.origin.x, visibleFrame.minX), maxX)
+        frame.origin.y = min(max(frame.origin.y, visibleFrame.minY), maxY)
+        return frame
+    }
+}
+
+/// M05: Stable monotonic log entry ID so 200-entry ring rotation never breaks SwiftUI ScrollViewReader tracking.
+struct LogEntry: Identifiable, Equatable {
+    let id: UInt64
+    let text: String
+}
+
+/// M06: Smart reconnect backoff for persistently disconnected / uninstalled idle intervals.
+/// Resets immediately on manual action, wake from sleep, install/uninstall completion, or connect success.
+struct ReconnectBackoff: Equatable {
+    static let scheduleSeconds: [TimeInterval] = [2, 4, 8, 15, 30]
+    private(set) var consecutiveFailures: Int = 0
+    private(set) var nextAttemptMono: TimeInterval = 0
+
+    mutating func reset() {
+        consecutiveFailures = 0
+        nextAttemptMono = 0
+    }
+
+    func shouldAttempt(monoNow: TimeInterval) -> Bool {
+        return monoNow >= nextAttemptMono
+    }
+
+    mutating func recordFailure(monoNow: TimeInterval) {
+        let idx = min(consecutiveFailures, Self.scheduleSeconds.count - 1)
+        nextAttemptMono = monoNow + Self.scheduleSeconds[idx]
+        consecutiveFailures = min(consecutiveFailures + 1, Self.scheduleSeconds.count)
+    }
+
+    var currentDelaySeconds: TimeInterval {
+        guard consecutiveFailures > 0 else { return Self.scheduleSeconds[0] }
+        let idx = min(consecutiveFailures - 1, Self.scheduleSeconds.count - 1)
+        return Self.scheduleSeconds[idx]
+    }
+}
 
 enum DaemonTrayMenuRole: Equatable {
     case toggleEnable
@@ -440,6 +538,9 @@ struct DaemonLifecycleSession {
     var lastSeenHelperBuildState: HelperBuildState = .missing // R39: distinguishes same-SemVer newer builds (e.g. 3005 vs 3006) after disconnect
     var lastSeenVersionRelation: DaemonVersionRelation = .unknown
     private(set) var hasSeenReadyDaemon = false // Distinguishes initial never-connected state from a seen daemon with empty/unknown version
+    // M01/M05: Retain last confirmed business snapshot across unexpected disconnects so users see timestamped prior windows
+    private(set) var lastKnownConnectedState: HelperState? = nil
+    private(set) var lastKnownSnapshotAt: Date? = nil
 
     /// Formatted last-seen helper identity including build number when known or malformed for same SemVer (R39).
     var formattedLastSeenVersion: String {
@@ -526,6 +627,8 @@ struct DaemonLifecycleSession {
             lastSeenHelperBuildState = .missing
             lastSeenVersionRelation = .unknown
             hasSeenReadyDaemon = false
+            lastKnownConnectedState = nil
+            lastKnownSnapshotAt = nil
             var logs: [String] = []
             if let w = warning, !w.isEmpty {
                 logs.append("[警告] \(w)")
@@ -613,6 +716,10 @@ struct DaemonLifecycleSession {
         lastSeenHelperVersion = st.helperVersion
         lastSeenHelperBuildState = st.helperBuildState
         lastSeenVersionRelation = st.daemonVersionRelation
+        if st.isBusinessReadyForVerify || (st.hasInstanceSnapshots && st.negotiationState == .v2Ready) {
+            lastKnownConnectedState = st
+            lastKnownSnapshotAt = st.lastValidSnapshotAt ?? Date()
+        }
         var logs: [String] = []
         var openBnet = false
         if pendingDaemonVerify {
@@ -702,6 +809,8 @@ struct DaemonLifecycleSession {
             lastSeenHelperBuildState = .missing
             lastSeenVersionRelation = .unknown
             hasSeenReadyDaemon = false
+            lastKnownConnectedState = nil
+            lastKnownSnapshotAt = nil
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
                 outcome: outcome,
@@ -718,6 +827,8 @@ struct DaemonLifecycleSession {
             lastSeenHelperBuildState = .missing
             lastSeenVersionRelation = .unknown
             hasSeenReadyDaemon = false
+            lastKnownConnectedState = nil
+            lastKnownSnapshotAt = nil
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
                 outcome: outcome,
@@ -802,16 +913,61 @@ struct DaemonLifecycleSession {
         canExecuteTrayReconnect
     }
 
-    /// R33-P3: Accurate status guidance during initial-scan-pending, listing ONLY actions enabled right now
-    /// (busy verify -> wait only; protected newer/unknown/incompatible -> wait/reconnect; matching -> wait/reconnect/uninstall).
+    /// M01/M03: Zero-password reconnect available whenever daemon is installed on disk, not busy, and currently disconnected.
+    func canExecuteDisconnectedReconnect(installed: Bool) -> Bool {
+        !isMaintenanceBusy && !latestState.isConnected && installed
+    }
+
+    /// Unified manual reconnect authorization across both sync-timeout/initial-scan-pending and installed-disconnected states.
+    func canExecuteManualReconnect(installed: Bool) -> Bool {
+        canExecuteTrayReconnect || canExecuteDisconnectedReconnect(installed: installed)
+    }
+
+    /// R33-P3 & R33 edge: Accurate status guidance during initial-scan-pending, listing ONLY actions enabled right now
+    /// (derives uninstall mention strictly from `controls` so online-without-plist NEVER suggests an unavailable uninstall!).
     func initialScanPendingStatusText(controls: DaemonControlsState) -> String {
         if isMaintenanceBusy || controls.primaryAction == .busy {
             return "后台服务已连接，正在等待首次扫描与握手校验，请稍候…"
         }
-        if controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
+        let canUninstallNow = (controls.primaryAction == .uninstall && controls.buttonEnabled) ||
+                              (!controls.menuUninstallHidden && controls.menuUninstallEnabled)
+        if !canUninstallNow || controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
             return "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」）"
         }
         return "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」/卸载）"
+    }
+
+    /// Offline bottom hint derived strictly from current state & available action (fixes R36/R43 adjacent static install hint).
+    func disconnectedHint(
+        controls: DaemonControlsState,
+        cachedLocalSIP: SIPDebugStatus?,
+        registrationStatus: LegacyDaemonRegistrationStatus = .unknown,
+        bnetRunning: Bool
+    ) -> BottomHint {
+        if isMaintenanceBusy || controls.primaryAction == .busy {
+            return BottomHint(text: "后台服务正在部署与校验，请稍候片刻…", tone: .muted)
+        }
+        if cachedLocalSIP == .restricted {
+            return BottomHint(text: "请先按说明在恢复模式放行系统调试权限，完成后即可安装后台服务", tone: .orange)
+        }
+        if registrationStatus == .requiresApproval {
+            return BottomHint(text: "请在「系统设置 → 通用 → 登录项」中允许 CN-WoW Patcher 后台运行", tone: .orange)
+        }
+        switch controls.primaryAction {
+        case .reinstall:
+            return BottomHint(text: "已检测到后台服务，可先点击「重新连接」，或在「设置」中重装服务", tone: .muted)
+        case .install, .update:
+            return BottomHint(
+                text: bnetRunning
+                    ? "完成后台服务安装后，从战网启动游戏即可自动生效"
+                    : "完成后台服务安装后，正常从战网启动游戏即可自动生效",
+                tone: bnetRunning ? .gold : .muted
+            )
+        case .newerDaemon:
+            return BottomHint(text: "后台版本需核对，请在「设置」中查看版本信息后决定操作", tone: .orange)
+        case .busy, .uninstall:
+            return BottomHint(text: "后台服务暂未连接，可稍候或尝试重新连接", tone: .muted)
+        }
     }
 
     func controlsState(installed: Bool) -> DaemonControlsState {
@@ -944,7 +1100,11 @@ struct DaemonLifecycleSession {
         )
     }
 
-    func disconnectedIndicatorsState(cachedLocalSIP: SIPDebugStatus?, installed: Bool) -> DaemonDisconnectedIndicatorsState {
+    func disconnectedIndicatorsState(
+        cachedLocalSIP: SIPDebugStatus?,
+        installed: Bool,
+        registrationStatus: LegacyDaemonRegistrationStatus = .unknown
+    ) -> DaemonDisconnectedIndicatorsState {
         let sipText: String
         let sipTone: StatusTone
         let needsSIPProbe: Bool
@@ -961,6 +1121,8 @@ struct DaemonLifecycleSession {
                     statusText = "正在维护后台服务，请稍候…"
                 } else if pendingDaemonVerify {
                     statusText = "正在连接并校验后台服务，请稍候…"
+                } else if registrationStatus == .requiresApproval {
+                    statusText = "后台服务等待系统批准，请在「系统设置 → 通用 → 登录项」中允许运行"
                 } else if installed && hasSeenReadyDaemon && lastSeenVersionRelation == .newer && !lastSeenHelperVersion.isEmpty {
                     let tmoNote = daemonHandshakeTimedOut ? "；上次安装校验超时" : ""
                     statusText = "后台服务已断开（上次识别为较新版 \(formattedLastSeenVersion)\(tmoNote)），若确认替换可点击「重装后台服务」"
@@ -968,11 +1130,11 @@ struct DaemonLifecycleSession {
                     let tmoNote = daemonHandshakeTimedOut ? "；上次安装校验超时" : ""
                     statusText = "后台服务已断开（上次识别为未知版本 \(formattedLastSeenVersion)\(tmoNote)），请核对后决定是否重装或卸载"
                 } else if daemonHandshakeTimedOut && installed {
-                    statusText = "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载"
+                    statusText = "后台服务已注册但未就绪，可先尝试重新连接，或在设置中重装/卸载"
                 } else if installed {
-                    statusText = "检测到旧版或未运行的后台服务，请点击「重装后台服务」"
+                    statusText = "后台服务已安装但未连接，可先点击「重新连接」或在设置中重装"
                 } else {
-                    statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
+                    statusText = "请点击「安装后台服务」（仅需输入一次密码，后续开机静默生效）"
                 }
             case .restricted:
                 sipText = "SIP 调试：未放行"
@@ -1011,6 +1173,9 @@ struct DaemonLifecycleSession {
         } else if pendingDaemonVerify {
             helperText = "后台服务：等待握手…"
             menuInfoTitle = "CN-WoW Patcher · 等待握手…"
+        } else if registrationStatus == .requiresApproval {
+            helperText = "后台服务：等待系统批准"
+            menuInfoTitle = "CN-WoW Patcher · 等待系统登录项批准"
         } else {
             helperText = "后台服务：未连接"
             menuInfoTitle = "CN-WoW Patcher · 未连接"
@@ -1029,6 +1194,29 @@ struct DaemonLifecycleSession {
 }
 
 enum DaemonManager {
+    /// M03: Query macOS ServiceManagement status for our existing legacy LaunchDaemon plist
+    /// to distinguish enabled, requiresApproval (Login Items), notRegistered, and notFound.
+    static func queryLegacyDaemonRegistrationStatus(plistPath: String = kLaunchDaemonPlist) -> LegacyDaemonRegistrationStatus {
+        #if canImport(ServiceManagement)
+        let url = URL(fileURLWithPath: plistPath)
+        switch SMAppService.statusForLegacyPlist(at: url) {
+        case .enabled:          return .enabled
+        case .requiresApproval: return .requiresApproval
+        case .notRegistered:    return .notRegistered
+        case .notFound:         return .notFound
+        @unknown default:       return .unknown
+        }
+        #else
+        return .unknown
+        #endif
+    }
+
+    static func openLoginItemsSettings() {
+        #if canImport(ServiceManagement)
+        SMAppService.openSystemSettingsLoginItems()
+        #endif
+    }
+
     static func shellSingleQuote(_ s: String) -> String {
         return "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }

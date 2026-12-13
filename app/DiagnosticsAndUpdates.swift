@@ -58,6 +58,7 @@ enum DiagnosticsBuilder {
         lastSeenHelperVersion: String = "",
         lastSeenHelperBuildState: HelperBuildState? = nil,
         lastSeenVersionRelation: DaemonVersionRelation? = nil,
+        registrationStatus: LegacyDaemonRegistrationStatus = .unknown,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -185,7 +186,7 @@ enum DiagnosticsBuilder {
             "Generated: \(ts)",
             "App Version: \(kAppVersion) (expected helper \(kExpectedHelperVer) build \(kExpectedHelperBuild))",
             "macOS: \(macOSVersion)",
-            "LaunchDaemon Installed: \(daemonInstalled ? "yes" : "no")",
+            "LaunchDaemon Installed: \(daemonInstalled ? "yes" : "no") | System Registration: \(registrationStatus.diagnosticLabel)",
             "External Volume WoW Precheck (standard paths): \(externalWoWDetected ? "detected" : "none")",
             "Connection: phase=\(phaseDesc) | negotiation=\(negDesc) | proto=\(state.negotiatedProto) | daemon_mode=\(state.daemonMode ? 1 : 0)",
             helperVerLine,
@@ -230,7 +231,7 @@ enum DiagnosticsBuilder {
         }
 
         let tail = recentLogs.suffix(40)
-        lines.append("Recent Logs (\(tail.count), sanitized):")
+        lines.append("Recent Logs (\(tail.count), sanitized; export_cap=40, gui_cap=200, daemon_cap=50):")
         if tail.isEmpty {
             lines.append("  (none)")
         } else {

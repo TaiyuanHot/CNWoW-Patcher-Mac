@@ -74,7 +74,7 @@ clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-f
 
 echo ""
 echo "=== [4/5] Swift unit tests (StatusFormatter, HelperClient, BattleNetLauncher, DaemonManager, DiagnosticsAndUpdates, ControlCenterView) ==="
-swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -framework Cocoa -framework SwiftUI \
+swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -framework Cocoa -framework SwiftUI -framework ServiceManagement \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \
     "$ROOT/app/BattleNetLauncher.swift" \
@@ -247,8 +247,8 @@ cat > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/Info.plist" << 'EOF'
 <plist version="1.0"><dict>
   <key>CFBundleExecutable</key><string>stub</string>
   <key>CFBundleIdentifier</key><string>com.cnwow.test.dmg</string>
-  <key>CFBundleShortVersionString</key><string>3.0.0-beta.2</string>
-  <key>CFBundleVersion</key><string>3011</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0-beta.3</string>
+  <key>CFBundleVersion</key><string>3012</string>
 </dict></plist>
 EOF
 printf '#!/bin/sh\nexit 0\n' > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"

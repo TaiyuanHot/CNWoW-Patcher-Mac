@@ -1156,13 +1156,14 @@ cache_load_status_t load_sidecar_at_ex(
     return st;
 }
 
-bool sync_and_persist_sidecar_at_ex(
+bool sync_and_persist_sidecar_merged_ex(
     const char *dir,
     const char *path,
     uid_t required_uid,
     cache_read_fn_t read_fn,
     cache_write_fn_t write_fn,
     const sidecar_offset_entry_t *opt_add,
+    uint32_t clear_mask,
     bool *out_accepted,
     bool *out_evicted
 ) {
@@ -1201,8 +1202,25 @@ bool sync_and_persist_sidecar_at_ex(
                                                rec_staged[i].bound_cvar_ptr_rva)) {
                 continue;
             }
-            /* R22: Never let an older disk entry clobber a newer value accepted in memory during EIO! */
-            if (has_dirty_in_mem_sidecar_locked(rec_staged[i].uuid)) continue;
+            /* R22: Never let an older disk entry clobber a newer value accepted in memory during EIO!
+             * R46: If a dirty in-memory entry shares the exact same binding, merge any missing non-zero fields from disk. */
+            if (has_dirty_in_mem_sidecar_locked(rec_staged[i].uuid)) {
+                for (int j = 0; j < g_sidecar_count; j++) {
+                    if (strcmp(g_sidecar_offsets[j].uuid, rec_staged[i].uuid) == 0 &&
+                        g_sidecar_offsets[j].schema_ver == SIDECAR_SCHEMA_VER &&
+                        g_sidecar_offsets[j].bound_uncensor_rva == rec_staged[i].bound_uncensor_rva &&
+                        g_sidecar_offsets[j].bound_cvar_ptr_rva == rec_staged[i].bound_cvar_ptr_rva) {
+                        if (g_sidecar_offsets[j].cxa_guard_rva == 0ULL && rec_staged[i].cxa_guard_rva != 0ULL) {
+                            g_sidecar_offsets[j].cxa_guard_rva = rec_staged[i].cxa_guard_rva;
+                        }
+                        if (g_sidecar_offsets[j].locale_db_rva == 0ULL && rec_staged[i].locale_db_rva != 0ULL) {
+                            g_sidecar_offsets[j].locale_db_rva = rec_staged[i].locale_db_rva;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
             sidecar_offset_entry_t clean_disk = rec_staged[i];
             clean_disk.dirty_in_mem = false;
             (void)add_sidecar_offset_locked(&clean_disk, NULL);
@@ -1216,6 +1234,21 @@ bool sync_and_persist_sidecar_at_ex(
             accepted = false;
         } else {
             sidecar_offset_entry_t to_store = *opt_add;
+            /* R46: After final recovery & exact main-binding check, preserve existing non-zero fields
+             * for the EXACT same (uuid, bound_uncensor_rva, bound_cvar_ptr_rva) unless explicitly cleared.
+             * Changed bindings NEVER inherit stale fields. */
+            sidecar_offset_entry_t existing;
+            if (lookup_sidecar_for_main_locked(opt_add->uuid,
+                                               opt_add->bound_uncensor_rva,
+                                               opt_add->bound_cvar_ptr_rva,
+                                               &existing) == SIDECAR_MATCH_VALID) {
+                if (to_store.cxa_guard_rva == 0ULL && !(clear_mask & SIDECAR_CLEAR_CXA_GUARD)) {
+                    to_store.cxa_guard_rva = existing.cxa_guard_rva;
+                }
+                if (to_store.locale_db_rva == 0ULL && !(clear_mask & SIDECAR_CLEAR_LOCALE_DB)) {
+                    to_store.locale_db_rva = existing.locale_db_rva;
+                }
+            }
             to_store.dirty_in_mem = disk_still_degraded;
             accepted = add_sidecar_offset_locked(&to_store, &evicted);
         }
@@ -1243,6 +1276,20 @@ bool sync_and_persist_sidecar_at_ex(
     if (out_accepted) *out_accepted = accepted;
     if (out_evicted) *out_evicted = evicted;
     return wrote;
+}
+
+bool sync_and_persist_sidecar_at_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    const sidecar_offset_entry_t *opt_add,
+    bool *out_accepted,
+    bool *out_evicted
+) {
+    return sync_and_persist_sidecar_merged_ex(
+        dir, path, required_uid, read_fn, write_fn, opt_add, SIDECAR_CLEAR_NONE, out_accepted, out_evicted);
 }
 
 bool persist_sidecar_at_ex(

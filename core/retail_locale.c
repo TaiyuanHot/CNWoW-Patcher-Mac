@@ -107,7 +107,10 @@ static bool verify_retail_desc_with_reader(
     uint8_t b0[64 * 8], b1[64 * 8], b2[64 * 8];
     if (stats) stats->vm_read_calls++;
     if (!read_fn(read_ctx, ptr0, b0, (size_t)cap0 * 8u)) {
-        if (stats) stats->vm_read_failures++;
+        if (stats) {
+            stats->vm_read_failures++;
+            stats->dependent_read_failures++;
+        }
         return false;
     }
     if (stats) stats->bytes_read += cap0 * 8ULL;
@@ -130,7 +133,10 @@ static bool verify_retail_desc_with_reader(
 
     if (stats) stats->vm_read_calls++;
     if (!read_fn(read_ctx, ptr1, b1, (size_t)cap1 * 8u)) {
-        if (stats) stats->vm_read_failures++;
+        if (stats) {
+            stats->vm_read_failures++;
+            stats->dependent_read_failures++;
+        }
         return false;
     }
     if (stats) stats->bytes_read += cap1 * 8ULL;
@@ -140,7 +146,10 @@ static bool verify_retail_desc_with_reader(
 
     if (stats) stats->vm_read_calls++;
     if (!read_fn(read_ctx, ptr2, b2, (size_t)cap2 * 8u)) {
-        if (stats) stats->vm_read_failures++;
+        if (stats) {
+            stats->vm_read_failures++;
+            stats->dependent_read_failures++;
+        }
         return false;
     }
     if (stats) stats->bytes_read += cap2 * 8ULL;
@@ -237,7 +246,12 @@ void cnwow_retail_bfs_walk_with_reader(
         }
         if (!read_ok) {
             if (cur.depth == 0) out->capture_gap = true;
+            else out->child_read_failures++;
             continue;
+        }
+        if (rlen < node_read_bytes) {
+            if (cur.depth == 0) out->root_short_read = true;
+            else out->child_short_reads++;
         }
         out->nodes_visited++;
         out->bytes_read += (uint64_t)rlen;
@@ -388,9 +402,20 @@ int cnwow_patch_retail_locale_direct_ex(
     out->capture_gap = bfs.capture_gap;
     out->truncated = (bfs.capacity_overflow || bfs.node_budget_truncated);
     out->conflict = bfs.same_addr_conflict;
+    out->root_short_read = bfs.root_short_read;
+    out->dependent_read_failed = (bfs.dependent_read_failures > 0);
+    out->child_read_failures = bfs.child_read_failures;
+    out->child_short_reads = bfs.child_short_reads;
     out->matched = bfs.count;
+    out->hit_count = (bfs.count <= CNWOW_RETAIL_BFS_MAX_HITS) ? bfs.count : CNWOW_RETAIL_BFS_MAX_HITS;
+    for (int i = 0; i < out->hit_count; i++) {
+        out->hits[i].val_addr = bfs.items[i].val_addr;
+        out->hits[i].desc_addr = bfs.items[i].desc_addr;
+        out->hits[i].cur_val = bfs.items[i].cur_val;
+    }
 
-    /* Fail-closed on root capture gap or same-address content conflict: zero writes */
+    /* Fail-closed on root capture gap or same-address content conflict: zero writes.
+     * Note: truncation blocks final confirmation in result_verifier (separate layer from write gating). */
     if (!bfs.capture_gap && !bfs.same_addr_conflict) {
         uint32_t want = (uint32_t)target_expansion;
         for (int i = 0; i < bfs.count; i++) {

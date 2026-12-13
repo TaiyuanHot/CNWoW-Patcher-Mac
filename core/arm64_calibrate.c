@@ -387,7 +387,7 @@ static uint64_t resolve_locale_db_from_text_buf(
     return (cand_cnt >= 1) ? chosen_rva : 0ULL;
 }
 
-static int scan_text_refs_with_reader(
+static int scan_text_refs_with_reader_ex(
     cnwow_vm_read_fn_t read_fn,
     void *read_ctx,
     uint64_t base,
@@ -401,7 +401,10 @@ static int scan_text_refs_with_reader(
     uint64_t *out_locale_db_rva,
     uint64_t *out_read_us,
     uint64_t *out_scan_us,
-    uint32_t *out_scan_threads
+    uint32_t *out_scan_threads,
+    cnwow_cal_spawn_fn_t spawn_fn,
+    cnwow_cal_join_fn_t join_fn,
+    void *spawn_ctx
 ) {
     if (out_ret_count) *out_ret_count = 0;
     if (out_truncated) *out_truncated = false;
@@ -477,8 +480,8 @@ static int scan_text_refs_with_reader(
         pool.loc_poff = (uint32_t)(opt_db2_meta_rva & 0xFFFULL);
         atomic_init(&pool.next_chunk, 0u);
 
-        int n_threads = (bin->text_sect_size >= CAL_PARALLEL_MIN_TEXT_BYTES) ? CAL_PARALLEL_MAX_THREADS : 1;
-        cal_text_scan_worker_t *workers = (cal_text_scan_worker_t *)calloc((size_t)n_threads, sizeof(*workers));
+        int n_slots = (bin->text_sect_size >= CAL_PARALLEL_MIN_TEXT_BYTES) ? CAL_PARALLEL_MAX_THREADS : 1;
+        cal_text_scan_worker_t *workers = (cal_text_scan_worker_t *)calloc((size_t)n_slots, sizeof(*workers));
         if (!workers) {
             free(full_buf);
             if (out_failed_pages) *out_failed_pages = failed_pages + 1u;
@@ -486,30 +489,46 @@ static int scan_text_refs_with_reader(
         }
 
         uint64_t t_scan0 = cal_monotonic_us();
-        if (n_threads == 1) {
+        bool started[CAL_PARALLEL_MAX_THREADS];
+        memset(started, 0, sizeof(started));
+        uint32_t actual_threads = 1u;
+        if (n_slots == 1) {
             workers[0].pool = &pool;
+            started[0] = true;
             cal_text_scan_worker_fn(&workers[0]);
+            actual_threads = 1u;
         } else {
             pthread_t th[CAL_PARALLEL_MAX_THREADS];
-            bool started[CAL_PARALLEL_MAX_THREADS];
             int spawned = 0;
-            for (int t = 0; t < n_threads; t++) {
+            for (int t = 0; t < n_slots; t++) {
                 workers[t].pool = &pool;
-                started[t] = (pthread_create(&th[t], NULL, cal_text_scan_worker_fn, &workers[t]) == 0);
+                if (spawn_fn) {
+                    started[t] = spawn_fn(t, cal_text_scan_worker_fn, &workers[t], spawn_ctx);
+                } else {
+                    started[t] = (pthread_create(&th[t], NULL, cal_text_scan_worker_fn, &workers[t]) == 0);
+                }
                 if (started[t]) spawned++;
             }
             if (spawned == 0) {
-                n_threads = 1;
+                /* R49: All worker spawns failed -> caller thread fallback on slot 0 */
+                started[0] = true;
                 cal_text_scan_worker_fn(&workers[0]);
+                actual_threads = 1u;
             } else {
-                for (int t = 0; t < n_threads; t++) {
-                    if (started[t]) pthread_join(th[t], NULL);
+                for (int t = 0; t < n_slots; t++) {
+                    if (!started[t]) continue;
+                    if (spawn_fn) {
+                        if (join_fn) join_fn(t, spawn_ctx);
+                    } else {
+                        pthread_join(th[t], NULL);
+                    }
                 }
+                actual_threads = (uint32_t)spawned;
             }
         }
         uint64_t t_scan1 = cal_monotonic_us();
         if (out_scan_us) *out_scan_us = (t_scan1 >= t_scan0) ? (t_scan1 - t_scan0) : 0ULL;
-        if (out_scan_threads) *out_scan_threads = (uint32_t)n_threads;
+        if (out_scan_threads) *out_scan_threads = actual_threads;
 
         uint32_t ret_cnt = 0;
         int found = 0;
@@ -518,7 +537,9 @@ static int scan_text_refs_with_reader(
         int loc_cnt = 0;
         bool loc_trunc = false;
 
-        for (int t = 0; t < n_threads; t++) {
+        /* R49: Always aggregate across ALL n_slots so non-contiguous started slots are never dropped. */
+        for (int t = 0; t < n_slots; t++) {
+            if (!started[t]) continue;
             ret_cnt += workers[t].ret_cnt;
             if (workers[t].ov_trunc) ov_trunc = true;
             for (int r = 0; r < workers[t].ov_cnt; r++) {
@@ -645,6 +666,53 @@ static int scan_text_refs_with_reader(
     if (out_ret_count) *out_ret_count = ret_cnt;
     if (out_failed_pages) *out_failed_pages = failed_pages;
     return found;
+}
+
+static int scan_text_refs_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    uint64_t opt_db2_meta_rva,
+    cnwow_str_ref_t *out_refs,
+    int max_refs,
+    uint32_t *out_ret_count,
+    bool *out_truncated,
+    uint32_t *out_failed_pages,
+    uint64_t *out_locale_db_rva,
+    uint64_t *out_read_us,
+    uint64_t *out_scan_us,
+    uint32_t *out_scan_threads
+) {
+    return scan_text_refs_with_reader_ex(
+        read_fn, read_ctx, base, bin, opt_db2_meta_rva,
+        out_refs, max_refs, out_ret_count, out_truncated, out_failed_pages,
+        out_locale_db_rva, out_read_us, out_scan_us, out_scan_threads,
+        NULL, NULL, NULL
+    );
+}
+
+int cnwow_calibrate_find_refs_with_spawner(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    cnwow_str_ref_t *out_refs,
+    int max_refs,
+    uint32_t *out_ret_count,
+    bool *out_truncated,
+    uint32_t *out_failed_pages,
+    uint32_t *out_scan_threads,
+    cnwow_cal_spawn_fn_t spawn_fn,
+    cnwow_cal_join_fn_t join_fn,
+    void *spawn_ctx
+) {
+    return scan_text_refs_with_reader_ex(
+        read_fn, read_ctx, base, bin, 0ULL,
+        out_refs, max_refs, out_ret_count, out_truncated, out_failed_pages,
+        NULL, NULL, NULL, out_scan_threads,
+        spawn_fn, join_fn, spawn_ctx
+    );
 }
 
 int cnwow_find_override_archive_refs(

@@ -216,13 +216,17 @@ typedef struct {
     uint64_t retail_first_match_ms;
     uint64_t retail_confirm_at_ms;
     bool retail_patched;        /* true once g_LocaleDB runtime map matched & written cleanly */
-    bool retail_confirmed;      /* true ONLY once +1.5s stability check confirms all entries == target */
+    bool retail_confirmed;      /* true ONLY once +1.5s stability check confirms exact expected set == target */
     bool retail_unverified;     /* true if stability cap reached without clean confirmation */
-    bool retail_write_failed;   /* true if mach_vm_write failed or content conflict occurred */
+    bool retail_write_failed;   /* true if mach_vm_write actually failed */
+    bool retail_conflict;       /* R47: true if pre-write content/descriptor conflict occurred (0 writes) */
+    bool retail_baseline_incomplete; /* R44: true if first patch pass was truncated/incomplete */
     bool retail_done;           /* true after final confirmation or terminal failure */
     bool retail_gave_up;
     rv_coverage_state_t retail_coverage;
     rv_stability_state_t retail_stability;
+    rv_hit_set_t retail_expected_set; /* R44: per-session baseline hit identities */
+    uint64_t retail_set_gen;          /* R44: baseline generation counter */
 } tracked_proc_t;
 
 typedef struct {
@@ -315,6 +319,7 @@ typedef enum {
     RETAIL_EVT_CONFIRM_DONE,
     RETAIL_EVT_CONFIRM_UNVERIFIED,
     RETAIL_EVT_WRITE_FAILED,
+    RETAIL_EVT_CONFLICT,
 } retail_evt_t;
 
 typedef struct {
@@ -498,6 +503,21 @@ cache_load_status_t load_sidecar_at_ex(
     uid_t required_uid,
     cache_read_fn_t read_fn
 );
+#define SIDECAR_CLEAR_NONE      0u
+#define SIDECAR_CLEAR_CXA_GUARD (1u << 0)
+#define SIDECAR_CLEAR_LOCALE_DB (1u << 1)
+
+bool sync_and_persist_sidecar_merged_ex(
+    const char *dir,
+    const char *path,
+    uid_t required_uid,
+    cache_read_fn_t read_fn,
+    cache_write_fn_t write_fn,
+    const sidecar_offset_entry_t *opt_add,
+    uint32_t clear_mask,
+    bool *out_accepted,
+    bool *out_evicted
+);
 bool sync_and_persist_sidecar_at_ex(
     const char *dir,
     const char *path,
@@ -582,6 +602,7 @@ void retail_format_give_up_log(
     pid_t pid,
     bool anchor_failed,
     bool write_failed,
+    bool conflict,
     char *buf,
     size_t cap
 );

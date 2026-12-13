@@ -34,7 +34,7 @@ func testReadyAndUpgradeDetection() {
     check(SemVer.parse("3.0.0")! < SemVer.parse("3.1.0")!, "3.0.0 < 3.1.0")
     check(SemVer.parse("bad-ver") == nil && SemVer.parse("") == nil, "invalid SemVer returns nil")
 
-    for newerVer in ["3.0.0-beta.3", "3.0.0-rc.1", "3.0.0", "3.1.0"] {
+    for newerVer in ["3.0.0-beta.4", "3.0.0-rc.1", "3.0.0", "3.1.0"] {
         var stNewer = HelperState()
         _ = HelperClient.parseProtocolLine("READY\tpid=1234\tsip=1\tdaemon=1\tver=\(newerVer)\tenabled=1", into: &stNewer)
         check(stNewer.daemonVersionRelation == .newer && stNewer.isDaemonNewer && !stNewer.isDaemonOutdated,
@@ -3271,7 +3271,7 @@ func testHelperClientSecurityAndEofFraming() {
                   "Case 7p-closed timeout completed full disconnected rendering without exclusivity trap")
             check(hostA.logs.contains(where: { $0.contains("5 秒内未返回握手") }),
                   "Case 7p-closed warning logged")
-            check(hostA.lblStatus.stringValue == "后台服务已注册但未就绪，请点击「重装后台服务」或从菜单栏卸载" &&
+            check(hostA.lblStatus.stringValue == "后台服务已注册但未就绪，可先尝试重新连接，或在设置中重装/卸载" &&
                   hostA.lblHelper.stringValue == "后台服务：未连接" &&
                   hostA.menuInfoItem.title == "CN-WoW Patcher · 未连接",
                   "Case 7p-closed status clearly shows daemon not ready (got status=\(hostA.lblStatus.stringValue), helper=\(hostA.lblHelper.stringValue))")
@@ -4448,18 +4448,19 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1) vs current beta.2 (3.0.0-beta.2 / build 3011)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3012)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
               SemVer.parse("3.0.0-alpha.1.1")! < SemVer.parse("3.0.0-alpha.2")! &&
               SemVer.parse("3.0.0-alpha.2")! < SemVer.parse("3.0.0-beta.1")! &&
               SemVer.parse("3.0.0-beta.1")! < SemVer.parse("3.0.0-beta.2")! &&
-              SemVer.parse("3.0.0-beta.2")! < SemVer.parse("3.0.0-rc.1")! &&
+              SemVer.parse("3.0.0-beta.2")! < SemVer.parse("3.0.0-beta.3")! &&
+              SemVer.parse("3.0.0-beta.3")! < SemVer.parse("3.0.0-rc.1")! &&
               SemVer.parse("3.0.0-rc.1")! < SemVer.parse("3.0.0")!,
               "R27 SemVer multi-token prerelease precedence")
 
-        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1"] {
+        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2"] {
             var stOldAlpha = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(oldPreVer)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
             check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
@@ -5776,6 +5777,223 @@ func testR38V2R41R42AndUnifiedGates() {
     print("  [OK] R38(v2 coalescing+priorPing+late-tmo) + R41(incompatible read-only+uninstall guard) + R42(wseq=0 bnet) + R43(bottomHint) + R33-busy + empty-ver diag + zero-bounce toggle passed")
 }
 
+func testR44R47R50AndMacNativeM01ToM06() {
+    let utc = TimeZone(secondsFromGMT: 0)!
+    let t0 = Date(timeIntervalSince1970: 1_700_600_000)
+
+    // 1. R44 & R47 UI/Formatter distinction: conflict (rpatch=7) vs write-fail (rpatch=3) vs incomplete (rpatch=5 + partial/undecided)
+    do {
+        let instConflict = HelperInstanceState(
+            id: 1, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+            persisted: true, firstEffect: "verified", retailPatch: 7, retailCoverage: "conflict",
+            retailStability: "invalidated", launchEpoch: 1700600000, confirmEpoch: 1700600010
+        )
+        let instWriteFail = HelperInstanceState(
+            id: 2, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+            persisted: true, firstEffect: "verified", retailPatch: 3, retailCoverage: "conflict",
+            retailStability: "invalidated", launchEpoch: 1700600000, confirmEpoch: 1700600010
+        )
+        let instIncomplete = HelperInstanceState(
+            id: 3, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+            persisted: true, firstEffect: "verified", retailPatch: 5, retailCoverage: "partial",
+            retailStability: "pending", launchEpoch: 1700600000, confirmEpoch: 1700600010
+        )
+
+        var stBase = HelperState()
+        stBase.phase = .ready; stBase.daemonMode = true; stBase.helperVersion = kExpectedHelperVer; stBase.helperBuild = kExpectedHelperBuild
+        stBase.sipOK = true; stBase.enabled = true; stBase.gameRunning = true; stBase.hasRetail = true; stBase.procCount = 1
+        stBase.negotiationState = .v2Ready; stBase.hasInstanceSnapshots = true; stBase.hasCompletedInitialScan = true
+
+        var stConf = stBase; stConf.instances = [instConflict]; stConf.instanceOrdinals = [1: 1]
+        let dConf = StatusFormatter.format(stConf, timeZone: utc)
+        let cConf = PatcherViewModel.buildInstanceCards(from: stConf, timeZone: utc)
+        let lConf = StatusFormatter.formatInstanceLine(instConflict, index: 1, timeZone: utc)
+        check(dConf.tone == .orange && dConf.text.contains("结果冲突") && !dConf.text.contains("写入失败"),
+              "R47 conflict (rpatch=7) MUST NOT say 写入失败: \(dConf.text)")
+        check(cConf.count == 1 && cConf[0].extraBadge == "载入界面结果冲突，未能确认" && cConf[0].extraTone == .orange &&
+              cConf[0].detail.contains("反和谐核对于"),
+              "R47 card separates conflict & scopes confirm time to anti-censorship: \(cConf[0])")
+        check(lConf.contains("反和谐确认于") && lConf.contains("结果冲突"),
+              "R47 instance line scopes timestamp clearly: \(lConf)")
+
+        var stWF = stBase; stWF.instances = [instWriteFail]; stWF.instanceOrdinals = [2: 1]
+        let dWF = StatusFormatter.format(stWF, timeZone: utc)
+        let cWF = PatcherViewModel.buildInstanceCards(from: stWF, timeZone: utc)
+        check(dWF.text.contains("写入失败") && cWF[0].extraBadge == "12.0 写入失败" && cWF[0].extraTone == .red,
+              "R47 actual write_failed (rpatch=3) retains write failure label: \(dWF.text)")
+
+        var stInc = stBase; stInc.instances = [instIncomplete]; stInc.instanceOrdinals = [3: 1]
+        let dInc = StatusFormatter.format(stInc, timeZone: utc)
+        let cInc = PatcherViewModel.buildInstanceCards(from: stInc, timeZone: utc)
+        check(dInc.tone == .orange && dInc.text.contains("复核不完整") && cInc[0].extraBadge == "载入界面复核不完整，暂时无法确认",
+              "R44 incomplete coverage (rpatch=5, rcov=partial) surfaces honest incomplete wording: \(dInc.text)")
+
+        // Legacy v1 neutral unknown rpatch code != 0
+        var stLeg = HelperState()
+        stLeg.phase = .ready; stLeg.daemonMode = true; stLeg.sipOK = true; stLeg.enabled = true
+        stLeg.gameRunning = true; stLeg.hasRetail = true; stLeg.uncensorState = "active"; stLeg.retailState = "active"
+        stLeg.negotiationState = .v1Settled; stLeg.hasReceivedLegacyState = true
+        stLeg.retailPatchState = 7
+        let dLeg7 = StatusFormatter.format(stLeg, timeZone: utc)
+        check(dLeg7.tone == .orange && dLeg7.text.contains("结果冲突") && !dLeg7.text.contains("写入失败"),
+              "R47 legacy summary rpatch=7 shows conflict: \(dLeg7.text)")
+        stLeg.retailPatchState = 99
+        let dLeg99 = StatusFormatter.format(stLeg, timeZone: utc)
+        check(dLeg99.tone == .orange && dLeg99.text.contains("未能确认") && !dLeg99.text.contains("扫描中"),
+              "R47 legacy unknown rpatch falls back to neutral failure: \(dLeg99.text)")
+    }
+
+    // 2. Offline bottom hint matrix (8 states) + M03 requiresApproval + R33 no-plist online edge
+    do {
+        var dm = DaemonLifecycleSession()
+        for bnet in [false, true] {
+            // Uninstalled + SIP allowed -> install hint
+            let ctlInst = dm.controlsState(installed: false)
+            let hInst = dm.disconnectedHint(controls: ctlInst, cachedLocalSIP: .allowed, registrationStatus: .notFound, bnetRunning: bnet)
+            check(hInst.text.contains("完成后台服务安装后"), "offline uninstalled hint: \(hInst.text)")
+
+            // Installed + disconnected -> reconnect/reinstall hint (NOT "安装后台服务后…")
+            let ctlReinst = dm.controlsState(installed: true)
+            let hReinst = dm.disconnectedHint(controls: ctlReinst, cachedLocalSIP: .allowed, registrationStatus: .notRegistered, bnetRunning: bnet)
+            check(hReinst.text.contains("重新连接") && !hReinst.text.contains("安装后台服务后"),
+                  "offline installed-disconnected hint: \(hReinst.text)")
+
+            // Installed + requiresApproval -> Login Items approval guidance
+            let hAppr = dm.disconnectedHint(controls: ctlReinst, cachedLocalSIP: .allowed, registrationStatus: .requiresApproval, bnetRunning: bnet)
+            let indAppr = dm.disconnectedIndicatorsState(cachedLocalSIP: .allowed, installed: true, registrationStatus: .requiresApproval)
+            check(hAppr.text.contains("登录项") && indAppr.statusText.contains("登录项") && indAppr.helperText.contains("等待系统批准"),
+                  "M03 requiresApproval guides to Login Items: \(hAppr.text) / \(indAppr.statusText)")
+
+            // SIP restricted -> recovery mode guidance
+            let hSip = dm.disconnectedHint(controls: ctlInst, cachedLocalSIP: .restricted, registrationStatus: .notFound, bnetRunning: bnet)
+            check(hSip.text.contains("恢复模式") && hSip.tone == .orange, "offline SIP restricted hint: \(hSip.text)")
+        }
+
+        // Busy install/verify -> waiting hint
+        check(dm.beginInstall(openBattleNetOnReady: false), "beginInstall for busy hint")
+        let ctlBusy = dm.controlsState(installed: true)
+        let hBusy = dm.disconnectedHint(controls: ctlBusy, cachedLocalSIP: .allowed, registrationStatus: .enabled, bnetRunning: true)
+        check(hBusy.text.contains("请稍候") && !hBusy.text.contains("安装后台服务后"),
+              "offline busy hint: \(hBusy.text)")
+
+        // R33 edge: online exact daemon with NO plist on disk (installed=false) -> uninstall hidden, copy MUST NOT suggest /卸载!
+        var dmNoPlist = DaemonLifecycleSession()
+        var stOnline = HelperState()
+        stOnline.phase = .ready; stOnline.daemonMode = true; stOnline.helperVersion = kExpectedHelperVer; stOnline.helperBuild = kExpectedHelperBuild
+        stOnline.sipOK = true; stOnline.negotiationState = .v2Ready; stOnline.hasInstanceSnapshots = true; stOnline.hasCompletedInitialScan = false
+        _ = dmNoPlist.applyReadyState(stOnline)
+        let ctlNoPlist = dmNoPlist.controlsState(installed: false)
+        let txtNoPlist = dmNoPlist.initialScanPendingStatusText(controls: ctlNoPlist)
+        check(ctlNoPlist.menuUninstallHidden && !txtNoPlist.contains("卸载"),
+              "R33 no-plist online initial-scan copy omits unavailable uninstall: \(txtNoPlist)")
+
+        // Last-known snapshot retention across disconnect (Scene 05) + cleared on uninstall
+        var dmSnap = DaemonLifecycleSession()
+        var stLive = stOnline; stLive.hasCompletedInitialScan = true; stLive.gameRunning = true; stLive.lastValidSnapshotAt = t0
+        stLive.instances = [
+            HelperInstanceState(id: 1, flavor: "forever", state: "active", needRestart: false, restartReason: "none", persisted: true, firstEffect: "verified", retailPatch: nil, retailCoverage: "na", retailStability: "na", launchEpoch: 1700600000, confirmEpoch: 1700600005)
+        ]
+        stLive.instanceOrdinals = [1: 1]
+        _ = dmSnap.applyReadyState(stLive)
+        dmSnap.handleDisconnect()
+        check(dmSnap.lastKnownConnectedState != nil && dmSnap.canExecuteManualReconnect(installed: true),
+              "M01/M03 disconnect retains lastKnownConnectedState & unlocks zero-password reconnect")
+        let histCards = PatcherViewModel.buildHistoricalCards(from: dmSnap.lastKnownConnectedState!, timeZone: utc)
+        check(histCards.count == 1 && histCards[0].stateBadge == "上次已验证" && histCards[0].isStale && histCards[0].stateTone == .gray,
+              "M01/M05 historical card renders neutral 上次已验证: \(histCards)")
+        check(dmSnap.beginUninstall(), "beginUninstall")
+        _ = dmSnap.applyUninstallCompletion(ok: true, stderr: "")
+        check(dmSnap.lastKnownConnectedState == nil && !dmSnap.canExecuteManualReconnect(installed: false),
+              "clean uninstall clears lastKnownConnectedState & disables reconnect")
+    }
+
+    // 3. M02 Decoupled Dock & Launch-Window Policy (all 4 combinations)
+    do {
+        check(AppLaunchWindowPolicy.shouldShowMainWindowOnLaunch(hideDockIcon: false, launchMinimized: false) == true, "M02 Dock+Open")
+        check(AppLaunchWindowPolicy.shouldShowMainWindowOnLaunch(hideDockIcon: false, launchMinimized: true) == false, "M02 Dock+Min")
+        check(AppLaunchWindowPolicy.shouldShowMainWindowOnLaunch(hideDockIcon: true, launchMinimized: false) == true, "M02 NoDock+Open (independent!)")
+        check(AppLaunchWindowPolicy.shouldShowMainWindowOnLaunch(hideDockIcon: true, launchMinimized: true) == false, "M02 NoDock+Min")
+    }
+
+    // 4. M05 WindowGeometry visibleFrame clamping & LogEntry stable IDs across 205-entry rotation
+    do {
+        let vis = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        // Starting 8pt above bottom edge (height 437 -> top=445), growing to 680 MUST clamp inside [0, 900] (no -235 offscreen!)
+        let cur = NSRect(x: 100, y: 8, width: 444, height: 437)
+        let clamped = WindowGeometry.clampedFrame(
+            currentFrame: cur,
+            targetContentSize: NSSize(width: 444, height: 680),
+            frameForContent: { $0 },
+            visibleFrame: vis
+        )
+        check(clamped.minY >= vis.minY && clamped.maxY <= vis.maxY && clamped.minX >= vis.minX && clamped.maxX <= vis.maxX,
+              "M05 WindowGeometry clamps tall growth strictly within visibleFrame: \(clamped)")
+
+        // Multi-monitor unplug: off-screen origin (2000, 1200) clamps back into primary visibleFrame
+        let offscreen = NSRect(x: 2000, y: 1200, width: 444, height: 400)
+        let recovered = WindowGeometry.clampedFrame(
+            currentFrame: offscreen,
+            targetContentSize: NSSize(width: 444, height: 400),
+            frameForContent: { $0 },
+            visibleFrame: vis
+        )
+        check(recovered.minX >= vis.minX && recovered.maxX <= vis.maxX &&
+              recovered.minY >= vis.minY && recovered.maxY <= vis.maxY,
+              "M05 WindowGeometry pulls disconnected-monitor window back into visibleFrame: \(recovered)")
+
+        // Stable monotonic LogEntry IDs across 205 inserts (200-cap)
+        var ring: [LogEntry] = []
+        var nextID: UInt64 = 0
+        var lastIDChanges = 0
+        var prevLast: UInt64 = 0
+        for i in 1...205 {
+            nextID += 1
+            ring.append(LogEntry(id: nextID, text: "line \(i)"))
+            if ring.count > 200 { ring.removeFirst(ring.count - 200) }
+            if let lid = ring.last?.id, lid != prevLast {
+                lastIDChanges += 1
+                prevLast = lid
+            }
+        }
+        check(ring.count == 200 && ring.first?.id == 6 && ring.last?.id == 205 && lastIDChanges == 205,
+              "M05 LogEntry stable monotonic IDs fire change on all 205 inserts (including 201..205 rotation)")
+    }
+
+    // 5. M06 ReconnectBackoff schedule & instant reset
+    do {
+        var rb = ReconnectBackoff()
+        check(rb.shouldAttempt(monoNow: 0), "M06 initial attempt immediate")
+        rb.recordFailure(monoNow: 10) // +2 -> 12
+        check(!rb.shouldAttempt(monoNow: 11.9) && rb.shouldAttempt(monoNow: 12.0) && rb.currentDelaySeconds == 2, "M06 step 1 = 2s")
+        rb.recordFailure(monoNow: 12) // +4 -> 16
+        check(!rb.shouldAttempt(monoNow: 15.9) && rb.shouldAttempt(monoNow: 16.0) && rb.currentDelaySeconds == 4, "M06 step 2 = 4s")
+        rb.recordFailure(monoNow: 16) // +8 -> 24
+        rb.recordFailure(monoNow: 24) // +15 -> 39
+        rb.recordFailure(monoNow: 39) // +30 -> 69
+        check(!rb.shouldAttempt(monoNow: 68.9) && rb.shouldAttempt(monoNow: 69.0) && rb.currentDelaySeconds == 30, "M06 cap = 30s")
+        rb.reset()
+        check(rb.shouldAttempt(monoNow: 40) && rb.consecutiveFailures == 0, "M06 reset restores immediate attempt")
+    }
+
+    // 6. R50 & SettingsWindowView/LogWindowView Aqua + Dark Aqua rendering smoke test
+    do {
+        _ = NSApplication.shared
+        let vm = PatcherViewModel()
+        let settingsHost = NSHostingView(rootView: SettingsWindowView(model: vm))
+        settingsHost.frame = NSRect(x: 0, y: 0, width: 448, height: 420)
+        settingsHost.layoutSubtreeIfNeeded()
+        check(settingsHost.fittingSize.height > 200, "SettingsWindowView renders cleanly: \(settingsHost.fittingSize)")
+
+        vm.logEntries = [LogEntry(id: 1, text: "[系统] 测试日志")]
+        let logHost = NSHostingView(rootView: LogWindowView(model: vm))
+        logHost.frame = NSRect(x: 0, y: 0, width: 640, height: 380)
+        logHost.layoutSubtreeIfNeeded()
+        check(logHost.fittingSize.width >= 600, "LogWindowView renders cleanly: \(logHost.fittingSize)")
+    }
+
+    print("  [OK] R44/R47/R50 + M01-M06 (conflict vs write-fail, offline hints, Login Items status, decoupled launch policy, visibleFrame clamp, LogEntry 205-wrap, ReconnectBackoff) passed")
+}
+
 @main
 struct SwiftTestRunner {
     static func main() {
@@ -5790,6 +6008,7 @@ struct SwiftTestRunner {
         testR32ToR36AndDesignHardenings()
         testR38ToR40AndR33R36Polish()
         testR38V2R41R42AndUnifiedGates()
+        testR44R47R50AndMacNativeM01ToM06()
         testBattleNetLauncher()
         testDaemonScriptsSyntaxAndLockInvariant()
         testTransactionalUpgradeAndRollback()

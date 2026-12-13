@@ -165,6 +165,59 @@ retail_plan_t retail_plan_next(
     return (now_ms >= p->retail_confirm_at_ms) ? RETAIL_PLAN_CONFIRM : RETAIL_PLAN_WAIT;
 }
 
+static void build_hit_set_from_direct(
+    const cnwow_retail_direct_t *res,
+    uint64_t generation,
+    bool normalize_target_val,
+    uint32_t target_val,
+    rv_hit_set_t *out
+) {
+    rv_hit_set_init(out, generation);
+    if (!res) {
+        out->capture_gap = true;
+        return;
+    }
+    out->capture_gap = (res->capture_gap || res->root_short_read || res->dependent_read_failed);
+    out->node_budget_truncated = res->truncated;
+    out->same_addr_conflict = res->conflict;
+
+    int n = res->hit_count;
+    if (n < 0) n = 0;
+    if (n > RV_MAX_HITS) {
+        n = RV_MAX_HITS;
+        out->capacity_overflow = true;
+    }
+    /* R44 fail-closed: matched > 0 without matching hit identities cannot prove set equality */
+    if (res->matched > 0 && res->hit_count != res->matched) {
+        out->capture_gap = true;
+    }
+    for (int i = 0; i < n; i++) {
+        if (res->hits[i].val_addr == 0ULL) {
+            out->capture_gap = true;
+            continue;
+        }
+        uint32_t v = normalize_target_val ? target_val : res->hits[i].cur_val;
+        rv_hit_set_add(out, res->hits[i].val_addr, res->hits[i].desc_addr, v);
+    }
+}
+
+static bool hit_sets_have_desc_mismatch(const rv_hit_set_t *expected, const rv_hit_set_t *cand) {
+    if (!expected || !cand) return false;
+    for (int i = 0; i < expected->count; i++) {
+        for (int j = 0; j < cand->count; j++) {
+            if (cand->items[j].val_addr == expected->items[i].val_addr) {
+                if (expected->items[i].desc_addr != 0ULL &&
+                    cand->items[j].desc_addr != 0ULL &&
+                    expected->items[i].desc_addr != cand->items[j].desc_addr) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 retail_evt_t retail_apply_direct_result(
     tracked_proc_t *p,
     retail_plan_t plan,
@@ -175,14 +228,30 @@ retail_evt_t retail_apply_direct_result(
     if (out_broadcast) *out_broadcast = false;
     if (!p || !res) return RETAIL_EVT_NONE;
 
+    /* R44: Revoked session must never advance or confirm */
+    if (p->session_revoked) {
+        rv_contract_input_t ci;
+        rv_contract_output_t co;
+        memset(&ci, 0, sizeof(ci));
+        ci.session_valid = false;
+        ci.prior_confirmed = p->retail_confirmed;
+        rv_evaluate_contract(&ci, &co);
+        p->retail_confirmed = false;
+        p->retail_coverage = co.coverage;
+        p->retail_stability = co.stability;
+        p->retail_done = true;
+        return RETAIL_EVT_NONE;
+    }
+
     uint64_t since_first = (p->retail_first_match_ms > 0 && done_ms >= p->retail_first_match_ms)
                                ? (done_ms - p->retail_first_match_ms)
                                : 0ULL;
 
-    /* Hard fail-closed on write error or R13 same-address content conflict */
-    if (res->write_failed > 0 || res->conflict) {
+    /* R47: Separate actual mach_vm_write failure from pre-write content conflict (0 writes attempted) */
+    if (res->write_failed > 0) {
         bool was_wf = p->retail_write_failed;
         p->retail_write_failed = true;
+        p->retail_conflict = res->conflict;
         p->retail_confirmed = false;
         p->retail_coverage = RV_COV_CONFLICT;
         p->retail_stability = RV_STAB_INVALIDATED;
@@ -197,28 +266,130 @@ retail_evt_t retail_apply_direct_result(
         return RETAIL_EVT_NONE;
     }
 
+    if (res->conflict) {
+        bool was_cf = p->retail_conflict;
+        p->retail_conflict = true;
+        p->retail_write_failed = false;
+        p->retail_confirmed = false;
+        p->retail_coverage = RV_COV_CONFLICT;
+        p->retail_stability = RV_STAB_INVALIDATED;
+        if (plan == RETAIL_PLAN_CONFIRM ||
+            (p->retail_patched && since_first >= RETAIL_STABILITY_LIMIT_MS)) {
+            p->retail_done = true;
+        }
+        if (!was_cf || plan == RETAIL_PLAN_CONFIRM) {
+            if (out_broadcast) *out_broadcast = true;
+            return RETAIL_EVT_CONFLICT;
+        }
+        return RETAIL_EVT_NONE;
+    }
+
     if (plan == RETAIL_PLAN_CONFIRM) {
-        bool incomplete = (res->capture_gap || res->truncated);
-        bool clean_stable = (!incomplete && res->matched > 0 &&
-                             res->patched == 0 && res->already_target == res->matched);
-        if (clean_stable) {
+        rv_hit_set_t cand;
+        build_hit_set_from_direct(res, p->retail_set_gen, false, (uint32_t)RETAIL_TARGET_EXP, &cand);
+
+        rv_diff_result_t diff;
+        rv_compare_sets(&p->retail_expected_set, &cand, &diff);
+
+        bool sample_complete = (!res->capture_gap && !res->truncated &&
+                                !res->root_short_read && !res->dependent_read_failed &&
+                                !cand.capture_gap && !cand.capacity_overflow &&
+                                !cand.node_budget_truncated && !cand.same_addr_conflict);
+        bool any_walk_read_gap = (!sample_complete ||
+                                  res->child_read_failures > 0ULL ||
+                                  res->child_short_reads > 0ULL);
+        bool desc_conflict = hit_sets_have_desc_mismatch(&p->retail_expected_set, &cand);
+        bool value_mutated = (res->patched > 0) || (diff.content_mismatch > 0 && !desc_conflict);
+
+        /* Descriptor identity conflict on the same val_addr across rounds -> fail closed as conflict */
+        if (desc_conflict || cand.same_addr_conflict || diff.verdict == RV_DIFF_GEN_CONFLICT) {
+            p->retail_conflict = true;
             p->retail_write_failed = false;
+            p->retail_confirmed = false;
+            p->retail_coverage = RV_COV_CONFLICT;
+            p->retail_stability = RV_STAB_INVALIDATED;
+            p->retail_done = true;
+            if (out_broadcast) *out_broadcast = true;
+            return RETAIL_EVT_CONFLICT;
+        }
+
+        bool has_baseline = (p->retail_expected_set.count > 0 && p->retail_set_gen > 0ULL);
+        bool exact_clean = (has_baseline && !p->retail_baseline_incomplete &&
+                            sample_complete &&
+                            diff.verdict == RV_DIFF_EXACT_MATCH &&
+                            res->matched > 0 &&
+                            res->patched == 0 &&
+                            res->already_target == res->matched &&
+                            !value_mutated);
+
+        /* Detect legitimate re-baseline scenarios (never confirm on the transition round itself):
+         *  (a) Superset addition (all expected members still present + new verified member(s)),
+         *  (b) Clean full-turnover generation replacement (zero read failures anywhere & count >= expected),
+         *  (c) Baseline was originally captured under truncation/incomplete walk and is now clean. */
+        bool can_rebaseline_superset = (sample_complete && has_baseline &&
+                                        diff.ref_only == 0 && diff.cand_only > 0 &&
+                                        cand.count > 0);
+        bool can_rebaseline_turnover = (!any_walk_read_gap && has_baseline &&
+                                        diff.ref_only > 0 && diff.cand_only > 0 &&
+                                        cand.count >= p->retail_expected_set.count);
+        bool can_rebaseline_promote  = (sample_complete && has_baseline &&
+                                        p->retail_baseline_incomplete &&
+                                        diff.verdict == RV_DIFF_EXACT_MATCH &&
+                                        res->patched == 0 &&
+                                        res->already_target == res->matched);
+
+        rv_contract_input_t ci;
+        rv_contract_output_t co;
+        memset(&ci, 0, sizeof(ci));
+        ci.session_valid = true;
+        ci.any_conflict = false;
+        ci.prior_confirmed = p->retail_confirmed;
+        ci.sample_complete = exact_clean
+            ? true
+            : (diff.ref_only > 0 ? !any_walk_read_gap : sample_complete);
+        ci.expected_set_closed = has_baseline && !p->retail_baseline_incomplete;
+        ci.cand_equals_expected = exact_clean;
+        ci.partial_subset_seen = (diff.intersection > 0);
+        ci.recheck_clean_same_gen = exact_clean;
+        ci.content_or_gen_changed = (value_mutated || can_rebaseline_superset || can_rebaseline_turnover);
+        ci.phase_ended_or_retriggerable = exact_clean;
+
+        rv_evaluate_contract(&ci, &co);
+
+        if (co.allow_stop_waiting && exact_clean) {
+            p->retail_write_failed = false;
+            p->retail_conflict = false;
             p->retail_unverified = false;
             p->retail_confirmed = true;
             p->retail_done = true;
-            p->retail_coverage = RV_COV_COMPLETE;
-            p->retail_stability = RV_STAB_CONFIRMED;
+            p->retail_coverage = co.coverage;
+            p->retail_stability = co.stability;
             if (out_broadcast) *out_broadcast = true;
             return RETAIL_EVT_CONFIRM_DONE;
         }
 
         p->retail_confirmed = false;
-        p->retail_coverage = incomplete ? RV_COV_UNDECIDED : (res->matched > 0 ? RV_COV_COMPLETE : RV_COV_UNKNOWN);
-        p->retail_stability = (res->patched > 0) ? RV_STAB_INVALIDATED : RV_STAB_PENDING;
+        p->retail_coverage = co.coverage;
+        p->retail_stability = co.stability;
+
+        if (can_rebaseline_superset || can_rebaseline_turnover || can_rebaseline_promote) {
+            p->retail_set_gen++;
+            build_hit_set_from_direct(res, p->retail_set_gen, true, (uint32_t)RETAIL_TARGET_EXP, &p->retail_expected_set);
+            p->retail_baseline_incomplete = false;
+            if (can_rebaseline_promote) {
+                p->retail_coverage = RV_COV_COMPLETE;
+                p->retail_stability = RV_STAB_PENDING;
+            }
+        }
+
         if (since_first < RETAIL_STABILITY_LIMIT_MS) {
             p->retail_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
-            return (res->patched > 0) ? RETAIL_EVT_CONFIRM_REARMED : RETAIL_EVT_NONE;
+            if (res->patched > 0 || can_rebaseline_superset || can_rebaseline_turnover) {
+                return RETAIL_EVT_CONFIRM_REARMED;
+            }
+            return RETAIL_EVT_NONE;
         }
+
         p->retail_unverified = true;
         p->retail_done = true;
         if (out_broadcast) *out_broadcast = true;
@@ -228,12 +399,18 @@ retail_evt_t retail_apply_direct_result(
     /* RETAIL_PLAN_PATCH */
     if (res->matched > 0 && !res->capture_gap) {
         bool was_patched = p->retail_patched;
+        bool incomplete_first = (res->truncated || res->root_short_read ||
+                                 res->dependent_read_failed || res->hit_count != res->matched);
         p->retail_patched = true;
         p->retail_write_failed = false;
+        p->retail_conflict = false;
         p->retail_confirmed = false;
         if (p->retail_first_match_ms == 0) p->retail_first_match_ms = done_ms;
         p->retail_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
-        p->retail_coverage = res->truncated ? RV_COV_UNDECIDED : RV_COV_COMPLETE;
+        p->retail_set_gen++;
+        build_hit_set_from_direct(res, p->retail_set_gen, true, (uint32_t)RETAIL_TARGET_EXP, &p->retail_expected_set);
+        p->retail_baseline_incomplete = incomplete_first || p->retail_expected_set.capture_gap;
+        p->retail_coverage = p->retail_baseline_incomplete ? RV_COV_UNDECIDED : RV_COV_COMPLETE;
         p->retail_stability = RV_STAB_PENDING;
         if (!was_patched) {
             if (out_broadcast) *out_broadcast = true;

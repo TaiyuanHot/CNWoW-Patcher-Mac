@@ -908,6 +908,7 @@ void retail_format_give_up_log(
     pid_t pid,
     bool anchor_failed,
     bool write_failed,
+    bool conflict,
     char *buf,
     size_t cap
 ) {
@@ -919,6 +920,10 @@ void retail_format_give_up_log(
     } else if (write_failed) {
         snprintf(buf, cap,
                  "正式服载入界面 (PID %d): g_LocaleDB 运行时表写入失败且未能恢复，已停止监听",
+                 pid);
+    } else if (conflict) {
+        snprintf(buf, cap,
+                 "正式服载入界面 (PID %d): g_LocaleDB 运行时表检测到结果冲突（未尝试写入），已停止监听",
                  pid);
     } else {
         snprintf(buf, cap,
@@ -943,40 +948,43 @@ void *retail_thread(void *arg) {
         pid_t gave_up_pids[MAX_PROCS];
         bool gave_up_anchor_failed[MAX_PROCS];
         bool gave_up_write_failed[MAX_PROCS];
+        bool gave_up_conflict[MAX_PROCS];
         int ngave = 0;
 
         bool any_urgent = false;
         uint64_t now_ms = helper_monotonic_ms();
         uint64_t rseq = 0;
 
+        /* R45 (Option 1A): Global pause applies ONLY to newly launched windows (`paused_launch=true`),
+         * which `retail_proc_eligible_locked` already excludes. Already-running authorized sessions
+         * cleanly finish their ~1.5s g_LocaleDB patch/confirm without stalling or silently timing out. */
         pthread_mutex_lock(&g_lock);
         rseq = g_retail_wake_seq;
-        if (g_uncensor_enabled) {
-            for (int i = 0; i < g_proc_count; i++) {
-                if (!retail_proc_eligible_locked(&g_procs[i])) continue;
-                retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent);
-                if (plan == RETAIL_PLAN_GIVE_UP) {
-                    g_procs[i].retail_gave_up = true;
-                    g_procs[i].retail_done = true;
-                    gave_up_pids[ngave] = g_procs[i].pid;
-                    gave_up_anchor_failed[ngave] = g_procs[i].retail_anchor_failed;
-                    gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
-                    ngave++;
-                } else if (plan == RETAIL_PLAN_RESOLVE_ANCHOR ||
-                           plan == RETAIL_PLAN_PATCH ||
-                           plan == RETAIL_PLAN_CONFIRM) {
-                    if (plan != RETAIL_PLAN_RESOLVE_ANCHOR) {
-                        g_procs[i].last_retail_scan_ms = now_ms;
-                    }
-                    todo_pid[ntodo] = g_procs[i].pid;
-                    todo_start[ntodo] = g_procs[i].start_time_us;
-                    todo_inst_id[ntodo] = g_procs[i].instance_id;
-                    todo_session_gen[ntodo] = g_procs[i].session_gen;
-                    todo_bin[ntodo] = g_procs[i].retail_bin;
-                    todo_locale_rva[ntodo] = g_procs[i].retail_locale_db_rva;
-                    todo_plan[ntodo] = plan;
-                    ntodo++;
+        for (int i = 0; i < g_proc_count; i++) {
+            if (!retail_proc_eligible_locked(&g_procs[i])) continue;
+            retail_plan_t plan = retail_plan_next(&g_procs[i], now_ms, &any_urgent);
+            if (plan == RETAIL_PLAN_GIVE_UP) {
+                g_procs[i].retail_gave_up = true;
+                g_procs[i].retail_done = true;
+                gave_up_pids[ngave] = g_procs[i].pid;
+                gave_up_anchor_failed[ngave] = g_procs[i].retail_anchor_failed;
+                gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
+                gave_up_conflict[ngave] = g_procs[i].retail_conflict;
+                ngave++;
+            } else if (plan == RETAIL_PLAN_RESOLVE_ANCHOR ||
+                       plan == RETAIL_PLAN_PATCH ||
+                       plan == RETAIL_PLAN_CONFIRM) {
+                if (plan != RETAIL_PLAN_RESOLVE_ANCHOR) {
+                    g_procs[i].last_retail_scan_ms = now_ms;
                 }
+                todo_pid[ntodo] = g_procs[i].pid;
+                todo_start[ntodo] = g_procs[i].start_time_us;
+                todo_inst_id[ntodo] = g_procs[i].instance_id;
+                todo_session_gen[ntodo] = g_procs[i].session_gen;
+                todo_bin[ntodo] = g_procs[i].retail_bin;
+                todo_locale_rva[ntodo] = g_procs[i].retail_locale_db_rva;
+                todo_plan[ntodo] = plan;
+                ntodo++;
             }
         }
         pthread_mutex_unlock(&g_lock);
@@ -990,7 +998,7 @@ void *retail_thread(void *arg) {
             for (int i = 0; i < ngave; i++) {
                 char msg[256];
                 retail_format_give_up_log(gave_up_pids[i], gave_up_anchor_failed[i],
-                                          gave_up_write_failed[i], msg, sizeof(msg));
+                                          gave_up_write_failed[i], gave_up_conflict[i], msg, sizeof(msg));
                 emit_log("%s", msg);
             }
             broadcast_state();
@@ -1032,6 +1040,8 @@ void *retail_thread(void *arg) {
                 pthread_mutex_unlock(&g_lock);
 
                 if (still_valid && ok_anchor && resolved_rva != 0ULL) {
+                    bool sc_accepted = false;
+                    bool sc_wrote = false;
                     if (has_main) {
                         sidecar_offset_entry_t sc;
                         memset(&sc, 0, sizeof(sc));
@@ -1041,12 +1051,20 @@ void *retail_thread(void *arg) {
                         sc.bound_cvar_ptr_rva = main_c;
                         sc.cxa_guard_rva = prev_guard;
                         sc.locale_db_rva = resolved_rva;
-                        (void)sync_and_persist_sidecar_at_ex(
+                        sc_wrote = sync_and_persist_sidecar_at_ex(
                             CACHE_DIR, SIDECAR_FILE, default_cache_required_uid(),
-                            NULL, NULL, &sc, NULL, NULL);
+                            NULL, NULL, &sc, &sc_accepted, NULL);
                     }
-                    emit_log("正式服载入界面 (PID %d): 已自动补齐 g_LocaleDB 锚点 0x%llX (%.1f ms)",
-                             todo_pid[i], (unsigned long long)resolved_rva, (double)resolve_us / 1000.0);
+                    if (sc_wrote) {
+                        emit_log("正式服载入界面 (PID %d): 已自动补齐并保存 g_LocaleDB 锚点 0x%llX (%.1f ms)",
+                                 todo_pid[i], (unsigned long long)resolved_rva, (double)resolve_us / 1000.0);
+                    } else if (sc_accepted) {
+                        emit_log("正式服载入界面 (PID %d): 已自动补齐 g_LocaleDB 锚点 0x%llX (%.1f ms，仅本次内存生效，附表未落盘)",
+                                 todo_pid[i], (unsigned long long)resolved_rva, (double)resolve_us / 1000.0);
+                    } else {
+                        emit_log("正式服载入界面 (PID %d): 本次会话已解析 g_LocaleDB 锚点 0x%llX (%.1f ms，未写入附表缓存)",
+                                 todo_pid[i], (unsigned long long)resolved_rva, (double)resolve_us / 1000.0);
+                    }
                     any_urgent = true;
                 }
                 continue;
@@ -1087,8 +1105,12 @@ void *retail_thread(void *arg) {
             double ms = (double)res.elapsed_us / 1000.0;
             switch (evt) {
                 case RETAIL_EVT_WRITE_FAILED:
-                    emit_log("警告: 正式服载入界面 g_LocaleDB 写入异常 (PID %d, 失败=%d, 冲突=%d, %.2f ms)",
-                             todo_pid[i], res.write_failed, res.conflict ? 1 : 0, ms);
+                    emit_log("警告: 正式服载入界面 g_LocaleDB 写入失败 (PID %d, 失败=%d, %.2f ms)",
+                             todo_pid[i], res.write_failed, ms);
+                    break;
+                case RETAIL_EVT_CONFLICT:
+                    emit_log("警告: 正式服载入界面 g_LocaleDB 结果冲突，未尝试写入 (PID %d, %.2f ms)",
+                             todo_pid[i], ms);
                     break;
                 case RETAIL_EVT_PATCHED:
                     if (res.patched > 0) {
@@ -1101,16 +1123,22 @@ void *retail_thread(void *arg) {
                     }
                     break;
                 case RETAIL_EVT_CONFIRM_REARMED:
-                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核补修 %d 处 → %d.0 (%.2f ms，继续复核…)",
-                             todo_pid[i], res.patched, disp_ver, ms);
+                    if (res.patched > 0) {
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核补修 %d 处 → %d.0 (%.2f ms，继续复核…)",
+                                 todo_pid[i], res.patched, disp_ver, ms);
+                    } else {
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 成员集合换代/新增 (%d 处)，已重建基准并继续复核 (%.2f ms)",
+                                 todo_pid[i], res.matched, ms);
+                    }
                     break;
                 case RETAIL_EVT_CONFIRM_DONE:
                     emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核稳定 (%d 处 = %d.0, 读取 %.1f KB, %.2f ms)，已完成",
                              todo_pid[i], res.matched, disp_ver, kb, ms);
                     break;
                 case RETAIL_EVT_CONFIRM_UNVERIFIED:
-                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核超时未稳定 (匹配=%d, 缺口=%d, 截断=%d)，已停止监听",
-                             todo_pid[i], res.matched, res.capture_gap ? 1 : 0, res.truncated ? 1 : 0);
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核未完整确认 (匹配=%d, 缺口=%d, 截断=%d, 依赖读错=%d)，已停止监听",
+                             todo_pid[i], res.matched, res.capture_gap ? 1 : 0, res.truncated ? 1 : 0,
+                             res.dependent_read_failed ? 1 : 0);
                     break;
                 case RETAIL_EVT_NONE:
                 default:

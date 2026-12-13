@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-3.0.0-beta.2}"
-APP_BUILD="${APP_BUILD:-3011}"
+APP_VER="${APP_VER:-3.0.0-beta.3}"
+APP_BUILD="${APP_BUILD:-3012}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(
@@ -66,7 +66,7 @@ EOF
 
 echo "[2/5] Compiling CN-WoW Patcher GUI (arm64 Swift/AppKit+SwiftUI, min macOS ${MIN_MACOS})..."
 swiftc -O -swift-version 5 -target "arm64-apple-macosx${MIN_MACOS}" \
-    -framework Cocoa -framework SwiftUI \
+    -framework Cocoa -framework SwiftUI -framework ServiceManagement \
     "$BUILD/HelperDigest.swift" \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \

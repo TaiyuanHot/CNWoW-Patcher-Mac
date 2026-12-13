@@ -361,7 +361,8 @@ typedef struct {
     bool used_remap;            /* true = mach_vm_remap direct shared-RAM pin (~ns latency) */
     uint64_t base;
     uint64_t target_addr;
-    uint64_t writes_ok;
+    uint64_t writes_ok;         /* total successful physical writes = default_zero_writes + cvar_zero_writes */
+    uint64_t default_zero_writes; /* R48: physical writes to target_addr default byte (initial fault-in/pin + flips) */
     uint64_t writes_fail;
     uint8_t first_seen_val;
     uint8_t last_seen_val;
@@ -370,7 +371,7 @@ typedef struct {
     uint64_t late_intercepts;   /* how many times WoW flipped default byte or CVar* during post-startup guard */
     uint64_t cvar_init_ms;      /* ms when verified overrideArchive CVar* appeared */
     uint64_t elapsed_ms;
-    uint64_t cvar_vm_reads;     /* 2B: Mach VM read calls performed for CVar* polling/verification */
+    uint64_t cvar_vm_reads;     /* R48: exact 1:1 count of underlying cnwow_vm_read calls during CVar* polling/verification */
     uint64_t cvar_zero_writes;  /* 2B: actual 1->0 writes to [CVar* + 0x14] */
     uint64_t phase1_iters;      /* 2B: Phase 1 spin loop iterations */
     uint64_t phase1_cpu_us;     /* 2B: Phase 1 worker thread CPU time (CLOCK_THREAD_CPUTIME_ID delta, us) */
@@ -378,6 +379,34 @@ typedef struct {
     cnwow_id_fail_t identity_fail; /* structured running-image/instance identity failure reason */
     char error[256];
 } cnwow_pin_report_t;
+
+/* R48: Pure testable CVar* name verification with exact 1:1 VM-read accounting */
+bool cnwow_cvar_verify_override_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t cptr,
+    uint64_t *io_vm_reads
+);
+
+/* R49: Pure testable parallel text-scan spawner hooks (no <pthread.h> in public header) */
+typedef bool (*cnwow_cal_spawn_fn_t)(int slot, void *(*fn)(void *), void *arg, void *ctx);
+typedef void (*cnwow_cal_join_fn_t)(int slot, void *ctx);
+
+int cnwow_calibrate_find_refs_with_spawner(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t base,
+    const cnwow_binary_info_t *bin,
+    cnwow_str_ref_t *out_refs,
+    int max_refs,
+    uint32_t *out_ret_count,
+    bool *out_truncated,
+    uint32_t *out_failed_pages,
+    uint32_t *out_scan_threads,
+    cnwow_cal_spawn_fn_t spawn_fn,
+    cnwow_cal_join_fn_t join_fn,
+    void *spawn_ctx
+);
 
 typedef void (*cnwow_pin_phase1_cb_t)(const cnwow_pin_report_t *report, void *ctx);
 
@@ -441,6 +470,10 @@ typedef struct {
     bool node_budget_truncated; /* R13: BFS node budget exhausted */
     bool capture_gap;           /* R13: root unreadable or OOM/invalid budget */
     bool same_addr_conflict;    /* R13: duplicate val_addr with differing desc_addr or cur_val */
+    bool root_short_read;       /* R44: depth-0 root read had to shrink below node_read_bytes */
+    uint64_t child_read_failures;     /* R44: depth >= 1 child nodes completely unreadable */
+    uint64_t child_short_reads;       /* R44: depth >= 1 child nodes shortened below node_read_bytes */
+    uint64_t dependent_read_failures; /* R44: structurally valid 3x0x28 descriptor had bucket read fail */
     uint64_t nodes_visited;
     uint64_t bytes_read;
     uint64_t vm_read_calls;
@@ -449,13 +482,25 @@ typedef struct {
 } cnwow_retail_bfs_result_t;
 
 typedef struct {
+    uint64_t val_addr;
+    uint64_t desc_addr;
+    uint32_t cur_val;           /* value observed prior to write (or verified target value) */
+} cnwow_retail_hit_t;
+
+typedef struct {
     int matched;                /* verified key-6 ClientDisplayExpansion entries found under g_LocaleDB */
     int patched;                /* entries mutated from old != target -> target */
     int already_target;         /* entries already == target (clean confirmation) */
     int write_failed;           /* entries where mach_vm_write failed */
     bool capture_gap;           /* task/base/identity/root g_LocaleDB unreadable */
     bool truncated;             /* BFS budget or 64-hit cap hit */
-    bool conflict;              /* same val_addr seen with differing desc/val */
+    bool conflict;              /* same val_addr seen with differing desc/val (zero writes attempted) */
+    bool root_short_read;       /* R44: root node required shortened read */
+    bool dependent_read_failed; /* R44: structurally valid 3x0x28 descriptor failed dependent bucket read */
+    uint64_t child_read_failures; /* R44: depth >= 1 child node read failures */
+    uint64_t child_short_reads;   /* R44: depth >= 1 child node short reads */
+    cnwow_retail_hit_t hits[CNWOW_RETAIL_BFS_MAX_HITS]; /* R44: exact per-hit identities */
+    int hit_count;              /* R44: number of valid entries populated in hits[] */
     uint64_t nodes_visited;
     uint64_t bytes_read;
     uint64_t elapsed_us;

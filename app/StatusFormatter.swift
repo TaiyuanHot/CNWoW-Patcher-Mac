@@ -1,9 +1,9 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v3.0.0-beta.2"
-let kExpectedHelperVer    = "3.0.0-beta.2"
-let kExpectedHelperBuild  = 3011
+let kAppVersion           = "v3.0.0-beta.3"
+let kExpectedHelperVer    = "3.0.0-beta.3"
+let kExpectedHelperBuild  = 3012
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -14,6 +14,22 @@ let kPrivilegedHelperDir  = "/Library/PrivilegedHelperTools"
 let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.helper"
 let kMaintLockDir         = "/var/run/cnwow-patcher-maint.lock"
 let kHideDockKey          = "CNWoWHideDockIcon"
+let kLaunchMinimizedKey   = "CNWoWLaunchMinimized"
+let kAppearanceModeKey    = "CNWoWAppearanceMode"
+
+enum AppAppearanceMode: String, CaseIterable, Equatable {
+    case system = "system"
+    case light  = "light"
+    case dark   = "dark"
+
+    var displayTitle: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light:  return "浅色"
+        case .dark:   return "深色"
+        }
+    }
+}
 
 // MARK: - SemVer Parsing & Comparison (R16: prevents reverse-downgrade prompts against newer daemons)
 struct SemVer: Equatable, Comparable {
@@ -392,13 +408,17 @@ enum StatusFormatter {
         return fmt.string(from: Date(timeIntervalSince1970: TimeInterval(epochSeconds)))
     }
 
-    /// Evaluates Retail 12.0 patch status while enforcing R19 C09 & C25 consistency with coverage/stability flags.
+    /// Evaluates Retail 12.0 patch status while enforcing R19 C09 & C25, R44 incomplete coverage,
+    /// and R47 distinct pre-write conflict semantics.
     static func retailPatchDetailV2(
         _ code: Int?,
         coverage: String = "na",
         stability: String = "na"
     ) -> (label: String, isFinalConfirmed: Bool, isProblem: Bool, isUnknown: Bool) {
         guard let code = code else { return ("", true, false, false) }
+        if code == 7 {
+            return ("载入界面结果冲突，未能确认", false, true, false)
+        }
         if (code == 1 || code == 6) && (coverage == "conflict" || coverage == "undecided" || stability == "invalidated") {
             return ("12.0 复核异常", false, true, false)
         }
@@ -415,7 +435,11 @@ enum StatusFormatter {
         case 2: return ("12.0 未匹配", false, true, false)
         case 3: return ("12.0 写入失败", false, true, false)
         case 4: return ("12.0 部分生效", false, true, false)
-        case 5: return ("12.0 末轮未复核", false, true, false)
+        case 5:
+            if coverage == "partial" || coverage == "undecided" {
+                return ("载入界面复核不完整，暂时无法确认", false, true, false)
+            }
+            return ("12.0 末轮未复核", false, true, false)
         case 6: return ("12.0 复核中", false, false, false)
         default: return ("12.0 状态未知", false, true, true)
         }
@@ -496,7 +520,16 @@ enum StatusFormatter {
 
         if inst.confirmEpoch > 0 && (inst.state == "active" || inst.state == "locked") {
             let confirmStr = formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
-            return "\(prefix) · \(stateText) · 确认于 \(confirmStr)"
+            // R47: Scope confirmation timestamp clearly to anti-censorship when Retail loading screen has an unconfirmed/problem state.
+            let scopeRetailProblem: Bool
+            if inst.flavor == "retail", let rp = inst.retailPatch {
+                let rd = retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
+                scopeRetailProblem = !rd.isFinalConfirmed
+            } else {
+                scopeRetailProblem = false
+            }
+            let tsLabel = scopeRetailProblem ? "反和谐确认于 \(confirmStr)" : "确认于 \(confirmStr)"
+            return "\(prefix) · \(stateText) · \(tsLabel)"
         }
         return "\(prefix) · \(stateText)"
     }
@@ -597,7 +630,13 @@ enum StatusFormatter {
                     tone = st.capTruncated ? .orange : .green
                     tray = .ready
                 } else if only.retailPatch == 5 {
-                    text = "已生效 · 正式服反和谐 + 载入界面已写入（末轮复核未验证）\(truncSuffix)"
+                    let msg = (only.retailCoverage == "partial" || only.retailCoverage == "undecided")
+                        ? "已生效 · 正式服反和谐 + 载入界面复核不完整，暂时无法确认\(truncSuffix)"
+                        : "已生效 · 正式服反和谐 + 载入界面已写入（末轮复核未验证）\(truncSuffix)"
+                    text = msg
+                    tone = .orange; tray = .ready
+                } else if only.retailPatch == 7 {
+                    text = "已生效 · 正式服反和谐 + 载入界面结果冲突，未能确认\(truncSuffix)"
                     tone = .orange; tray = .ready
                 } else if only.retailPatch == 3 {
                     text = "已生效 · 正式服反和谐 + 载入界面写入失败\(truncSuffix)"
@@ -763,6 +802,9 @@ enum StatusFormatter {
         let retailSuffix: String
         let retailCompact: String
         switch st.retailPatchState {
+        case 0:
+            retailSuffix = "载入界面扫描中…"
+            retailCompact = "界面扫描中"
         case 1:
             retailSuffix = "载入界面 → 12.0"
             retailCompact = "12.0"
@@ -781,9 +823,12 @@ enum StatusFormatter {
         case 6:
             retailSuffix = "载入界面 → 12.0"
             retailCompact = "12.0"
+        case 7:
+            retailSuffix = "载入界面结果冲突，未能确认"
+            retailCompact = "界面结果冲突"
         default:
-            retailSuffix = "载入界面扫描中…"
-            retailCompact = "界面扫描中"
+            retailSuffix = "载入界面未能确认"
+            retailCompact = "界面未确认"
         }
 
         let fState = st.foreverState.isEmpty ? st.uncensorState : st.foreverState
@@ -814,7 +859,7 @@ enum StatusFormatter {
                 tray = .ready
             } else if (fState == "active" || fState == "non_cn") && (rState == "active" || rState == "non_cn") {
                 let retailDone = (rState != "active" || st.retailPatchState == 1 || st.retailPatchState == 6)
-                let retailProblem = (rState == "active" && (st.retailPatchState == 2 || st.retailPatchState == 4 || st.retailPatchState == 5))
+                let retailProblem = (rState == "active" && st.retailPatchState != 0 && st.retailPatchState != 1 && st.retailPatchState != 6)
                 tone = retailProblem ? .orange : .green
                 tray = retailDone ? .active : .ready
             } else {
@@ -856,7 +901,7 @@ enum StatusFormatter {
         case "active", "locked":
             let isVerified = (effState == "active")
             let retailComplete = !st.hasRetail || st.retailPatchState == 1 || st.retailPatchState == 6
-            let retailProblem = st.hasRetail && (st.retailPatchState == 2 || st.retailPatchState == 3 || st.retailPatchState == 4 || st.retailPatchState == 5)
+            let retailProblem = st.hasRetail && st.retailPatchState != 0 && st.retailPatchState != 1 && st.retailPatchState != 6
             let allVerified = isVerified && retailComplete
             let tone: StatusTone = (isVerified && !retailProblem) ? .green : .orange
             let tray: TrayMode = allVerified ? .active : .ready
