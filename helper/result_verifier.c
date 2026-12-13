@@ -384,6 +384,12 @@ retail_evt_t retail_apply_direct_result(
         p->retail_coverage = co.coverage;
         p->retail_stability = co.stability;
 
+        /* Timing contract for RETAIL_STABILITY_LIMIT_MS (15s):
+         *  - An already-scheduled final recheck that arrives exact_clean on an unrevoked session
+         *    confirms above (no additional retry needed).
+         *  - Otherwise, RETAIL_STABILITY_LIMIT_MS strictly bounds whether another retry/re-baseline
+         *    round may be scheduled: since_first < 15000 rearms; since_first >= 15000 terminates
+         *    honestly as RETAIL_EVT_CONFIRM_UNVERIFIED. */
         if (since_first < RETAIL_STABILITY_LIMIT_MS) {
             if (can_rebaseline_superset || can_rebaseline_turnover || can_rebaseline_promote) {
                 p->retail_set_gen++;

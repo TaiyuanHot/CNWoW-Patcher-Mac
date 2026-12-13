@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3019
+let kExpectedHelperBuild  = 3020
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -410,13 +410,18 @@ enum StatusFormatter {
         switch code {
         case 0: return ("12.0 扫描中", false, false, false)
         case 1:
-            // R19 C25: Final confirmation whitelist — partial coverage or pending stability MUST NOT emit final confirmed!
-            let covOK = (coverage == "complete" || coverage == "na")
-            let stabOK = (stability == "confirmed" || stability == "na")
-            if !covOK || !stabOK {
+            // R19 C25 + R58: Strict positive-evidence whitelist for Retail v2 code=1.
+            // Final confirmation requires BOTH coverage=="complete" AND stability=="confirmed".
+            // Partial/pending stay in-progress; any "na"/missing/unknown field surfaces insufficient evidence
+            // while keeping the primary anti-censorship status intact.
+            if coverage == "complete" && stability == "confirmed" {
+                return ("12.0 已确认", true, false, false)
+            }
+            if (coverage == "complete" || coverage == "partial") &&
+               (stability == "confirmed" || stability == "pending") {
                 return ("12.0 复核中", false, false, false)
             }
-            return ("12.0 已确认", true, false, false)
+            return ("载入界面证据不足", false, true, false)
         case 2: return ("12.0 未匹配", false, true, false)
         case 3: return ("12.0 写入失败", false, true, false)
         case 4: return ("12.0 部分生效", false, true, false)
@@ -773,7 +778,7 @@ enum StatusFormatter {
             break
         }
         if !st.gameRunning {
-            let text = st.enabled ? "等待游戏启动…" : "反和谐已暂停（新开游戏将保持原版）"
+            let text = st.enabled ? "等待游戏启动…" : "反和谐已暂停（此后后台新识别的窗口将保持原版）"
             let tone: StatusTone = st.enabled ? .gray : .orange
             let tray: TrayMode = st.enabled ? .ready : .paused
             return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: "CN-WoW Patcher · \(text)")
@@ -943,6 +948,14 @@ enum StatusFormatter {
     }
 
     static func bottomHint(_ st: HelperState) -> BottomHint {
+        if st.phase == .handshaking {
+            // R59: Synchronize bottom hint when entering handshake (e.g., returning after System Settings approval)
+            // so stale approval guidance never lingers while the approval shortcut is already hidden.
+            return BottomHint(
+                text: "正在等待后台服务响应，连接完成后将自动刷新",
+                tone: .muted
+            )
+        }
         if st.protocolIncompatible {
             return BottomHint(
                 text: "当前界面与后台协议主版本不兼容（只读），请升级至配套版本",

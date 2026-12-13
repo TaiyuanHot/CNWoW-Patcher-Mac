@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3019)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3020)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6096,6 +6096,159 @@ func testR44R47R50AndMacNativeM01ToM06() {
                 ]
                 let h = StatusFormatter.bottomHint(stOk)
                 check(h.text.contains("从战网正常进入游戏"), "R54/R47 bottomHint ok code \(code) keeps normal hint: \(h.text)")
+            }
+
+            // 10. R58: Retail v2 code=1 MUST require positive evidence on BOTH coverage=="complete" AND stability=="confirmed".
+            //     Any "na"/missing combination keeps anti-censorship green/preserved while flagging loading screen orange
+            //     as "载入界面证据不足"; Forever (rpatch=nil, rcov=na, rstab=na) and legacy v1 remain completely unaffected.
+            do {
+                let rdClean = StatusFormatter.retailPatchDetailV2(1, coverage: "complete", stability: "confirmed")
+                check(rdClean.label == "12.0 已确认" && rdClean.isFinalConfirmed && !rdClean.isProblem && !rdClean.isUnknown,
+                      "R58 complete/confirmed emits final green 12.0 已确认")
+
+                for (cov, stab) in [("na", "na"), ("na", "confirmed"), ("complete", "na"), ("partial", "na"), ("na", "pending")] {
+                    let rdBad = StatusFormatter.retailPatchDetailV2(1, coverage: cov, stability: stab)
+                    check(rdBad.label == "载入界面证据不足" && !rdBad.isFinalConfirmed && rdBad.isProblem && !rdBad.isUnknown,
+                          "R58 code=1 (\(cov)/\(stab)) MUST emit problem 载入界面证据不足, got \(rdBad)")
+
+                    var stInc = stReady
+                    stInc.bnetRunning = true; stInc.gameRunning = true; stInc.hasRetail = true; stInc.procCount = 1
+                    stInc.instances = [
+                        HelperInstanceState(id: 21, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+                                            persisted: true, firstEffect: "verified", retailPatch: 1,
+                                            retailCoverage: cov, retailStability: stab,
+                                            launchEpoch: 1700600000, confirmEpoch: 1700600010)
+                    ]
+                    let dispInc = StatusFormatter.format(stInc)
+                    check(dispInc.tone == .orange && dispInc.trayMode == .ready &&
+                          dispInc.text.contains("正式服反和谐") && dispInc.text.contains("载入界面证据不足") &&
+                          !dispInc.text.contains("已确认"),
+                          "R58 format (\(cov)/\(stab)) keeps anti-censorship + orange problem: \(dispInc.text)")
+                    let lineInc = StatusFormatter.formatInstanceLine(stInc.instances[0], index: 1, timeZone: TimeZone(secondsFromGMT: 0)!)
+                    check(lineInc.contains("载入界面证据不足") && lineInc.contains("反和谐确认于 "),
+                          "R58 line (\(cov)/\(stab)) scopes timestamp to anti-censorship: \(lineInc)")
+                    let cardsInc = PatcherViewModel.buildInstanceCards(from: stInc, timeZone: TimeZone(secondsFromGMT: 0)!)
+                    check(cardsInc.count == 1 && cardsInc[0].stateBadge == "反和谐已验证" && cardsInc[0].stateTone == .green &&
+                          cardsInc[0].extraBadge == "载入界面证据不足" && cardsInc[0].extraTone == .orange &&
+                          cardsInc[0].detail.contains("反和谐核对于 "),
+                          "R58 card (\(cov)/\(stab)) preserves green uncensor + orange extra badge")
+                    let hintInc = StatusFormatter.bottomHint(stInc)
+                    check(hintInc.tone == .orange && hintInc.text.contains("正式服载入界面尚未确认"),
+                          "R58 bottomHint (\(cov)/\(stab)) surfaces loading-screen warning")
+                }
+
+                // In-progress combinations remain "12.0 复核中" (not error, not confirmed)
+                for (cov, stab) in [("complete", "pending"), ("partial", "pending"), ("partial", "confirmed")] {
+                    let rdProg = StatusFormatter.retailPatchDetailV2(1, coverage: cov, stability: stab)
+                    check(rdProg.label == "12.0 复核中" && !rdProg.isFinalConfirmed && !rdProg.isProblem,
+                          "R58 code=1 (\(cov)/\(stab)) stays in-progress 12.0 复核中")
+                }
+
+                // Multi-window Retail (na/na) + Forever (active, rpatch=nil, na/na): Forever stays green, Retail flags orange
+                var stMixed = stReady
+                stMixed.bnetRunning = true; stMixed.gameRunning = true; stMixed.hasRetail = true; stMixed.hasForever = true; stMixed.procCount = 2
+                stMixed.instances = [
+                    HelperInstanceState(id: 31, flavor: "forever", state: "active", needRestart: false, restartReason: "none",
+                                        persisted: true, firstEffect: "verified", retailPatch: nil,
+                                        retailCoverage: "na", retailStability: "na",
+                                        launchEpoch: 1700600000, confirmEpoch: 1700600005),
+                    HelperInstanceState(id: 32, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+                                        persisted: true, firstEffect: "verified", retailPatch: 1,
+                                        retailCoverage: "na", retailStability: "na",
+                                        launchEpoch: 1700600010, confirmEpoch: 1700600015)
+                ]
+                let cardsMixed = PatcherViewModel.buildInstanceCards(from: stMixed, timeZone: TimeZone(secondsFromGMT: 0)!)
+                check(cardsMixed.count == 2 &&
+                      cardsMixed[0].flavor == "forever" && cardsMixed[0].stateTone == .green && cardsMixed[0].extraBadge == nil &&
+                      cardsMixed[1].flavor == "retail" && cardsMixed[1].stateTone == .green &&
+                      cardsMixed[1].extraBadge == "载入界面证据不足" && cardsMixed[1].extraTone == .orange,
+                      "R58 multi-window isolates Retail missing-evidence from healthy Forever")
+
+                // Standalone Forever (rpatch=nil, na/na) stays green .active
+                var stF = stReady
+                stF.gameRunning = true; stF.hasForever = true; stF.procCount = 1
+                stF.instances = [stMixed.instances[0]]
+                let dispF = StatusFormatter.format(stF)
+                check(dispF.tone == .green && dispF.trayMode == .active, "R58 Forever na/na stays green .active")
+
+                // Legacy v1 (no instance snapshots, retailPatchState == 1) keeps independent legacy summary
+                var stV1 = HelperState()
+                stV1.phase = .ready; stV1.negotiationState = .v1Settled; stV1.hasReceivedLegacyState = true
+                stV1.sipStatus = .allowed; stV1.enabled = true; stV1.gameRunning = true; stV1.hasRetail = true
+                stV1.uncensorState = "active"; stV1.retailState = "active"; stV1.retailPatchState = 1
+                let dispV1 = StatusFormatter.format(stV1)
+                check(dispV1.tone == .green && dispV1.text.contains("载入界面 → 12.0"),
+                      "R58 legacy v1 summary path remains untouched: \(dispV1.text)")
+            }
+
+            // 11. R59: Handshaking bottomHint sync on all 5 approval-return paths (no stale System Settings prompt)
+            do {
+                let sessR59 = DaemonLifecycleSession()
+                let ctlInst = sessR59.controlsState(installed: true)
+                // Path 1: unapproved return -> approval shortcut + approval hint
+                let hUnapproved = sessR59.disconnectedHint(controls: ctlInst, cachedLocalSIP: .allowed, registrationStatus: .requiresApproval, bnetRunning: false)
+                check(hUnapproved.text.contains("登录项") || hUnapproved.text.contains("系统设置"),
+                      "R59 path 1 unapproved shows approval hint: \(hUnapproved.text)")
+
+                // Path 2: approved return -> entering .handshaking updates hint immediately (no stale approval copy)
+                var stHandshake = HelperState()
+                stHandshake.phase = .handshaking
+                let hHandshake = StatusFormatter.bottomHint(stHandshake)
+                check(hHandshake.tone == .muted &&
+                      hHandshake.text == "正在等待后台服务响应，连接完成后将自动刷新" &&
+                      !hHandshake.text.contains("系统设置") && !hHandshake.text.contains("批准"),
+                      "R59 path 2 handshaking syncs bottomHint without stale approval copy: \(hHandshake.text)")
+
+                // Path 3: handshake timeout -> disconnected with .enabled offers reconnect/repair, NOT approval
+                let hTimeout = sessR59.disconnectedHint(controls: ctlInst, cachedLocalSIP: .allowed, registrationStatus: .enabled, bnetRunning: true)
+                check(!hTimeout.text.contains("批准") && !hTimeout.text.contains("登录项"),
+                      "R59 path 3 timeout disconnected (.enabled) clears approval hint: \(hTimeout.text)")
+
+                // Path 4: ready -> normal ready hint
+                var stRdy59 = stReady
+                stRdy59.bnetRunning = true
+                let hRdy59 = StatusFormatter.bottomHint(stRdy59)
+                check(hRdy59.text.contains("从战网正常进入游戏"), "R59 path 4 ready hint: \(hRdy59.text)")
+
+                // Path 5: toggleFeedback still takes precedence over handshaking hintText
+                let vm59 = PatcherViewModel()
+                vm59.isSocketOpen = true
+                vm59.registrationStatus = .enabled
+                vm59.hintText = hHandshake.text
+                vm59.hintTone = hHandshake.tone
+                vm59.toggleFeedback = "正在暂停反和谐，等待后台确认…"
+                check(!vm59.showsApprovalShortcut && (vm59.toggleFeedback ?? vm59.hintText).contains("正在暂停"),
+                      "R59 path 5 toggleFeedback wins over handshaking hintText while approval shortcut stays hidden")
+            }
+
+            // 12. R52: Unified pause timestamp wording across idle status, bottom hint, and paused instance card
+            do {
+                var stPausedIdle = stReady
+                stPausedIdle.enabled = false
+                stPausedIdle.gameRunning = false
+                stPausedIdle.instances = []
+                let dispPaused = StatusFormatter.format(stPausedIdle)
+                check(dispPaused.tone == .orange && dispPaused.trayMode == .paused &&
+                      dispPaused.text.contains("此后后台新识别的窗口") && !dispPaused.text.contains("新开游戏"),
+                      "R52 idle paused title uses unified recognition-time basis: \(dispPaused.text)")
+                let hintPaused = StatusFormatter.bottomHint(stPausedIdle)
+                check(hintPaused.text.contains("后台此后新识别的游戏窗口"),
+                      "R52 paused bottomHint uses unified recognition-time basis: \(hintPaused.text)")
+
+                var stPausedInst = stReady
+                stPausedInst.enabled = false
+                stPausedInst.gameRunning = true
+                stPausedInst.hasRetail = true
+                stPausedInst.procCount = 1
+                stPausedInst.instances = [
+                    HelperInstanceState(id: 41, flavor: "retail", state: "paused", needRestart: false, restartReason: "none",
+                                        persisted: false, firstEffect: "paused", retailPatch: nil,
+                                        retailCoverage: "na", retailStability: "na",
+                                        launchEpoch: 1700600000, confirmEpoch: 0)
+                ]
+                let pCards = PatcherViewModel.buildInstanceCards(from: stPausedInst, timeZone: TimeZone(secondsFromGMT: 0)!)
+                check(pCards.count == 1 && pCards[0].detail.contains("后台识别时") && !pCards[0].detail.contains("启动时"),
+                      "R52 paused instance card uses recognition-time basis: \(pCards[0].detail)")
             }
         }
 

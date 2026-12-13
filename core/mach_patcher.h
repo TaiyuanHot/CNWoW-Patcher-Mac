@@ -147,6 +147,19 @@ bool cnwow_get_main_base(mach_port_t task, uint64_t *out_base, char *method_buf,
 bool cnwow_vm_read(mach_port_t task, uint64_t addr, void *buf, size_t len);
 bool cnwow_vm_write_byte(mach_port_t task, uint64_t addr, uint8_t val, kern_return_t *out_kr);
 
+/* R57: Independent Mach VM page-boundary classification (strictly separates a kernel-proven
+ * unmapped/PROT_NONE page boundary from a transient read error on a mapped readable page). */
+typedef enum {
+    CNWOW_VM_BOUNDARY_UNKNOWN  = 0, /* query error or no independent proof -> fail closed */
+    CNWOW_VM_BOUNDARY_READABLE = 1, /* next page is mapped & readable -> short/transient read */
+    CNWOW_VM_BOUNDARY_UNMAPPED = 2, /* kernel VM map proves next page is unmapped hole or PROT_NONE */
+} cnwow_vm_boundary_t;
+
+typedef cnwow_vm_boundary_t (*cnwow_vm_boundary_fn_t)(void *ctx, uint64_t next_page_addr);
+
+/* Single-address Mach VM map query at next_page_addr (no heap walking; zero port leaks). */
+cnwow_vm_boundary_t cnwow_vm_query_page_boundary(mach_port_t task, uint64_t next_page_addr);
+
 /* Runtime decrypted __text scanner for ARM64 ADRP+ADD references to overrideArchive */
 int cnwow_find_override_archive_refs(
     mach_port_t task,
@@ -507,6 +520,17 @@ typedef struct {
     uint64_t bytes_read;
     uint64_t elapsed_us;
 } cnwow_retail_direct_t;
+
+void cnwow_retail_bfs_walk_with_boundary(
+    cnwow_vm_read_fn_t read_fn,
+    cnwow_vm_boundary_fn_t boundary_fn,
+    void *read_ctx,
+    uint64_t root_addr,
+    int max_depth,
+    int max_nodes,
+    size_t node_read_bytes,
+    cnwow_retail_bfs_result_t *out
+);
 
 void cnwow_retail_bfs_walk_with_reader(
     cnwow_vm_read_fn_t read_fn,

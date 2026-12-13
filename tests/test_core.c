@@ -270,6 +270,62 @@ static bool bfs_arena_read(void *ctx, uint64_t addr, void *buf, size_t len) {
     return true;
 }
 
+static cnwow_vm_boundary_t bfs_arena_boundary(void *ctx, uint64_t next_page_addr) {
+    const bfs_arena_t *a = (const bfs_arena_t *)ctx;
+    if (!a || !a->mem) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    if (next_page_addr < a->base_va || next_page_addr >= a->base_va + a->size) {
+        return CNWOW_VM_BOUNDARY_UNMAPPED;
+    }
+    return CNWOW_VM_BOUNDARY_READABLE;
+}
+
+typedef struct {
+    bfs_arena_t arena;
+    uint64_t fail_cross_va;              /* fail reads whose [addr, addr+len) touches >= fail_cross_va */
+    bool inject_transient_fail;
+    bool override_boundary;
+    cnwow_vm_boundary_t forced_boundary;
+} r57_mock_vm_t;
+
+static bool r57_mock_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const r57_mock_vm_t *m = (const r57_mock_vm_t *)ctx;
+    if (!m) return false;
+    if (m->inject_transient_fail && m->fail_cross_va != 0ULL &&
+        UINT64_MAX - addr >= len && addr + len > m->fail_cross_va && addr < m->fail_cross_va + 0x10000ULL) {
+        return false;
+    }
+    return bfs_arena_read((void *)&m->arena, addr, buf, len);
+}
+
+static cnwow_vm_boundary_t r57_mock_boundary(void *ctx, uint64_t next_page_addr) {
+    const r57_mock_vm_t *m = (const r57_mock_vm_t *)ctx;
+    if (!m) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    if (m->override_boundary) return m->forced_boundary;
+    return bfs_arena_boundary((void *)&m->arena, next_page_addr);
+}
+
+typedef struct {
+    mach_port_t task;
+    uint64_t fail_cross_va;
+    bool inject_transient_fail;
+} r57_live_vm_t;
+
+static bool r57_live_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const r57_live_vm_t *m = (const r57_live_vm_t *)ctx;
+    if (!m) return false;
+    if (m->inject_transient_fail && m->fail_cross_va != 0ULL &&
+        UINT64_MAX - addr >= len && addr + len > m->fail_cross_va && addr < m->fail_cross_va + 0x4000ULL) {
+        return false;
+    }
+    return cnwow_vm_read(m->task, addr, buf, len);
+}
+
+static cnwow_vm_boundary_t r57_live_boundary(void *ctx, uint64_t next_page_addr) {
+    const r57_live_vm_t *m = (const r57_live_vm_t *)ctx;
+    if (!m) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    return cnwow_vm_query_page_boundary(m->task, next_page_addr);
+}
+
 /* Simulated WoW __DATA globals for Phase 1 + Phase 2 live mach_vm_remap pin & CVar guard tests */
 typedef struct {
     uint8_t pad0[0x10];
@@ -3476,16 +3532,21 @@ int main(int argc, char **argv) {
             cnwow_retail_bfs_result_t r_root_short;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, short_root_va, 1, 64, 1024, &r_root_short);
 
-            /* 7g-5 (Page-Edge Clamp regression + R44-1A): Child placed 0x180 (384B) before unmapped arena end.
-             * Descriptor sits at +0x98..+0x108 (264B). Exact vm_page_size page_rem clamp reads all 0x180 bytes,
-             * proves next page is unmapped, and records child_page_end_clamps == 1 with child_short_reads == 0! */
+            /* 7g-5a (Page-Edge Clamp + R57 independent VM-boundary oracle): Child placed 0x180 (384B) before
+             * unmapped arena end. Descriptor sits at +0x98..+0x108 (264B). Exact vm_page_size clamp + independent
+             * UNMAPPED boundary proof records child_page_end_clamps == 1 with child_short_reads == 0. */
             memset(amem + SZ - 0x200ULL, 0, 0x200u);
             uint64_t edge_child_va = ar.base_va + SZ - 0x180ULL;
             setup_desc_array(amem + SZ - 0x180ULL + 0x98u, b1_va, b2_va, b3_va, 0);
             write_u64(amem + 0x1000 + 0x58, edge_child_va);
             write_u64(amem + 0x1000 + 0x60, 0ULL);
             cnwow_retail_bfs_result_t r_page_edge;
-            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_page_edge);
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &ar, root_va, 1, 64, 1024, &r_page_edge);
+
+            /* 7g-5b (R57 fail-closed without boundary oracle): Legacy boolean-only walk on the exact same
+             * edge_child_va MUST NOT assume unmapped page end -> child_short_reads == 1, clamp == 0! */
+            cnwow_retail_bfs_result_t r_page_edge_nobnd;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_page_edge_nobnd);
 
             /* 7g-6 (R44-1A genuine short-read counterexample): Child placed mid-page (0x2000, page_rem=8192)
              * where arena only exposes 512B -> MUST count child_short_reads == 1, NOT page_end_clamp! */
@@ -3493,7 +3554,7 @@ int main(int argc, char **argv) {
             write_u64(amem + 0x1000 + 0x60, 0ULL);
             bfs_arena_t ar_mid = { .base_va = ar.base_va, .mem = amem, .size = 0x2200u };
             cnwow_retail_bfs_result_t r_genuine_short;
-            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar_mid, root_va, 1, 64, 1024, &r_genuine_short);
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &ar_mid, root_va, 1, 64, 1024, &r_genuine_short);
 
             /* 7g-7 (macOS 4GB __PAGEZERO scalar regression): Real Retail g_LocaleDB contains IEEE-754
              * float 1.0f (0x000000003F800000) at +0x90/+0xb0/+0x108/... which MUST be ignored by the
@@ -3504,7 +3565,74 @@ int main(int argc, char **argv) {
             write_u64(amem + 0x1000 + 0xB0, 0x000000003F400000ULL);
             write_u64(amem + 0x1000 + 0x108, 0x00000000FFFFF000ULL);
             cnwow_retail_bfs_result_t r_pagezero;
-            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_pagezero);
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &ar, root_va, 1, 64, 1024, &r_pagezero);
+
+            /* 7g-R57 (Exact 4-case + UNKNOWN dual-member {A,B} boundary matrix across real page boundary):
+             * Child starts 0x240 before page boundary; member A sits in Page 0 (+0x98..+0x108, inside 512B),
+             * member B sits in Page 1 (+0x260..+0x2D0, inside 1024B). */
+            uint64_t r57_psz = (uint64_t)vm_page_size;
+            if (r57_psz == 0) r57_psz = 16384ULL;
+            size_t r57_sz = (size_t)(r57_psz * 3ULL);
+            uint8_t *r57_mem = (uint8_t *)calloc(1, r57_sz);
+            uint64_t r57_base = 0x600010000000ULL;
+            uint64_t r57_root = r57_base + 0x1000ULL;
+            uint64_t r57_b1a  = r57_base + 0x2000ULL;
+            uint64_t r57_b1b  = r57_base + 0x2100ULL;
+            uint64_t r57_b2   = r57_base + 0x2200ULL;
+            uint64_t r57_b3   = r57_base + 0x2300ULL;
+            uint64_t r57_next_page = r57_base + r57_psz * 2ULL;
+            uint64_t r57_child = r57_next_page - 0x240ULL;
+            int ok_r57 = 0;
+            if (r57_mem) {
+                setup_b1_table(r57_mem + 0x2000, 3, 11);
+                setup_b1_table(r57_mem + 0x2100, 2, 11);
+                setup_b2_table(r57_mem + 0x2200, true);
+                setup_b3_table(r57_mem + 0x2300);
+                write_u64(r57_mem + 0x1000 + 0x58, r57_child);
+                setup_desc_array(r57_mem + (r57_child - r57_base) + 0x98ULL, r57_b1a, r57_b2, r57_b3, 0);
+                setup_desc_array(r57_mem + (r57_next_page - r57_base) + 0x20ULL, r57_b1b, r57_b2, r57_b3, 0);
+
+                /* Case 0: Legal page boundary (only first 2 pages mapped -> only A exists, next page UNMAPPED) */
+                r57_mock_vm_t m0 = { .arena = { r57_base, r57_mem, (size_t)(r57_psz * 2ULL) },
+                                     .fail_cross_va = 0, .inject_transient_fail = false,
+                                     .override_boundary = false, .forced_boundary = CNWOW_VM_BOUNDARY_UNKNOWN };
+                cnwow_retail_bfs_result_t c0;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m0, r57_root, 1, 64, 1024, &c0);
+
+                /* Case 1: Explicit short read (readable=0x220 < page_rem=0x240 -> 512B halving sees A, short=1) */
+                r57_mock_vm_t m1 = { .arena = { r57_base, r57_mem, (size_t)(r57_psz * 2ULL - 0x20ULL) },
+                                     .fail_cross_va = 0, .inject_transient_fail = false,
+                                     .override_boundary = true, .forced_boundary = CNWOW_VM_BOUNDARY_READABLE };
+                cnwow_retail_bfs_result_t c1;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m1, r57_root, 1, 64, 1024, &c1);
+
+                /* Case 2a: Identical {A,B} payload, next page IS mapped & readable, transient read failure blocks 1024B */
+                r57_mock_vm_t m2a = { .arena = { r57_base, r57_mem, r57_sz },
+                                      .fail_cross_va = r57_next_page, .inject_transient_fail = true,
+                                      .override_boundary = false, .forced_boundary = CNWOW_VM_BOUNDARY_UNKNOWN };
+                cnwow_retail_bfs_result_t c2a;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m2a, r57_root, 1, 64, 1024, &c2a);
+
+                /* Case 2b: Same transient read failure + boundary query itself fails (UNKNOWN) -> still fail-closed! */
+                r57_mock_vm_t m2b = m2a;
+                m2b.override_boundary = true;
+                m2b.forced_boundary = CNWOW_VM_BOUNDARY_UNKNOWN;
+                cnwow_retail_bfs_result_t c2b;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m2b, r57_root, 1, 64, 1024, &c2b);
+
+                /* Case 3: Identical {A,B} payload, all readable -> sees both A and B, clamp=0, short=0 */
+                r57_mock_vm_t m3 = m2a;
+                m3.inject_transient_fail = false;
+                cnwow_retail_bfs_result_t c3;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m3, r57_root, 1, 64, 1024, &c3);
+
+                ok_r57 = (c0.count == 1 && c0.child_page_end_clamps == 1 && c0.child_short_reads == 0 && c0.child_read_failures == 0 &&
+                          c1.count == 1 && c1.child_page_end_clamps == 0 && c1.child_short_reads == 1 &&
+                          c2a.count == 1 && c2a.child_page_end_clamps == 0 && c2a.child_short_reads == 1 && c2a.child_read_failures == 0 &&
+                          c2b.count == 1 && c2b.child_page_end_clamps == 0 && c2b.child_short_reads == 1 && c2b.child_read_failures == 0 &&
+                          c3.count == 2 && c3.child_page_end_clamps == 0 && c3.child_short_reads == 0 && c3.child_read_failures == 0);
+                free(r57_mem);
+            }
 
             int ok7g = (r_both.count == 2 && r_both.child_read_failures == 0 && r_both.dependent_read_failures == 0 &&
                         r_child_fail.count == 1 && r_child_fail.child_read_failures == 1 && r_child_fail.dependent_read_failures == 0 &&
@@ -3512,10 +3640,12 @@ int main(int argc, char **argv) {
                         r_root_short.count == 1 && r_root_short.root_short_read &&
                         r_page_edge.count == 1 && r_page_edge.child_page_end_clamps == 1 && r_page_edge.child_short_reads == 0 &&
                         r_page_edge.items[0].desc_addr == edge_child_va + 0x98ULL &&
+                        r_page_edge_nobnd.count == 1 && r_page_edge_nobnd.child_page_end_clamps == 0 && r_page_edge_nobnd.child_short_reads == 1 &&
                         r_genuine_short.child_short_reads == 1 && r_genuine_short.child_page_end_clamps == 0 &&
                         r_pagezero.count == 1 && r_pagezero.child_read_failures == 0 &&
-                        r_pagezero.child_short_reads == 0 && r_pagezero.nodes_visited == 2ULL);
-            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d(clamp=%llu,short=%llu) mid_short=%llu pg0_cfail=%llu\n",
+                        r_pagezero.child_short_reads == 0 && r_pagezero.nodes_visited == 2ULL &&
+                        ok_r57 == 1);
+            printf("[Test 7g R44/R57 BFS]  ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d(clamp=%llu,short=%llu) nobnd_short=%llu mid_short=%llu pg0_cfail=%llu r57_5cases=%d\n",
                    ok7g, r_both.count,
                    (unsigned long long)r_child_fail.child_read_failures,
                    (unsigned long long)r_dep_fail.dependent_read_failures,
@@ -3523,14 +3653,16 @@ int main(int argc, char **argv) {
                    r_page_edge.count,
                    (unsigned long long)r_page_edge.child_page_end_clamps,
                    (unsigned long long)r_page_edge.child_short_reads,
+                   (unsigned long long)r_page_edge_nobnd.child_short_reads,
                    (unsigned long long)r_genuine_short.child_short_reads,
-                   (unsigned long long)r_pagezero.child_read_failures);
+                   (unsigned long long)r_pagezero.child_read_failures,
+                   ok_r57);
             if (!ok7g) fails++;
             free(amem);
         }
     }
 
-    /* ---- Test 7h (Dim 1 / R55): Real Kernel mmap + mprotect(PROT_NONE) 128-point 8B-step Guard-Page Sweep ---- */
+    /* ---- Test 7h (Dim 1 / R55 / R57): Real Kernel mmap + mprotect(PROT_NONE) + munmap Guard-Page & VM-Boundary Sweep ---- */
     {
         cnwow_binary_info_t self_bin7h;
         uint64_t self_base7h = 0;
@@ -3538,7 +3670,9 @@ int main(int argc, char **argv) {
         size_t psz = (size_t)getpagesize();
         uint8_t *pages = (uint8_t *)mmap(NULL, psz * 2, PROT_READ | PROT_WRITE,
                                          MAP_PRIVATE | MAP_ANON, -1, 0);
+        bool page1_mapped = (pages != MAP_FAILED);
         uint8_t *b1 = (uint8_t *)calloc(1, 256);
+        uint8_t *b1_b = (uint8_t *)calloc(1, 256);
         uint8_t *b2 = (uint8_t *)calloc(1, 256);
         uint8_t *b3 = (uint8_t *)calloc(1, 256);
         mach_port_t self_task_chk = MACH_PORT_NULL;
@@ -3546,14 +3680,14 @@ int main(int argc, char **argv) {
         if (kr_prereq == KERN_SUCCESS && self_task_chk != MACH_PORT_NULL) {
             mach_port_deallocate(mach_task_self(), self_task_chk);
         }
-        if (pages == MAP_FAILED || !b1 || !b2 || !b3 ||
+        if (pages == MAP_FAILED || !b1 || !b1_b || !b2 || !b3 ||
             mprotect(pages + psz, psz, PROT_NONE) != 0 ||
             !cnwow_inspect_binary_ex(argv[0], false, &self_bin7h, err7h, sizeof(err7h)) ||
             !cnwow_get_main_base(mach_task_self(), &self_base7h, m7h, sizeof(m7h))) {
             printf("  FAIL Test 7h setup (mmap/mprotect/binary/base)!\n");
             fails++;
         } else if (kr_prereq != KERN_SUCCESS) {
-            printf("  FAIL Test 7h prereq task_for_pid(self) unavailable (kr=%d): planned=128 attempted=0 visited=0 passed=0 failed=0 skipped=128\n",
+            printf("  FAIL Test 7h prereq task_for_pid(self) unavailable (kr=%d): retail_planned=128 cvar_planned=109 total_planned=237 attempted=0 visited=0 passed=0 failed=0 skipped=237\n",
                    (int)kr_prereq);
             fails++;
         } else {
@@ -3656,19 +3790,71 @@ int main(int argc, char **argv) {
                     }
                 }
             }
+
+            /* 3. R57 real-kernel live VM-map proof:
+             *    (a) Make page 1 PROT_READ|PROT_WRITE holding member B, inject transient read failure across
+             *        page 1 while querying real mach_vm_region_recurse -> MUST report READABLE & child_short_reads==1
+             *        (never misclassified as page-end clamp); once transient fault clears, sees both {A, B}.
+             *    (b) munmap(page 1) -> real unmapped hole returns UNMAPPED -> child_page_end_clamps==1, short==0. */
+            int ok_r57_live = 0;
+            mach_port_t live_t7h = MACH_PORT_NULL;
+            if (cnwow_attach_task(getpid(), &live_t7h) == KERN_SUCCESS && live_t7h != MACH_PORT_NULL) {
+                uint64_t page1_va = (uint64_t)(uintptr_t)(pages + psz);
+                cnwow_vm_boundary_t bnd_prot_none = cnwow_vm_query_page_boundary(live_t7h, page1_va);
+                if (mprotect(pages + psz, psz, PROT_READ | PROT_WRITE) == 0) {
+                    cnwow_vm_boundary_t bnd_rw = cnwow_vm_query_page_boundary(live_t7h, page1_va);
+                    uint8_t *child_ab = pages + psz - 0x180u;
+                    memset(child_ab, 0, 0x400u);
+                    memset(g_fake_locale_db, 0, sizeof(g_fake_locale_db));
+                    write_u64(g_fake_locale_db + 0x58, (uint64_t)(uintptr_t)child_ab);
+                    setup_b1_table(b1, 3, 11);
+                    setup_b1_table(b1_b, 2, 11);
+                    setup_desc_array(child_ab + 0x98u,
+                                     (uint64_t)(uintptr_t)b1, (uint64_t)(uintptr_t)b2, (uint64_t)(uintptr_t)b3, 0);
+                    setup_desc_array(pages + psz + 0x20u,
+                                     (uint64_t)(uintptr_t)b1_b, (uint64_t)(uintptr_t)b2, (uint64_t)(uintptr_t)b3, 0);
+
+                    r57_live_vm_t lvm = { .task = live_t7h, .fail_cross_va = page1_va, .inject_transient_fail = true };
+                    cnwow_retail_bfs_result_t lr_fault, lr_clean;
+                    cnwow_retail_bfs_walk_with_boundary(r57_live_read, r57_live_boundary, &lvm,
+                                                        (uint64_t)(uintptr_t)g_fake_locale_db, 1, 64, 1024, &lr_fault);
+                    lvm.inject_transient_fail = false;
+                    cnwow_retail_bfs_walk_with_boundary(r57_live_read, r57_live_boundary, &lvm,
+                                                        (uint64_t)(uintptr_t)g_fake_locale_db, 1, 64, 1024, &lr_clean);
+
+                    int ok_unmap = 0;
+                    if (munmap(pages + psz, psz) == 0) {
+                        page1_mapped = false;
+                        cnwow_vm_boundary_t bnd_hole = cnwow_vm_query_page_boundary(live_t7h, page1_va);
+                        setup_b1_table(b1, 3, 3);
+                        cnwow_retail_direct_t hr;
+                        int hp = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, ldb_rva7h, 11, &hr);
+                        ok_unmap = (bnd_hole == CNWOW_VM_BOUNDARY_UNMAPPED && hp == 1 && hr.matched == 1 &&
+                                    !hr.capture_gap && hr.child_page_end_clamps == 1ULL && hr.child_short_reads == 0ULL &&
+                                    read_u32(b1 + 3 * 8 + 4) == 11u);
+                    }
+                    ok_r57_live = (bnd_prot_none == CNWOW_VM_BOUNDARY_UNMAPPED &&
+                                   bnd_rw == CNWOW_VM_BOUNDARY_READABLE &&
+                                   lr_fault.count == 1 && lr_fault.child_page_end_clamps == 0ULL && lr_fault.child_short_reads == 1ULL &&
+                                   lr_clean.count == 2 && lr_clean.child_page_end_clamps == 0ULL && lr_clean.child_short_reads == 0ULL &&
+                                   ok_unmap == 1);
+                }
+                mach_port_deallocate(mach_task_self(), live_t7h);
+            }
+
             int skipped = (96 - pos_attempted) + (32 - neg_attempted) + (109 - cvar_attempted);
-            printf("[Test 7h Dim1 GuardPg] pos=%d/%d(vis=%d,fail=%d) neg=%d/%d(vis=%d,fail=%d) cvar=%d/%d(fail=%d) skip=%d rev_ctrl=%d\n",
+            printf("[Test 7h Dim1 GuardPg] pos=%d/%d(vis=%d,fail=%d) neg=%d/%d(vis=%d,fail=%d) cvar=%d/%d(fail=%d) skip=%d rev_ctrl=%d r57_live=%d\n",
                    pos_passed, pos_attempted, pos_visited, pos_failed,
                    neg_passed, neg_attempted, neg_visited, neg_failed,
-                   cvar_passed, cvar_attempted, cvar_failed, skipped, neg_ctrl_rejected ? 1 : 0);
+                   cvar_passed, cvar_attempted, cvar_failed, skipped, neg_ctrl_rejected ? 1 : 0, ok_r57_live);
             if (pos_passed != 96 || pos_visited != 96 || pos_failed != 0 ||
                 neg_passed != 32 || neg_visited != 32 || neg_failed != 0 ||
-                cvar_passed != 109 || cvar_failed != 0 || skipped != 0 || !neg_ctrl_rejected) {
+                cvar_passed != 109 || cvar_failed != 0 || skipped != 0 || !neg_ctrl_rejected || !ok_r57_live) {
                 fails++;
             }
         }
-        if (pages != MAP_FAILED) munmap(pages, psz * 2);
-        free(b1); free(b2); free(b3);
+        if (pages != MAP_FAILED) munmap(pages, page1_mapped ? (psz * 2) : psz);
+        free(b1); free(b1_b); free(b2); free(b3);
     }
 
     /* ---- Test 7i (Dim 2): Adversarial Split-Brain CVar (1.0f/0 & 0.0f/1) + Randomized Microsecond Stress ---- */
@@ -3686,7 +3872,7 @@ int main(int argc, char **argv) {
             printf("  FAIL Test 7i setup!\n");
             fails++;
         } else if (kr7i != KERN_SUCCESS) {
-            printf("  FAIL Test 7i prereq task_for_pid(self) unavailable (kr=%d)\n", (int)kr7i);
+            printf("  FAIL Test 7i prereq task_for_pid(self) unavailable (kr=%d): planned=7 attempted=0 passed=0 failed=0 skipped=7\n", (int)kr7i);
             fails++;
         } else {
             uint64_t def_rva7i  = (uint64_t)(uintptr_t)&g_fake_default_byte - self_base7i;

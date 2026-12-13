@@ -708,6 +708,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             latestState = st
             let tfPlan = toggleSession.applyAuthoritativeState(st)
             let disp = StatusFormatter.format(st)
+            let hint = StatusFormatter.bottomHint(st)
             viewModel.isSocketOpen = true
             viewModel.state = st
             viewModel.togglePendingLabel = toggleSession.pendingShortLabel
@@ -718,6 +719,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.statusTone = disp.tone
             viewModel.statusPulse = true
             viewModel.instanceCards = []
+            viewModel.hintText = hint.text
+            viewModel.hintTone = hint.tone
             statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
             statusMenuInfoItem.title = disp.menuTitle
             updateTrayInstanceItems(st)

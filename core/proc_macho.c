@@ -926,6 +926,51 @@ bool cnwow_vm_write_byte(mach_port_t task, uint64_t addr, uint8_t val, kern_retu
     return (kr == KERN_SUCCESS);
 }
 
+cnwow_vm_boundary_t cnwow_vm_query_page_boundary(mach_port_t task, uint64_t next_page_addr) {
+    if (task == MACH_PORT_NULL || next_page_addr == 0ULL) {
+        return CNWOW_VM_BOUNDARY_UNKNOWN;
+    }
+    natural_t depth = 0;
+    for (int iter = 0; iter < 16; iter++) {
+        mach_vm_address_t qaddr = (mach_vm_address_t)next_page_addr;
+        mach_vm_size_t qsize = 0;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t info_cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        memset(&info, 0, sizeof(info));
+        kern_return_t kr = mach_vm_region_recurse(
+            task, &qaddr, &qsize, &depth,
+            (vm_region_recurse_info_t)&info, &info_cnt
+        );
+        if (kr == KERN_INVALID_ADDRESS) {
+            /* No VM region exists at or above next_page_addr. */
+            return CNWOW_VM_BOUNDARY_UNMAPPED;
+        }
+        if (kr != KERN_SUCCESS) {
+            /* Kernel/task/transient query failure -> fail closed as UNKNOWN. */
+            return CNWOW_VM_BOUNDARY_UNKNOWN;
+        }
+        if ((uint64_t)qaddr > next_page_addr) {
+            /* [next_page_addr, qaddr) is an unmapped hole in the kernel VM map. */
+            return CNWOW_VM_BOUNDARY_UNMAPPED;
+        }
+        if (qsize == 0 || (next_page_addr - (uint64_t)qaddr) >= (uint64_t)qsize) {
+            /* Defensive: returned region does not cover next_page_addr -> fail closed. */
+            return CNWOW_VM_BOUNDARY_UNKNOWN;
+        }
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        if ((info.protection & VM_PROT_READ) == 0) {
+            /* Mapped guard page / PROT_NONE / non-readable region. */
+            return CNWOW_VM_BOUNDARY_UNMAPPED;
+        }
+        /* Mapped and readable: any read failure across this page boundary was short/transient. */
+        return CNWOW_VM_BOUNDARY_READABLE;
+    }
+    return CNWOW_VM_BOUNDARY_UNKNOWN;
+}
+
 static bool is_arm64_main_exec_header(mach_port_t task, uint64_t addr) {
     struct mach_header_64 mh;
     if (!cnwow_vm_read(task, addr, &mh, sizeof(mh))) return false;

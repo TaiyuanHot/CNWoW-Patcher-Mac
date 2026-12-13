@@ -231,7 +231,7 @@ final class PatcherViewModel: ObservableObject {
             case "paused":
                 badge = "已暂停"
                 tone = .orange
-                detailParts.append("启动时反和谐处于暂停，保持原版")
+                detailParts.append("后台识别时反和谐处于暂停，保持原版")
             case "non_cn":
                 badge = "外服跳过"
                 tone = .green

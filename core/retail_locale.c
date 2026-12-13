@@ -41,6 +41,11 @@ static bool retail_task_read_adapter(void *ctx, uint64_t addr, void *buf, size_t
     return cnwow_vm_read(*(const mach_port_t *)ctx, addr, buf, len);
 }
 
+static cnwow_vm_boundary_t retail_task_boundary_adapter(void *ctx, uint64_t next_page_addr) {
+    if (!ctx) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    return cnwow_vm_query_page_boundary(*(const mach_port_t *)ctx, next_page_addr);
+}
+
 static inline bool is_empty_bucket8(const uint8_t *p) {
     return memcmp(p, EMPTY8, 8) == 0;
 }
@@ -188,8 +193,9 @@ typedef struct {
     uint32_t hop_offs[4];
 } retail_bfs_node_t;
 
-void cnwow_retail_bfs_walk_with_reader(
+void cnwow_retail_bfs_walk_with_boundary(
     cnwow_vm_read_fn_t read_fn,
+    cnwow_vm_boundary_fn_t boundary_fn,
     void *read_ctx,
     uint64_t root_addr,
     int max_depth,
@@ -252,14 +258,15 @@ void cnwow_retail_bfs_walk_with_reader(
                 out->vm_read_calls++;
                 if (read_fn(read_ctx, cur.addr, buf, rlen)) {
                     read_ok = true;
-                    /* R44-1A: Independently probe the first 8 bytes of the next VM page.
-                     * If the next page is unmapped/unreadable, every mapped byte of this object
-                     * in the current Mach page was read (0 mapped bytes truncated). */
-                    uint8_t next_probe[8];
-                    out->vm_read_calls++;
-                    if (!read_fn(read_ctx, cur.addr + page_rem, next_probe, sizeof(next_probe))) {
-                        out->vm_read_failures++;
-                        verified_page_end_clamp = true;
+                    /* R57: Independently query the kernel VM map for cur.addr + page_rem rather
+                     * than re-probing with boolean read_fn (whose `false` conflates transient read
+                     * failures on a mapped page with a genuine unmapped/PROT_NONE page boundary).
+                     * Without an independent UNMAPPED proof (including boundary_fn == NULL), fail
+                     * closed so child_short_reads++ blocks premature completeness confirmation. */
+                    if (cur.depth > 0 && boundary_fn != NULL && UINT64_MAX - cur.addr >= page_rem) {
+                        if (boundary_fn(read_ctx, cur.addr + page_rem) == CNWOW_VM_BOUNDARY_UNMAPPED) {
+                            verified_page_end_clamp = true;
+                        }
                     }
                 } else {
                     out->vm_read_failures++;
@@ -346,6 +353,20 @@ void cnwow_retail_bfs_walk_with_reader(
     out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
 }
 
+void cnwow_retail_bfs_walk_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t root_addr,
+    int max_depth,
+    int max_nodes,
+    size_t node_read_bytes,
+    cnwow_retail_bfs_result_t *out
+) {
+    /* R57 fail-closed: boolean-only reader cannot prove unmapped VM page boundaries. */
+    cnwow_retail_bfs_walk_with_boundary(
+        read_fn, NULL, read_ctx, root_addr, max_depth, max_nodes, node_read_bytes, out);
+}
+
 bool cnwow_retail_bfs_scan_task(
     mach_port_t task,
     uint64_t base,
@@ -360,8 +381,8 @@ bool cnwow_retail_bfs_scan_task(
         out->capture_gap = true;
         return false;
     }
-    cnwow_retail_bfs_walk_with_reader(
-        retail_task_read_adapter, &task, base + locale_db_rva,
+    cnwow_retail_bfs_walk_with_boundary(
+        retail_task_read_adapter, retail_task_boundary_adapter, &task, base + locale_db_rva,
         max_depth, max_nodes, 1024u, out);
     return !out->capture_gap;
 }
@@ -432,8 +453,8 @@ int cnwow_patch_retail_locale_direct_ex(
     }
 
     cnwow_retail_bfs_result_t bfs;
-    cnwow_retail_bfs_walk_with_reader(
-        retail_task_read_adapter, &task, base + locale_db_rva,
+    cnwow_retail_bfs_walk_with_boundary(
+        retail_task_read_adapter, retail_task_boundary_adapter, &task, base + locale_db_rva,
         CNWOW_RETAIL_BFS_DEPTH, CNWOW_RETAIL_BFS_BUDGET, 1024u, &bfs);
 
     out->nodes_visited = bfs.nodes_visited;
