@@ -35,6 +35,10 @@ enum DiagnosticsBuilder {
             (#"/Volumes/[^/\r\n]+"#, "/Volumes/<volume>"),
             // 3. Case-insensitive PID with space, '=', or ':' separator (e.g. PID 123, pid=123, PID=123, pid 123, pid:123)
             (#"(?i)\bpid\s*[=:]?\s*\d+"#, "PID=<redacted>"),
+            // 3b. R73 backward-compat for legacy Chinese inner-PID error templates & task_for_pid(<pid>)
+            //     (strictly scoped to known process-ID contexts so ordinary counts, timestamps, versions & kr codes stay intact)
+            (#"(运行中进程|获取到进程)\s*\d+"#, "$1 <redacted>"),
+            (#"(?i)\btask_for_pid\(\s*\d+\s*\)"#, "task_for_pid(<redacted>)"),
             // 4. 9+ hex digits (runtime virtual address like 0x104C40000 or 0x600001234000) -> 0x<addr>
             (#"0[xX][0-9a-fA-F]{9,}"#, "0x<addr>")
         ]
@@ -63,6 +67,7 @@ enum DiagnosticsBuilder {
         isMaintenanceVerifying: Bool = false,
         isNegotiationSyncTimedOut: Bool = false,
         repairActionTitle: String? = nil,
+        lastConfirmedWorkerSeq: UInt64? = nil,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -211,7 +216,8 @@ enum DiagnosticsBuilder {
             helperVerLine = "Helper Version: none (\(phaseDesc))\(lastSeenTag)"
             statusFactsLine = "SIP Debug: \(sipDesc) (local_cache) | Enabled: unknown (\(phaseDesc)) | Battle.net (local): \(localBnetStr)"
             let lastConfirmedStr = state.lastValidSnapshotAt.map { fmt.string(from: $0) } ?? "none"
-            freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_wseq=\(state.workerTickSeq)"
+            let confirmedWseqStr = lastConfirmedWorkerSeq.map(String.init) ?? (state.lastValidSnapshotAt != nil ? String(state.workerTickSeq) : "none")
+            freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_confirmed_wseq=\(confirmedWseqStr) | last_received_wseq=\(state.workerTickSeq)"
             if isMaintenanceOperating {
                 // R61 maintenance guard: while deploying/uninstalling, controls are disabled/hidden -> advise waiting.
                 summaryText = "后台服务正在执行部署或卸载维护，请稍候完成后再操作"

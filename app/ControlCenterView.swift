@@ -108,24 +108,51 @@ final class PatcherViewModel: ObservableObject {
         return "注意：上次记录已达追踪上限，部分运行窗口可能未完整列出"
     }
 
+    /// Single production commit point for connected display presentation (shared by AppDelegate and binding regression tests).
+    func applyConnectedDisplay(_ ui: ConnectedDisplayModel) {
+        helperText = ui.helperText
+        helperTone = ui.helperTone
+        statusText = ui.statusText
+        statusTone = ui.statusTone
+        statusPulse = ui.statusPulse
+        hintText = ui.hintText
+        hintTone = ui.hintTone
+    }
+
     /// M07: Compute log window target origin only when opening for the first time / hidden or unreachable off-screen.
-    /// Returns `nil` when the log window is already visible with enough usable overlap on any display so ⌘F preserves user placement,
-    /// while rescuing 1..48pt barely-peeking edge slivers whose search bar lies off-screen.
+    /// Returns `nil` when the log window is already visible with enough usable overlap on any display so placement is preserved,
+    /// while rescuing 1..48pt barely-peeking edge slivers (and on ⌘F, also rescuing placements whose top-left search bar lies off-screen).
     static func resolvedLogWindowOrigin(
         currentOrigin: CGPoint,
         logSize: CGSize,
         isVisible: Bool,
         mainFrame: CGRect,
         hostVisibleFrame: CGRect?,
-        allVisibleFrames: [CGRect]
+        allVisibleFrames: [CGRect],
+        requireSearchBarVisible: Bool = false
     ) -> CGPoint? {
         if isVisible {
             let currentRect = CGRect(origin: currentOrigin, size: logSize)
             let minUsableW = min(200.0, logSize.width * 0.4)
             let minUsableH = min(120.0, logSize.height * 0.3)
+            let searchBarRect = CGRect(
+                x: currentOrigin.x + 12.0,
+                y: currentOrigin.y + max(0.0, logSize.height - 80.0),
+                width: min(340.0, logSize.width * 0.55),
+                height: min(48.0, logSize.height)
+            )
+            let minSearchW = min(120.0, searchBarRect.width * 0.5)
+            let minSearchH = min(24.0, searchBarRect.height * 0.5)
             let isUsablyReachable = allVisibleFrames.contains { vis in
                 let inter = vis.intersection(currentRect)
-                return !inter.isNull && inter.width >= minUsableW && inter.height >= minUsableH
+                guard !inter.isNull && inter.width >= minUsableW && inter.height >= minUsableH else {
+                    return false
+                }
+                if requireSearchBarVisible {
+                    let sInter = vis.intersection(searchBarRect)
+                    return !sInter.isNull && sInter.width >= minSearchW && sInter.height >= minSearchH
+                }
+                return true
             }
             if isUsablyReachable {
                 return nil

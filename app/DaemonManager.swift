@@ -702,20 +702,21 @@ struct DaemonLifecycleSession {
         armedBattleNetVerifyGen = nil
         daemonHandshakeTimedOut = true
         currentConnectionVerifyTimedOut = (latestState.isConnected || latestState.phase == .handshaking)
-        // R33 & R33-P3: Tailor timeout guidance to the actual last completed stage and only suggest actions currently available.
+        // R33, R33-P3 & R72: State strictly the confirmed stage and defer recovery actions to the live panel
+        // so timeout logs never contradict requiresApproval ("无需重装"), missing files, or stale positive-wseq first frames.
+        if isFirstPositiveSnapshotStale {
+            return "[警告] 后台服务已连接并完成握手，但 5 秒内未取得最新有效状态，请按控制面板当前提示操作"
+        }
         if isInitialScanPendingAfterConnect {
-            if isProtectedNonReplaceableConnected {
-                return "[警告] 后台服务已连接并完成握手，但 5 秒内尚未完成首次扫描（可继续等待扫描完成，或在菜单栏点击「重新连接后台」）"
-            }
-            return "[警告] 后台服务已连接并完成握手，但 5 秒内尚未完成首次扫描（可继续等待扫描完成，或在菜单栏点击「重新连接后台」/卸载）"
+            return "[警告] 后台服务已连接并完成握手，但 5 秒内尚未完成首次扫描（可继续等待扫描完成，或在菜单栏点击「重新连接后台」）"
         }
         if latestState.isConnected && latestState.negotiationState == .negotiatingV2 {
             if isProtectedNonReplaceableConnected {
                 return "[警告] 后台服务已连接但 5 秒内未返回首份状态，且版本需核对（已只读保护，可在菜单栏重新连接或使用配套版本）"
             }
-            return "[警告] 后台服务已连接但 5 秒内未返回首份状态，可点击「重装后台服务」、卸载或在菜单栏重新连接"
+            return "[警告] 后台服务已连接但 5 秒内未返回首份状态，请按控制面板当前提示操作"
         }
-        return "[警告] 后台服务已注册但 5 秒内未返回握手（服务未就绪），请查看日志后重试「重装后台服务」或卸载"
+        return "[警告] 后台服务在 5 秒内未返回握手，请按控制面板当前提示操作"
     }
 
     mutating func applyReadyState(_ st: HelperState) -> DaemonReadyPlan {
@@ -1062,6 +1063,7 @@ struct DaemonLifecycleSession {
         let st = latestState
         let baseWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.isDaemonVersionUnknown ||
                        st.protocolIncompatible || st.isStateStale || st.negotiationState == .negotiatingV2 ||
+                       (st.negotiationState == .v2Ready && !st.hasCompletedInitialScan) ||
                        (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState)
         var helperText: String
         if !st.isConnected {
@@ -1168,7 +1170,7 @@ struct DaemonLifecycleSession {
         if cachedLocalSIP == .restricted {
             return BottomHint(text: "请先按说明在恢复模式放行系统调试权限，完成后即可安装后台服务", tone: .orange)
         }
-        if registrationStatus == .requiresApproval {
+        if controls.primaryAction == .reinstall && registrationStatus == .requiresApproval {
             return BottomHint(text: "在系统设置允许后台运行后返回本界面即可自动连接，无需重装", tone: .orange)
         }
         switch controls.primaryAction {
@@ -1339,7 +1341,7 @@ struct DaemonLifecycleSession {
                     statusText = "正在维护后台服务，请稍候…"
                 } else if pendingDaemonVerify {
                     statusText = "正在连接并校验后台服务，请稍候…"
-                } else if registrationStatus == .requiresApproval {
+                } else if installed && registrationStatus == .requiresApproval {
                     statusText = "后台服务等待系统批准，请在系统设置中允许运行"
                 } else if installed && hasSeenReadyDaemon && lastSeenVersionRelation == .newer && !lastSeenHelperVersion.isEmpty {
                     let tmoNote = daemonHandshakeTimedOut ? "；上次安装校验超时" : ""
@@ -1391,7 +1393,7 @@ struct DaemonLifecycleSession {
         } else if pendingDaemonVerify {
             helperText = "后台校验中…"
             menuInfoTitle = "CN-WoW Patcher · 等待握手…"
-        } else if registrationStatus == .requiresApproval {
+        } else if installed && registrationStatus == .requiresApproval {
             helperText = "后台服务：等待系统批准"
             menuInfoTitle = "CN-WoW Patcher · 等待系统登录项批准"
         } else {
@@ -1460,6 +1462,16 @@ struct DaemonLifecycleSession {
             )
         }
         if latestState.isConnected && isInitialScanPendingAfterConnect {
+            if isFirstPositiveSnapshotStale {
+                return BattleNetLaunchRecoveryPlan(
+                    kind: .waitInitialScan,
+                    alertTitle: "后台服务暂未返回最新状态",
+                    alertBody: "后台服务已连接，但暂未返回最新有效状态。建议稍候片刻后再进游戏，或先手动打开战网；如持续等待可在菜单栏点击「重新连接后台」。",
+                    primaryButtonTitle: "好，稍候再开",
+                    secondaryButtonTitle: "仍打开战网",
+                    hasCancelButton: false
+                )
+            }
             return BattleNetLaunchRecoveryPlan(
                 kind: .waitInitialScan,
                 alertTitle: "后台服务正在完成首次扫描",

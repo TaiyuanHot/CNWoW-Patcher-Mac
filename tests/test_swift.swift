@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3025)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3026)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6810,23 +6810,26 @@ func testR44R47R50AndMacNativeM01ToM06() {
                     var daemonSession = DaemonLifecycleSession()
                     var isHelperSocketOpen = true
                     var installed = true
-                    var statusText = ""
-                    var helperText = ""
-                    var hintText = ""
+                    let viewModel = PatcherViewModel()
+                    var statusText: String { viewModel.statusText }
+                    var helperText: String { viewModel.helperText }
+                    var hintText: String { viewModel.hintText }
                     var menuTitle = ""
                     var trayDesc = ""
-                    var controls = DaemonControlsState(primaryAction: .install, buttonTitle: "", buttonEnabled: true, menuDaemonTitle: "", menuDaemonEnabled: true, menuUninstallHidden: true, menuUninstallEnabled: false)
+                    var controls: DaemonControlsState {
+                        get { viewModel.controls }
+                        set { viewModel.controls = newValue }
+                    }
                     var logs: [String] = []
                     func isDaemonInstalled() -> Bool { installed }
                     func appendMaintenanceLog(_ message: String) { logs.append(message) }
                     func renderDisconnectedLocalIndicators() {}
                     func applyDaemonControls(_ ctl: DaemonControlsState) {
-                        controls = ctl
+                        viewModel.controls = ctl
                         guard daemonSession.latestState.isConnected else { return }
                         let ui = daemonSession.resolveConnectedDisplay(controls: ctl)
-                        helperText = ui.helperText
-                        statusText = ui.statusText
-                        hintText = ui.hintText
+                        // Production viewModel commit point shared directly with AppDelegate.applyDaemonControls
+                        viewModel.applyConnectedDisplay(ui)
                         menuTitle = ui.menuTitle
                         trayDesc = ui.trayAccessibilityDescription
                     }
@@ -6909,8 +6912,9 @@ func testR44R47R50AndMacNativeM01ToM06() {
                       "R69 negotiatingV2 reports 正在同步后台状态")
                 _ = ps2.ingestLine("SNAP_BEGIN\tepoch=920\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 600.2)
                 _ = ps2.ingestLine("SNAP_END\tepoch=920\tseq=1\tcount=0", now: t0, monoNow: 600.2)
-                check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 后台首次扫描中",
-                      "R69 wseq=0 must report 后台首次扫描中, NOT 等待游戏启动")
+                check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 后台首次扫描中" &&
+                      StatusFormatter.daemonLabel(ps2.state) == "后台服务：等待首扫…",
+                      "R69 wseq=0 must report 后台首次扫描中 & 后台服务：等待首扫…, NOT 省电/等待游戏启动")
                 _ = ps2.ingestLine("SNAP_BEGIN\tepoch=920\tseq=2\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 601.0)
                 _ = ps2.ingestLine("SNAP_END\tepoch=920\tseq=2\tcount=0", now: t0.addingTimeInterval(1), monoNow: 601.0)
                 check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 等待游戏启动",
@@ -6964,13 +6968,41 @@ func testR44R47R50AndMacNativeM01ToM06() {
                     )
                     check(rescued == CGPoint(x: 530, y: 138), "M07 \(Int(peek))pt edge sliver rescues to (530, 138): \(String(describing: rescued))")
                 }
-                // Secondary monitor full placement stays untouched
+                // Secondary monitor full placement stays untouched (both normal open & ⌘F)
                 let leftScreen = CGRect(x: -1440, y: 0, width: 1440, height: 900)
                 let keepSecondary = PatcherViewModel.resolvedLogWindowOrigin(
                     currentOrigin: CGPoint(x: -1100, y: 405), logSize: logSize, isVisible: true,
-                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [leftScreen, screenVis]
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [leftScreen, screenVis],
+                    requireSearchBarVisible: true
                 )
                 check(keepSecondary == nil, "M07 usable placement on secondary monitor stays untouched on ⌘F")
+                // M07-B: On ⌘F (requireSearchBarVisible: true), left-pushed x=-420 (only right 200pt visible, search bar off-screen)
+                // and top-pushed (only bottom 120pt visible, search bar above screen) MUST rescue; right-pushed x=1312 (left 200pt visible,
+                // search bar visible) stays put!
+                let fullLogSize = CGSize(width: 620, height: 422)
+                let leftPushedKeepNormal = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: -420, y: 300), logSize: fullLogSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis],
+                    requireSearchBarVisible: false
+                )
+                let leftPushedRescueFind = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: -420, y: 300), logSize: fullLogSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis],
+                    requireSearchBarVisible: true
+                )
+                let topPushedRescueFind = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: 300, y: 780), logSize: fullLogSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis],
+                    requireSearchBarVisible: true
+                )
+                let rightPushedKeepFind = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: 1312, y: 300), logSize: fullLogSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis],
+                    requireSearchBarVisible: true
+                )
+                check(leftPushedKeepNormal == nil && leftPushedRescueFind == CGPoint(x: 530, y: 138) &&
+                      topPushedRescueFind == CGPoint(x: 530, y: 138) && rightPushedKeepFind == nil,
+                      "M07-B ⌘F rescues off-screen search bar while preserving visible search bar placements")
             }
 
             // 26. R70: First received positive-wseq snapshot that is already stale (wage_ms >= 6000 or < 0) reports "后台暂未更新", NOT "首次扫描"
@@ -7047,6 +7079,149 @@ func testR44R47R50AndMacNativeM01ToM06() {
                     check(wOther.contains("按控制面板当前提示") && !wOther.contains("可点击右下角「重装"),
                           "R71 \(reg.diagnosticLabel) log defers safely to panel: \(wOther)")
                 }
+            }
+
+            // 28. R72 + Sibling #1 & #2: Verify timeout never contradicts requiresApproval / missing files / stale first frame;
+            //     Battle.net CTA distinguishes stale positive-wseq first frame; !installed + requiresApproval stays aligned everywhere
+            do {
+                // R72-A: Deployed + disconnected + requiresApproval -> timeout warning states stage & defers to panel (no reinstall/uninstall), idempotent on 2nd fire
+                var dmAppr = DaemonLifecycleSession()
+                _ = dmAppr.beginInstall(openBattleNetOnReady: true)
+                let ipAppr = dmAppr.applyInstallCompletion(ok: true, stderr: "")
+                let warn1 = dmAppr.handleVerifyTimeout(expectedGen: ipAppr.verifyGen) ?? ""
+                let warn2 = dmAppr.handleVerifyTimeout(expectedGen: ipAppr.verifyGen)
+                check(warn1.contains("5 秒内未返回握手") && warn1.contains("按控制面板当前提示操作") &&
+                      !warn1.contains("重装") && !warn1.contains("卸载") && warn2 == nil,
+                      "R72-A approval timeout defers to panel and fires once: \(warn1)")
+                let diagAppr = DiagnosticsBuilder.buildReport(
+                    state: dmAppr.latestState, cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.5.0",
+                    externalWoWDetected: false, recentLogs: [warn1], registrationStatus: .requiresApproval, now: t0, timeZone: utc
+                )
+                check(diagAppr.contains("无需重装") && !warn1.contains("重装"),
+                      "R72-A exported report summary and timeout warning have zero contradiction")
+
+                // R72-B & Sibling #1: Stale positive-wseq first frame (wage_ms=6000 & -1) -> timeout & Battle.net CTA never claim "首次扫描", late frame 0 auto-launch
+                for wageMs in [6000, -1] {
+                    var psStale = HelperProtocolSession(); psStale.resetForHandshake()
+                    var dmStale = DaemonLifecycleSession()
+                    _ = dmStale.beginInstall(openBattleNetOnReady: true)
+                    let ipStale = dmStale.applyInstallCompletion(ok: true, stderr: "")
+                    _ = psStale.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=940\tcaps=inst_v1", now: t0, monoNow: 100.0)
+                    _ = psStale.ingestLine("HELLO_OK\tproto=2\tepoch=940\tcaps=inst_v1", now: t0, monoNow: 100.1)
+                    _ = psStale.ingestLine("SNAP_BEGIN\tepoch=940\tseq=1\tcount=0\tcap_trunc=0\twseq=2\twage_ms=\(wageMs)\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 100.2)
+                    if case .state(let stS) = psStale.ingestLine("SNAP_END\tepoch=940\tseq=1\tcount=0", now: t0, monoNow: 100.2).event {
+                        _ = dmStale.applyReadyState(stS)
+                    }
+                    let warnS = dmStale.handleVerifyTimeout(expectedGen: ipStale.verifyGen) ?? ""
+                    check(warnS.contains("未取得最新有效状态") && !warnS.contains("首次扫描") && !warnS.contains("重装") && !warnS.contains("卸载"),
+                          "R72-B stale first frame (wage=\(wageMs)) timeout states stale wait: \(warnS)")
+                    let ctaStale = dmStale.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: true, registrationStatus: .enabled)
+                    check(ctaStale.kind == .waitInitialScan && ctaStale.alertTitle.contains("暂未返回最新状态") && !ctaStale.alertBody.contains("首次进程扫描"),
+                          "R72/R70 sibling: Battle.net CTA avoids 首次扫描 on stale first frame (wage=\(wageMs)): \(ctaStale.alertTitle)")
+                    // Late fresh frame after timeout must NOT auto-launch Battle.net
+                    _ = psStale.ingestLine("SNAP_BEGIN\tepoch=940\tseq=2\tcount=0\tcap_trunc=0\twseq=3\twage_ms=2\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(7), monoNow: 107.0)
+                    if case .state(let stLate) = psStale.ingestLine("SNAP_END\tepoch=940\tseq=2\tcount=0", now: t0.addingTimeInterval(7), monoNow: 107.0).event {
+                        let latePlan = dmStale.applyReadyState(stLate)
+                        check(!latePlan.shouldOpenBattleNet, "R72-B late fresh frame after timeout MUST NOT auto-open Battle.net")
+                    }
+                }
+
+                // R72-C: negotiatingV2 sync timeout & true wseq=0 scan timeout never recommend uninstall/reinstall unconditionally
+                do {
+                    var psSync = HelperProtocolSession(); psSync.resetForHandshake()
+                    var dmSync = DaemonLifecycleSession()
+                    _ = dmSync.beginInstall(openBattleNetOnReady: false)
+                    let ipSync = dmSync.applyInstallCompletion(ok: true, stderr: "")
+                    _ = psSync.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=941\tcaps=inst_v1", now: t0, monoNow: 200.0)
+                    _ = psSync.ingestLine("HELLO_OK\tproto=2\tepoch=941\tcaps=inst_v1", now: t0, monoNow: 200.1)
+                    _ = dmSync.applyReadyState(psSync.state)
+                    let warnSync = dmSync.handleVerifyTimeout(expectedGen: ipSync.verifyGen) ?? ""
+                    check(warnSync.contains("未返回首份状态") && warnSync.contains("按控制面板当前提示操作") &&
+                          !warnSync.contains("重装") && !warnSync.contains("卸载"),
+                          "R72-C sync timeout defers safely to live panel even when files are absent: \(warnSync)")
+
+                    // Genuine wseq=0 preserves 首次扫描 wording without hardcoding /卸载
+                    var psZ = HelperProtocolSession(); psZ.resetForHandshake()
+                    var dmZ = DaemonLifecycleSession()
+                    _ = dmZ.beginInstall(openBattleNetOnReady: false)
+                    let ipZ = dmZ.applyInstallCompletion(ok: true, stderr: "")
+                    _ = psZ.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=942\tcaps=inst_v1", now: t0, monoNow: 300.0)
+                    _ = psZ.ingestLine("HELLO_OK\tproto=2\tepoch=942\tcaps=inst_v1", now: t0, monoNow: 300.1)
+                    _ = psZ.ingestLine("SNAP_BEGIN\tepoch=942\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 300.2)
+                    if case .state(let stZ) = psZ.ingestLine("SNAP_END\tepoch=942\tseq=1\tcount=0", now: t0, monoNow: 300.2).event {
+                        _ = dmZ.applyReadyState(stZ)
+                    }
+                    let warnZ = dmZ.handleVerifyTimeout(expectedGen: ipZ.verifyGen) ?? ""
+                    check(warnZ.contains("尚未完成首次扫描") && !warnZ.contains("/卸载"),
+                          "R72-C genuine wseq=0 timeout preserves 首次扫描 without unconditional /卸载: \(warnZ)")
+                }
+
+                // Sibling #2: !installed && registrationStatus == .requiresApproval MUST stay consistent across indicators, hint, shortcut, summary & CTA
+                do {
+                    let dmNoFile = DaemonLifecycleSession()
+                    let ctlNoFile = dmNoFile.controlsState(installed: false)
+                    let indNoFile = dmNoFile.disconnectedIndicatorsState(cachedLocalSIP: .allowed, installed: false, registrationStatus: .requiresApproval)
+                    let hintNoFile = dmNoFile.disconnectedHint(controls: ctlNoFile, cachedLocalSIP: .allowed, registrationStatus: .requiresApproval, bnetRunning: false)
+                    let ctaNoFile = dmNoFile.battleNetLaunchRecoveryPlan(installed: false, isSocketOpen: false, registrationStatus: .requiresApproval)
+                    let vmNoFile = PatcherViewModel()
+                    vmNoFile.isSocketOpen = false
+                    vmNoFile.controls = ctlNoFile
+                    vmNoFile.registrationStatus = .requiresApproval
+                    check(ctlNoFile.primaryAction == .install && !vmNoFile.showsApprovalShortcut &&
+                          !indNoFile.statusText.contains("批准") && !indNoFile.helperText.contains("批准") &&
+                          !hintNoFile.text.contains("无需重装") && ctaNoFile.kind == .installOrReinstallDaemon(installed: false),
+                          "Sibling #2 !installed+requiresApproval is 100% aligned on install CTA")
+                }
+            }
+
+            // 29. R73: Sanitize inner Chinese PID & task_for_pid(<pid>) across LOG & HIST while preserving counts/versions/timestamps/kr codes;
+            //     plus disconnected Freshness last_confirmed_wseq vs last_received_wseq separation
+            do {
+                let templates = [
+                    "PID 48763 二进制身份核验失败: 无法确认运行中客户端镜像身份: 无法附加到运行中进程 48763 校验镜像身份",
+                    "PID 48763 二进制身份核验失败: 无法确认运行中客户端镜像身份: 未获取到运行中进程 48763 的主镜像基址",
+                    "PID 48763 校准前镜像身份核验失败: 无法确认运行中客户端镜像身份: 无法附加到运行中进程 48763 校验镜像身份",
+                    "PID 48763 校准前镜像身份核验失败: 无法确认运行中客户端镜像身份: 未获取到运行中进程 48763 的主镜像基址",
+                    "反和谐失败 (PID 48763): 等待 5 秒仍未获取到进程 48763 的 __TEXT 基址",
+                    "反和谐失败 (PID 48763): task_for_pid(48763) 失败: (os/kern) failure (kr=-5)"
+                ]
+                for wireKind in ["LOG", "HIST"] {
+                    for tpl in templates {
+                        var psLog = HelperProtocolSession(); psLog.resetForHandshake()
+                        let res = psLog.ingestLine("\(wireKind)\t\(tpl)", now: t0, monoNow: 10.0)
+                        var captured = ""
+                        if case .log(let line, _) = res.event { captured = line }
+                        let report = DiagnosticsBuilder.buildReport(
+                            state: HelperState(), cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.5.0",
+                            externalWoWDetected: false, recentLogs: [captured], now: t0, timeZone: utc
+                        )
+                        check(!captured.isEmpty && !report.contains("48763") && report.contains("PID=<redacted>"),
+                              "R73 \(wireKind) redacts inner & outer 48763: \(captured)")
+                        if tpl.contains("kr=-5") {
+                            check(report.contains("task_for_pid(<redacted>)") && report.contains("(kr=-5)"),
+                                  "R73 \(wireKind) redacts task_for_pid while preserving kr=-5")
+                        }
+                    }
+                }
+                // Ordinary numbers, counts, versions, timestamps, RVAs must NEVER be corrupted!
+                let benign = "[17:24:31] 正式服载入界面 (PID 48763): g_LocaleDB 直达修改 2 处 → 12.0 (读取 13.2 KB / 13 节点, RVA 0x3d68668, 48763 毫秒, 1.5 秒, 3026)"
+                let cleanBenign = DiagnosticsBuilder.sanitizeLogLine(benign)
+                check(cleanBenign.contains("[17:24:31]") && cleanBenign.contains("PID=<redacted>") &&
+                      cleanBenign.contains("修改 2 处 → 12.0") && cleanBenign.contains("13.2 KB / 13 节点") &&
+                      cleanBenign.contains("0x3d68668") && cleanBenign.contains("48763 毫秒") && cleanBenign.contains("3026"),
+                      "R73 preserves benign counts, versions, timestamps, RVAs & non-PID numbers: \(cleanBenign)")
+
+                // Disconnected Freshness separates last_confirmed_wseq from last_received_wseq when stale frame arrived after valid frame
+                var stDisc = HelperState()
+                stDisc.phase = .disconnected
+                stDisc.lastValidSnapshotAt = t0
+                stDisc.workerTickSeq = 9
+                let repWseq = DiagnosticsBuilder.buildReport(
+                    state: stDisc, cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.5.0",
+                    externalWoWDetected: false, recentLogs: [], lastConfirmedWorkerSeq: 5, now: t0, timeZone: utc
+                )
+                check(repWseq.contains("last_confirmed_wseq=5 | last_received_wseq=9"),
+                      "Diagnostics separates last_confirmed_wseq from last_received_wseq on disconnect")
             }
         }
 

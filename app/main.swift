@@ -677,7 +677,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             discTrayDesc = "CN-WoW Patcher 后台维护中"
         } else if daemonSession.pendingDaemonVerify {
             discTrayDesc = "CN-WoW Patcher 后台校验中"
-        } else if regStatus == .requiresApproval {
+        } else if installed && regStatus == .requiresApproval {
             discTrayDesc = "CN-WoW Patcher 等待系统批准"
         } else {
             discTrayDesc = "CN-WoW Patcher 后台未连接"
@@ -845,15 +845,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         guard daemonSession.latestState.isConnected else { return }
 
         // R68 + R69 + R70: Resolve the complete connected presentation once via the shared pure model
-        // (single commit for panel, menu bar title, and tray icon accessibility — zero duplicate icon writes).
+        // and commit through PatcherViewModel.applyConnectedDisplay (single commit, zero duplicate icon writes).
         let ui = daemonSession.resolveConnectedDisplay(controls: ctl)
-        viewModel.helperText = ui.helperText
-        viewModel.helperTone = ui.helperTone
-        viewModel.statusText = ui.statusText
-        viewModel.statusTone = ui.statusTone
-        viewModel.statusPulse = ui.statusPulse
-        viewModel.hintText = ui.hintText
-        viewModel.hintTone = ui.hintTone
+        viewModel.applyConnectedDisplay(ui)
         statusMenuInfoItem.title = ui.menuTitle
         statusItem.button?.image = makeTrayImage(
             mode: ui.trayMode,
@@ -1271,11 +1265,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             isMaintenanceOperating: daemonSession.daemonOpInProgress,
             isMaintenanceVerifying: daemonSession.pendingDaemonVerify,
             isNegotiationSyncTimedOut: daemonSession.isNegotiationSyncTimedOut,
-            repairActionTitle: repairTitle
+            repairActionTitle: repairTitle,
+            lastConfirmedWorkerSeq: daemonSession.lastKnownConnectedState?.workerTickSeq
         )
     }
 
     @objc private func onOpenLogWindow() {
+        openLogWindow(requireSearchBarVisible: false)
+    }
+
+    private func openLogWindow(requireSearchBarVisible: Bool) {
         if logWindow == nil {
             let win = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 620, height: 390),
@@ -1291,14 +1290,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         if let lw = logWindow {
             // M07: Preserve user's placement when the log window is already visible and reachable on any screen;
-            // reposition beside the main panel only on first open, reopen from hidden, or off-screen recovery.
+            // reposition beside the main panel only on first open, reopen from hidden, off-screen recovery, or ⌘F when the search bar itself lies off-screen.
             if let pt = PatcherViewModel.resolvedLogWindowOrigin(
                 currentOrigin: lw.frame.origin,
                 logSize: lw.frame.size,
                 isVisible: lw.isVisible,
                 mainFrame: mainWindow.frame,
                 hostVisibleFrame: (mainWindow.screen ?? NSScreen.main)?.visibleFrame,
-                allVisibleFrames: NSScreen.screens.map(\.visibleFrame)
+                allVisibleFrames: NSScreen.screens.map(\.visibleFrame),
+                requireSearchBarVisible: requireSearchBarVisible
             ) {
                 lw.setFrameOrigin(pt)
             }
@@ -1308,7 +1308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func onFindInLogs() {
-        onOpenLogWindow()
+        openLogWindow(requireSearchBarVisible: true)
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .cnwowFocusLogSearch, object: nil)
         }

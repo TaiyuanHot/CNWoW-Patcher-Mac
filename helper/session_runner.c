@@ -23,7 +23,7 @@ static bool real_inspect_running_binary(
     }
     mach_port_t task = MACH_PORT_NULL;
     if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
-        if (err) snprintf(err, errcap, "无法附加到运行中进程 %d 校验镜像身份", (int)pid);
+        if (err) snprintf(err, errcap, "无法附加到运行中进程校验镜像身份");
         return false;
     }
     if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
@@ -41,7 +41,7 @@ static bool real_inspect_running_binary(
     if (base != 0) {
         ok = cnwow_inspect_binary_from_task(task, base, path, scan_strings, out, err, errcap);
     } else if (err) {
-        snprintf(err, errcap, "未获取到运行中进程 %d 的主镜像基址", (int)pid);
+        snprintf(err, errcap, "未获取到运行中进程的主镜像基址");
     }
     mach_port_deallocate(mach_task_self(), task);
     return ok;

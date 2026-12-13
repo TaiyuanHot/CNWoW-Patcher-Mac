@@ -280,7 +280,7 @@ bool cnwow_pin_uncensor_inst_ex(
                                     ? CNWOW_ID_FAIL_MISMATCH
                                     : CNWOW_ID_FAIL_UNREADABLE;
         snprintf(report->error, sizeof(report->error),
-                 "task_for_pid(%d) 失败: %s (kr=%d)", pid, mach_error_string(kr), kr);
+                 "task_for_pid 失败: %s (kr=%d)", mach_error_string(kr), kr);
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }
@@ -305,7 +305,7 @@ bool cnwow_pin_uncensor_inst_ex(
         report->identity_fail = (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us))
                                     ? CNWOW_ID_FAIL_MISMATCH
                                     : CNWOW_ID_FAIL_UNREADABLE;
-        snprintf(report->error, sizeof(report->error), "等待 5 秒仍未获取到进程 %d 的 __TEXT 基址", pid);
+        snprintf(report->error, sizeof(report->error), "等待 5 秒仍未获取到目标进程的 __TEXT 基址");
         if (on_phase1) on_phase1(report, cb_ctx);
         return false;
     }

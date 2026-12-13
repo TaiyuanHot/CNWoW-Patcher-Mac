@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3025
+let kExpectedHelperBuild  = 3026
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -1026,6 +1026,9 @@ enum StatusFormatter {
         }
         if st.isStateStale {
             return "后台常驻 · 暂未更新"
+        }
+        if st.negotiationState == .v2Ready && !st.hasCompletedInitialScan {
+            return "后台服务：等待首扫…"
         }
         if !st.enabled {
             return "后台常驻 · 已暂停"
