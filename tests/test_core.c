@@ -1,4 +1,4 @@
-#include "../core/mach_patcher.h"
+#include "../core/core_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -480,6 +480,59 @@ static void r49_join_fn(int slot, void *ctx) {
     if (sc && slot >= 0 && slot < 4 && sc->allow[slot]) {
         pthread_join(sc->th[slot], NULL);
     }
+}
+
+/* ---- Dim 1: Real mach_vm_read adapter for exhaustive kernel PROT_NONE guard-page sweep ---- */
+static bool dim1_real_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    (void)ctx;
+    return cnwow_vm_read(mach_task_self(), addr, buf, len);
+}
+
+/* ---- Dim 2: Adversarial randomized microsecond writer injecting consistent & split-brain CVar mutations ---- */
+typedef struct {
+    _Atomic uint64_t *p1_done_ns;
+    _Atomic uint32_t *waves_done;
+} dim2_adv_args_t;
+
+static void *dim2_adversarial_cvar_thread(void *arg) {
+    dim2_adv_args_t *a = (dim2_adv_args_t *)arg;
+    /* Wait briefly for Phase 1 remap setup, then launch startup default_byte + split-brain CVar waves */
+    usleep(35000);
+    atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    usleep(20000);
+    /* Wave 1: publish CVar* with split-brain (float=1.0f, int=0) during Phase 1 */
+    atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar.val, 0u, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar, memory_order_release);
+    atomic_fetch_add_explicit(a->waves_done, 1u, memory_order_acq_rel);
+
+    /* Wait until Phase 1 completes and enters Phase 2 */
+    for (int i = 0; i < 3000 && atomic_load_explicit(a->p1_done_ns, memory_order_acquire) == 0; i++) {
+        usleep(1000);
+    }
+
+    /* Phase 2 adversarial waves with deterministic PRNG microsecond jitter (100us..600us + inter-wave gaps) */
+    uint32_t rng = 0xC0FFEE17u;
+    static const struct { uint32_t fbits; uint32_t ival; uint8_t defb; } kWaves[6] = {
+        { 0x3F800000u, 1u, 1u }, /* consistent 1 + default_byte=1 */
+        { 0x3F800000u, 0u, 0u }, /* split-brain float=1.0f / int=0 */
+        { 0x00000000u, 1u, 0u }, /* split-brain float=0.0f / int=1 */
+        { 0x3F800000u, 1u, 1u }, /* consistent 1 + default_byte=1 */
+        { 0x3F800000u, 0u, 0u }, /* split-brain float=1.0f / int=0 */
+        { 0x3F800000u, 1u, 0u }, /* final consistent 1 well before guard_ms expires */
+    };
+    for (int w = 0; w < 6; w++) {
+        rng = rng * 1664525u + 1013904223u;
+        useconds_t jitter_us = 100u + (rng % 500u);
+        usleep(45000u + jitter_us);
+        if (kWaves[w].defb) {
+            atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+        }
+        atomic_store_explicit(&g_fake_cvar.fval, kWaves[w].fbits, memory_order_release);
+        atomic_store_explicit(&g_fake_cvar.val, kWaves[w].ival, memory_order_release);
+        atomic_fetch_add_explicit(a->waves_done, 1u, memory_order_acq_rel);
+    }
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -3448,6 +3501,161 @@ int main(int argc, char **argv) {
                    r_page_edge.count);
             if (!ok7g) fails++;
             free(amem);
+        }
+    }
+
+    /* ---- Test 7h (Dim 1): Real Kernel mmap + mprotect(PROT_NONE) 128-point 8B-step Guard-Page Sweep ---- */
+    {
+        cnwow_binary_info_t self_bin7h;
+        uint64_t self_base7h = 0;
+        char err7h[128] = {0}, m7h[32] = {0};
+        size_t psz = (size_t)getpagesize();
+        uint8_t *pages = (uint8_t *)mmap(NULL, psz * 2, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+        uint8_t *b1 = (uint8_t *)calloc(1, 256);
+        uint8_t *b2 = (uint8_t *)calloc(1, 256);
+        uint8_t *b3 = (uint8_t *)calloc(1, 256);
+        if (pages == MAP_FAILED || !b1 || !b2 || !b3 ||
+            !cnwow_inspect_binary_ex(argv[0], false, &self_bin7h, err7h, sizeof(err7h)) ||
+            !cnwow_get_main_base(mach_task_self(), &self_base7h, m7h, sizeof(m7h))) {
+            printf("  FAIL Test 7h setup!\n");
+            fails++;
+        } else {
+            mprotect(pages + psz, psz, PROT_NONE);
+            setup_b2_table(b2, true);
+            setup_b3_table(b3);
+            uint64_t ldb_rva7h = (uint64_t)(uintptr_t)g_fake_locale_db - self_base7h;
+            int retail_hit_ok = 0, retail_short_ok = 0, cvar_edge_ok = 0;
+
+            /* 1. Sweep all 128 8-byte aligned distances (8B..1024B) before real PROT_NONE page via real mach_vm_read/write */
+            for (size_t rem = 8; rem <= 1024; rem += 8) {
+                uint8_t *child = pages + psz - rem;
+                memset(child, 0, rem);
+                memset(g_fake_locale_db, 0, sizeof(g_fake_locale_db));
+                write_u64(g_fake_locale_db + 0x58, (uint64_t)(uintptr_t)child);
+                setup_b1_table(b1, 3, 3); /* unpatched value 3 -> target 11 */
+                if (rem >= 264) { /* 0x98 + 3*0x28 = 0x108 (264B) fits before PROT_NONE */
+                    setup_desc_array(child + 0x98,
+                                     (uint64_t)(uintptr_t)b1,
+                                     (uint64_t)(uintptr_t)b2,
+                                     (uint64_t)(uintptr_t)b3, 0);
+                }
+                cnwow_retail_direct_t rstats;
+                int p = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, ldb_rva7h, 11, &rstats);
+                if (rem >= 264) {
+                    if (p == 1 && rstats.matched == 1 && read_u32(b1 + 3 * 8 + 4) == 11u) {
+                        retail_hit_ok++;
+                    } else {
+                        printf("  FAIL Test 7h retail guard-page sweep at rem=%zu (0x%zX): p=%d matched=%d val=%u\n",
+                               rem, rem, p, rstats.matched, read_u32(b1 + 3 * 8 + 4));
+                        fails++;
+                        break;
+                    }
+                } else {
+                    if (p == 0 && rstats.matched == 0 && read_u32(b1 + 3 * 8 + 4) == 3u) {
+                        retail_short_ok++;
+                    } else {
+                        printf("  FAIL Test 7h retail short-edge at rem=%zu: p=%d matched=%d\n",
+                               rem, p, rstats.matched);
+                        fails++;
+                        break;
+                    }
+                }
+            }
+
+            /* 2. Sweep all 109 8-byte aligned distances (160B..1024B) for CVar inline name before real PROT_NONE page */
+            for (size_t rem = 160; rem <= 1024; rem += 8) {
+                uint8_t *cobj = pages + psz - rem;
+                memset(cobj, 0, rem);
+                memcpy(cobj + 0x88, "overrideArchive", 16);
+                uint64_t vm_reads = 0;
+                bool ok_cv = cnwow_cvar_verify_override_with_reader(
+                    dim1_real_vm_read, NULL, (uint64_t)(uintptr_t)cobj, &vm_reads
+                );
+                if (ok_cv && vm_reads >= 1ULL && vm_reads <= 2ULL) {
+                    cvar_edge_ok++;
+                } else {
+                    printf("  FAIL Test 7h CVar guard-page sweep at rem=%zu: ok=%d reads=%llu\n",
+                           rem, ok_cv ? 1 : 0, (unsigned long long)vm_reads);
+                    fails++;
+                    break;
+                }
+            }
+            printf("[Test 7h Dim1 GuardPg] retail_hit=%d/96 retail_short=%d/32 cvar_edge=%d/109\n",
+                   retail_hit_ok, retail_short_ok, cvar_edge_ok);
+            if (retail_hit_ok != 96 || retail_short_ok != 32 || cvar_edge_ok != 109) fails++;
+        }
+        if (pages != MAP_FAILED) munmap(pages, psz * 2);
+        free(b1); free(b2); free(b3);
+    }
+
+    /* ---- Test 7i (Dim 2): Adversarial Split-Brain CVar (1.0f/0 & 0.0f/1) + Randomized Microsecond Stress ---- */
+    {
+        cnwow_binary_info_t self_bin7i;
+        uint64_t self_base7i = 0;
+        char err7i[128] = {0}, m7i[32] = {0};
+        if (!cnwow_inspect_binary_ex(argv[0], false, &self_bin7i, err7i, sizeof(err7i)) ||
+            !cnwow_get_main_base(mach_task_self(), &self_base7i, m7i, sizeof(m7i))) {
+            printf("  FAIL Test 7i setup!\n");
+            fails++;
+        } else {
+            uint64_t def_rva7i  = (uint64_t)(uintptr_t)&g_fake_default_byte - self_base7i;
+            uint64_t slot_rva7i = (uint64_t)(uintptr_t)&g_fake_cvar_slot - self_base7i;
+            uint64_t slot_va7i  = (uint64_t)(uintptr_t)&g_fake_cvar_slot;
+
+            /* Subcase A: Split-brain readback MUST report non-zero (1), NEVER 0; non-bool Mach-O ptr MUST return -1 */
+            memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+            memcpy(g_fake_cvar.name, "overrideArchive", 16);
+            atomic_store(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar);
+
+            atomic_store(&g_fake_cvar.fval, 0x3F800000u); atomic_store(&g_fake_cvar.val, 0u);
+            int32_t rb_split_10 = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x00000000u); atomic_store(&g_fake_cvar.val, 1u);
+            int32_t rb_split_01 = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x00000000u); atomic_store(&g_fake_cvar.val, 0u);
+            int32_t rb_ok_00    = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x3F800000u); atomic_store(&g_fake_cvar.val, 1u);
+            int32_t rb_ok_11    = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x07FE9250u); atomic_store(&g_fake_cvar.val, 1u);
+            int32_t rb_ptr_bad  = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+
+            /* Subcase B: Live adversarial microsecond thread injecting consistent + split-brain waves */
+            atomic_store(&g_fake_default_byte, 0);
+            atomic_store(&g_fake_cvar_slot, 0);
+            atomic_store(&g_fake_cvar.fval, 0u);
+            atomic_store(&g_fake_cvar.val, 0u);
+            _Atomic uint64_t p1_done_ns7i = 0;
+            _Atomic uint32_t waves_done7i = 0;
+            dim2_adv_args_t adv = { &p1_done_ns7i, &waves_done7i };
+            pthread_t adv_th;
+            pthread_create(&adv_th, NULL, dim2_adversarial_cvar_thread, &adv);
+            volatile sig_atomic_t running7i = 1;
+            cnwow_pin_report_t rep7i;
+            bool ok_7i = cnwow_pin_uncensor_ex(
+                getpid(), &self_bin7i, def_rva7i, slot_rva7i,
+                3000, 1200, &running7i, on_test5j_phase1_done, &p1_done_ns7i, &rep7i
+            );
+            pthread_join(adv_th, NULL);
+
+            uint32_t final_f7i = atomic_load(&g_fake_cvar.fval);
+            uint32_t final_i7i = atomic_load(&g_fake_cvar.val);
+            uint8_t  final_d7i = atomic_load(&g_fake_default_byte);
+            uint32_t waves7i   = atomic_load(&waves_done7i);
+            int ok_all7i = (rb_split_10 == 1 && rb_split_01 == 1 && rb_ok_00 == 0 && rb_ok_11 == 1 && rb_ptr_bad == -1 &&
+                            ok_7i && rep7i.used_remap &&
+                            final_f7i == 0u && final_i7i == 0u && final_d7i == 0u &&
+                            rep7i.cvar_val_after == 0 && waves7i == 7u &&
+                            rep7i.cvar_zero_writes >= 4ULL &&
+                            rep7i.writes_ok == (rep7i.default_zero_writes + rep7i.cvar_zero_writes));
+            printf("[Test 7i Dim2 AdvCVar] ok=%d rb=(%d,%d,%d,%d,%d) waves=%u cvar_zero=%llu writes=%llu(%llu+%llu) final=(%u,%u,%u)\n",
+                   ok_all7i, rb_split_10, rb_split_01, rb_ok_00, rb_ok_11, rb_ptr_bad,
+                   waves7i,
+                   (unsigned long long)rep7i.cvar_zero_writes,
+                   (unsigned long long)rep7i.writes_ok,
+                   (unsigned long long)rep7i.default_zero_writes,
+                   (unsigned long long)rep7i.cvar_zero_writes,
+                   final_d7i, final_f7i, final_i7i);
+            if (!ok_all7i) fails++;
         }
     }
 

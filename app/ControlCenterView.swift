@@ -258,14 +258,14 @@ final class PatcherViewModel: ObservableObject {
     }
 }
 
-// MARK: - Color Helpers Matching macOS Dark Control Center Palette
+// MARK: - Color Helpers Matching Scheme A Deep Tinted Obsidian Palette
 private extension Color {
-    static let cGreen  = Color(red: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0)
-    static let cOrange = Color(red: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0)
-    static let cRed    = Color(red: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0)
-    static let cGray   = Color(red: 0x6B/255.0, green: 0x72/255.0, blue: 0x80/255.0)
-    static let cBlue   = Color(red: 0x38/255.0, green: 0xA3/255.0, blue: 0xFF/255.0)
-    static let cGold   = Color(red: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0)
+    static let cGreen  = Color(red: 0x38/255.0, green: 0xCF/255.0, blue: 0x82/255.0)
+    static let cOrange = Color(red: 0xF0/255.0, green: 0x9C/255.0, blue: 0x42/255.0)
+    static let cRed    = Color(red: 0xE6/255.0, green: 0x5A/255.0, blue: 0x5A/255.0)
+    static let cGray   = Color(red: 0x78/255.0, green: 0x80/255.0, blue: 0x90/255.0)
+    static let cBlue   = Color(red: 0x45/255.0, green: 0xAB/255.0, blue: 0xFF/255.0)
+    static let cGold   = Color(red: 0xF5/255.0, green: 0xCA/255.0, blue: 0x52/255.0)
 
     static func tone(_ t: StatusTone) -> Color {
         switch t {
@@ -278,10 +278,42 @@ private extension Color {
 
     static func hint(_ t: HintTone) -> Color {
         switch t {
-        case .orange: return Color(red: 0xF5/255.0, green: 0xA7/255.0, blue: 0x56/255.0)
+        case .orange: return Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0)
         case .gold:   return .cGold
-        case .muted:  return Color.white.opacity(0.58)
+        case .muted:  return Color.white.opacity(0.62)
         }
+    }
+}
+
+// MARK: - Scheme A Deep Tinted Obsidian Backdrop Overlay (Zero-Bitmap GPU CALayer + Top Specular Sheen)
+final class ObsidianGlassTintView: NSView {
+    private let sheenLayer = CAGradientLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(srgbRed: 0x0E/255.0, green: 0x11/255.0, blue: 0x17/255.0, alpha: 0.80).cgColor
+        sheenLayer.colors = [
+            NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.055).cgColor,
+            NSColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.0).cgColor
+        ]
+        sheenLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
+        sheenLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
+        layer?.addSublayer(sheenLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let sheenH = min(56.0, bounds.height)
+        sheenLayer.frame = CGRect(x: 0, y: max(0, bounds.height - sheenH), width: bounds.width, height: sheenH)
+        CATransaction.commit()
     }
 }
 
@@ -351,10 +383,10 @@ private struct PulsingDotView: NSViewRepresentable {
 
     private static func nsColor(for tone: StatusTone) -> NSColor {
         switch tone {
-        case .green:  return NSColor(red: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0, alpha: 1.0)
-        case .orange: return NSColor(red: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0, alpha: 1.0)
-        case .red:    return NSColor(red: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0, alpha: 1.0)
-        case .gray:   return NSColor(red: 0x6B/255.0, green: 0x72/255.0, blue: 0x80/255.0, alpha: 1.0)
+        case .green:  return NSColor(red: 0x38/255.0, green: 0xCF/255.0, blue: 0x82/255.0, alpha: 1.0)
+        case .orange: return NSColor(red: 0xF0/255.0, green: 0x9C/255.0, blue: 0x42/255.0, alpha: 1.0)
+        case .red:    return NSColor(red: 0xE6/255.0, green: 0x5A/255.0, blue: 0x5A/255.0, alpha: 1.0)
+        case .gray:   return NSColor(red: 0x78/255.0, green: 0x80/255.0, blue: 0x90/255.0, alpha: 1.0)
         }
     }
 
@@ -396,7 +428,7 @@ struct ControlCenterView: View {
                         .frame(width: 14, height: 14)
                     Text("反和谐守护状态")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(.white.opacity(0.62))
+                        .foregroundColor(.white.opacity(0.68))
                     Spacer()
                     HStack(spacing: 6) {
                         Text(model.togglePendingLabel ?? (model.state.enabled ? "反和谐" : "已暂停"))
@@ -424,24 +456,24 @@ struct ControlCenterView: View {
 
                 Text(model.statusText)
                     .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.96))
+                    .foregroundColor(.white.opacity(0.97))
                     .fixedSize(horizontal: false, vertical: true)
 
                 // Dynamic Per-Instance Cards (Protocol v2)
                 if !model.instanceCards.isEmpty {
-                    Divider().background(Color.white.opacity(0.08))
+                    Divider().background(Color.white.opacity(0.10))
                     VStack(spacing: 6) {
                         ForEach(model.instanceCards) { card in
                             instanceCardRow(card)
                         }
                     }
                 } else if !model.isSocketOpen && !model.lastKnownCards.isEmpty {
-                    Divider().background(Color.white.opacity(0.08))
+                    Divider().background(Color.white.opacity(0.10))
                     VStack(alignment: .leading, spacing: 6) {
                         if let ts = model.lastKnownUpdatedTime {
                             Text("断连前的窗口记录（\(ts)）")
                                 .font(.system(size: 10.5))
-                                .foregroundColor(.white.opacity(0.48))
+                                .foregroundColor(.white.opacity(0.54))
                         }
                         ForEach(model.lastKnownCards) { card in
                             instanceCardRow(card)
@@ -459,8 +491,8 @@ struct ControlCenterView: View {
                     }
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.cOrange.opacity(0.10))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cOrange.opacity(0.25), lineWidth: 1))
+                    .background(Color.cOrange.opacity(0.12))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cOrange.opacity(0.28), lineWidth: 1))
                     .cornerRadius(8)
                 }
 
@@ -476,12 +508,13 @@ struct ControlCenterView: View {
                 }
             }
             .padding(14)
-            .background(Color.white.opacity(0.055))
+            .background(Color.white.opacity(0.068))
             .overlay(
                 RoundedRectangle(cornerRadius: 12)
-                    .stroke(statusBorderColor.opacity(0.26), lineWidth: 1)
+                    .stroke(statusBorderColor.opacity(model.statusTone == .gray ? 0.16 : 0.36), lineWidth: 1)
             )
             .cornerRadius(12)
+            .shadow(color: Color.black.opacity(0.22), radius: 4, x: 0, y: 1.5)
 
             // 2. Quick Telemetry Strip (All 4 Core Environment Facts Preserved)
             VStack(spacing: 8) {
@@ -494,12 +527,12 @@ struct ControlCenterView: View {
                             Circle().fill(Color.tone(model.sipTone)).frame(width: 7.5, height: 7.5)
                             Text(model.sipText)
                                 .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(.white.opacity(0.88))
+                                .foregroundColor(.white.opacity(0.90))
                                 .lineLimit(1)
                             if model.sipTone != .green {
                                 Image(systemName: model.showSIPGuide ? "chevron.up" : "chevron.down")
                                     .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.55))
+                                    .foregroundColor(.white.opacity(0.60))
                             }
                         }
                     }
@@ -512,30 +545,30 @@ struct ControlCenterView: View {
                         Circle().fill(Color.tone(model.helperTone)).frame(width: 7.5, height: 7.5)
                         Text(model.helperText)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.white.opacity(0.88))
+                            .foregroundColor(.white.opacity(0.90))
                             .lineLimit(1)
                     }
                 }
 
-                Divider().background(Color.white.opacity(0.07))
+                Divider().background(Color.white.opacity(0.10))
 
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
                         Circle().fill(model.bnetRunning ? Color.cGreen : Color.cGray).frame(width: 7.5, height: 7.5)
                         Text(model.bnetRunning ? "战网：运行中" : "战网：未运行")
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.white.opacity(0.88))
+                            .foregroundColor(.white.opacity(0.90))
                     }
                     Spacer()
                     Text("支持：国服正式服 / 无限服")
                         .font(.system(size: 11.5))
-                        .foregroundColor(.white.opacity(0.52))
+                        .foregroundColor(.white.opacity(0.58))
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
-            .background(Color.white.opacity(0.038))
-            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.08), lineWidth: 1))
+            .background(Color.white.opacity(0.048))
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.10), lineWidth: 1))
             .cornerRadius(11)
 
             // 3. Collapsible Apple Silicon 4-Step SIP Guide (Zero-Friction Onboarding)
@@ -589,13 +622,14 @@ struct ControlCenterView: View {
                 Spacer()
                 Text("CN-WoW Patcher")
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.90))
+                    .foregroundColor(.white.opacity(0.93))
                 Text(kAppVersion)
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.65))
+                    .foregroundColor(.white.opacity(0.72))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
-                    .background(Color.white.opacity(0.08))
+                    .background(Color.white.opacity(0.09))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.08), lineWidth: 0.75))
                     .clipShape(Capsule())
                 Spacer()
             }
@@ -633,14 +667,15 @@ struct ControlCenterView: View {
                     .padding(.vertical, 10)
                     .background(
                         LinearGradient(
-                            colors: [Color(red: 0x16/255.0, green: 0x86/255.0, blue: 0xEE/255.0),
-                                     Color(red: 0x00/255.0, green: 0x67/255.0, blue: 0xCE/255.0)],
+                            colors: [Color(red: 0x1A/255.0, green: 0x8B/255.0, blue: 0xF5/255.0),
+                                     Color(red: 0x00/255.0, green: 0x68/255.0, blue: 0xD1/255.0)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.22), lineWidth: 0.75))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.24), lineWidth: 0.75))
                     .cornerRadius(10)
+                    .shadow(color: Color(red: 0x00/255.0, green: 0x67/255.0, blue: 0xCE/255.0).opacity(0.30), radius: 5, x: 0, y: 2)
                 }
                 .buttonStyle(.plain)
 
@@ -651,11 +686,11 @@ struct ControlCenterView: View {
                         Text("日志")
                             .font(.system(size: 12.5, weight: .medium))
                     }
-                    .foregroundColor(.white.opacity(0.88))
+                    .foregroundColor(.white.opacity(0.90))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
-                    .background(Color.white.opacity(0.08))
-                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                    .background(Color.white.opacity(0.09))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.13), lineWidth: 1))
                     .cornerRadius(10)
                 }
                 .buttonStyle(.plain)
@@ -725,11 +760,11 @@ struct ControlCenterView: View {
 
             // 6. Compact Footer (Trust Anchor + Releases Page + Daemon Maintenance Button — ALWAYS visible)
             VStack(spacing: 10) {
-                Divider().background(Color.white.opacity(0.08))
+                Divider().background(Color.white.opacity(0.10))
                 HStack(alignment: .center, spacing: 6) {
                     Text("纯内存生效 · 不改暴雪文件 · 开机静默待命")
                         .font(.system(size: 10.5))
-                        .foregroundColor(.white.opacity(0.46))
+                        .foregroundColor(.white.opacity(0.55))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                     Spacer(minLength: 4)
@@ -740,11 +775,11 @@ struct ControlCenterView: View {
                             Text("打开发布页")
                                 .font(.system(size: 11.5, weight: .medium))
                         }
-                        .foregroundColor(.white.opacity(0.86))
+                        .foregroundColor(.white.opacity(0.90))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.07))
-                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                        .background(Color.white.opacity(0.09))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.13), lineWidth: 1))
                         .cornerRadius(7)
                     }
                     .buttonStyle(.plain)
@@ -753,11 +788,11 @@ struct ControlCenterView: View {
                     Button(action: { model.onToggleDaemon?() }) {
                         Text(model.controls.buttonTitle)
                             .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.88) : .white.opacity(0.40))
+                            .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.90) : .white.opacity(0.42))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(Color.white.opacity(model.controls.buttonEnabled ? 0.08 : 0.04))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.11), lineWidth: 1))
+                            .background(Color.white.opacity(model.controls.buttonEnabled ? 0.09 : 0.04))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.13), lineWidth: 1))
                             .cornerRadius(7)
                     }
                     .buttonStyle(.plain)
@@ -787,9 +822,9 @@ struct ControlCenterView: View {
 
     private func instanceCardRow(_ card: InstanceCardItem) -> some View {
         let isRetail = (card.flavor == "retail")
-        let flavorBg = isRetail ? Color.cBlue.opacity(0.16) : Color.cOrange.opacity(0.16)
-        let flavorFg = isRetail ? Color(red: 0x7C/255.0, green: 0xC4/255.0, blue: 0xFF/255.0)
-                                : Color(red: 0xF5/255.0, green: 0xCB/255.0, blue: 0x74/255.0)
+        let flavorBg = isRetail ? Color.cBlue.opacity(0.18) : Color.cOrange.opacity(0.18)
+        let flavorFg = isRetail ? Color(red: 0x88/255.0, green: 0xCC/255.0, blue: 0xFF/255.0)
+                                : Color(red: 0xF7/255.0, green: 0xCE/255.0, blue: 0x7A/255.0)
         return VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if card.isStale {
@@ -798,7 +833,7 @@ struct ControlCenterView: View {
                         .foregroundColor(.cOrange)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1.5)
-                        .background(Color.cOrange.opacity(0.15))
+                        .background(Color.cOrange.opacity(0.16))
                         .cornerRadius(4)
                 }
                 Text("\(card.flavorLabel) #\(card.ordinal)")
@@ -810,7 +845,7 @@ struct ControlCenterView: View {
                     .cornerRadius(5)
                 Text("\(card.launchTime) 启动")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.45))
+                    .foregroundColor(.white.opacity(0.54))
                 Spacer(minLength: 4)
                 pillBadge(card.stateBadge, color: .tone(card.stateTone))
             }
@@ -821,21 +856,21 @@ struct ControlCenterView: View {
                     if !card.detail.isEmpty {
                         Text(card.detail)
                             .font(.system(size: 11))
-                            .foregroundColor(.white.opacity(0.66))
+                            .foregroundColor(.white.opacity(0.74))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else if !card.detail.isEmpty {
                 Text(card.detail)
                     .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.68))
+                    .foregroundColor(.white.opacity(0.74))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Color.black.opacity(0.22))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.07), lineWidth: 1))
+        .background(Color.black.opacity(0.30))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.09), lineWidth: 1))
         .cornerRadius(8)
     }
 
@@ -847,8 +882,8 @@ struct ControlCenterView: View {
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 7)
             .padding(.vertical, 2)
-            .background(color.opacity(0.15))
-            .overlay(Capsule().stroke(color.opacity(0.32), lineWidth: 0.75))
+            .background(color.opacity(0.16))
+            .overlay(Capsule().stroke(color.opacity(0.34), lineWidth: 0.75))
             .clipShape(Capsule())
     }
 
@@ -975,9 +1010,9 @@ struct LogWindowView: View {
                 .buttonStyle(.plain)
             }
             .padding(10)
-            .background(Color(red: 0x1D/255.0, green: 0x20/255.0, blue: 0x28/255.0))
+            .background(Color(red: 0x17/255.0, green: 0x1A/255.0, blue: 0x22/255.0))
 
-            Divider().background(Color.white.opacity(0.1))
+            Divider().background(Color.white.opacity(0.10))
 
             ScrollViewReader { proxy in
                 ScrollView {
@@ -993,7 +1028,7 @@ struct LogWindowView: View {
                     }
                     .padding(12)
                 }
-                .background(Color(red: 0x15/255.0, green: 0x17/255.0, blue: 0x1E/255.0))
+                .background(Color(red: 0x10/255.0, green: 0x12/255.0, blue: 0x18/255.0))
                 .onChange(of: sourceEntries.last?.id) {
                     if model.logQuery.isEmpty, let lastID = filteredEntries.last?.id {
                         proxy.scrollTo(lastID, anchor: .bottom)

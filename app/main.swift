@@ -297,6 +297,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
 
+        // Scheme A Deep Tinted Obsidian veil directly over NSVisualEffectView(.hudWindow):
+        // fills 100% of the native window mask across resizes while preventing gray washout on pure white backgrounds.
+        let obsidianTint = ObsidianGlassTintView(frame: visualEffect.bounds)
+        obsidianTint.autoresizingMask = [.width, .height]
+        visualEffect.addSubview(obsidianTint)
+
         let tbH = max(28, ceil(mainWindow.frame.height - mainWindow.contentLayoutRect.height))
         viewModel.titlebarHeight = tbH
 
@@ -1233,7 +1239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 defer: false
             )
             win.title = "CN-WoW Patcher · 运行日志与脱敏诊断"
-            win.backgroundColor = NSColor(red: 0x15/255.0, green: 0x17/255.0, blue: 0x1E/255.0, alpha: 1.0)
+            win.backgroundColor = NSColor(red: 0x10/255.0, green: 0x12/255.0, blue: 0x18/255.0, alpha: 1.0)
             win.isReleasedWhenClosed = false
             win.contentView = NSHostingView(rootView: LogWindowView(model: viewModel))
             logWindow = win

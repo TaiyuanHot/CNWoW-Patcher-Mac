@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3016)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3017)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -5993,7 +5993,21 @@ func testR44R47R50AndMacNativeM01ToM06() {
         mainHost.frame = NSRect(x: 0, y: 0, width: 444, height: 420)
         mainHost.layoutSubtreeIfNeeded()
         check(mainHost.fittingSize.width >= 440 && mainHost.fittingSize.height > 260,
-              "ControlCenterView locked-Dark renders cleanly: \(mainHost.fittingSize)")
+              "ControlCenterView Scheme A obsidian renders cleanly: \(mainHost.fittingSize)")
+
+        // Scheme A ObsidianGlassTintView invariants: non-opaque, click-through (preserves window drag),
+        // zero-bitmap GPU CALayer with top-aligned 56pt sheen tracking resize frames
+        let tintView = ObsidianGlassTintView(frame: NSRect(x: 0, y: 0, width: 444, height: 360))
+        tintView.layoutSubtreeIfNeeded()
+        check(!tintView.isOpaque && tintView.wantsLayer && tintView.hitTest(NSPoint(x: 20, y: 20)) == nil,
+              "ObsidianGlassTintView must be non-opaque, layer-backed, and click-through")
+        let sheenSub = tintView.layer?.sublayers?.first
+        check(sheenSub != nil && abs(sheenSub!.frame.height - 56.0) < 0.5 && abs(sheenSub!.frame.maxY - 360.0) < 0.5,
+              "ObsidianGlassTintView sheenLayer must sit flush at top edge (360pt)")
+        tintView.frame = NSRect(x: 0, y: 0, width: 444, height: 480)
+        tintView.layoutSubtreeIfNeeded()
+        check(sheenSub != nil && abs(sheenSub!.frame.maxY - 480.0) < 0.5,
+              "ObsidianGlassTintView sheenLayer tracks animated window resize flush at top (480pt)")
 
         vm.logEntries = [LogEntry(id: 1, text: "[系统] 测试日志")]
         let logHost = NSHostingView(rootView: LogWindowView(model: vm))
