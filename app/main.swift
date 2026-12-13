@@ -2,17 +2,18 @@ import Cocoa
 import Foundation
 import SwiftUI
 
-// MARK: - Main Application Delegate (Native macOS AppKit Shell + Adaptive SwiftUI Views)
+// MARK: - Main Application Delegate (AppKit Window/Tray Shell + Locked-Dark SwiftUI Scheme C Control Center)
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, DaemonMaintenanceHost {
     private var mainWindow: NSWindow!
     private var hostingView: NSHostingView<ControlCenterView>!
-    private var settingsWindow: NSWindow?
     private var logWindow: NSWindow?
     private var statusItem: NSStatusItem!
     private var statusMenuInfoItem: NSMenuItem!
     private var statusMenuInstanceItems: [NSMenuItem] = []
     private var statusMenuBnetItem: NSMenuItem!
     private var statusMenuEnableItem: NSMenuItem!
+    private var statusMenuLaunchMinItem: NSMenuItem!
+    private var statusMenuHideDockItem: NSMenuItem!
     private var statusMenuReconnectItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
     private var statusMenuUninstallItem: NSMenuItem!
@@ -71,7 +72,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         get { UserDefaults.standard.bool(forKey: kHideDockKey) }
         set {
             UserDefaults.standard.set(newValue, forKey: kHideDockKey)
-            viewModel.showDockIcon = !newValue
             applyDockPolicy()
         }
     }
@@ -80,28 +80,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         get { UserDefaults.standard.bool(forKey: kLaunchMinimizedKey) }
         set {
             UserDefaults.standard.set(newValue, forKey: kLaunchMinimizedKey)
-            viewModel.openWindowAtLaunch = !newValue
-        }
-    }
-
-    private var appearanceMode: AppAppearanceMode {
-        get {
-            let raw = UserDefaults.standard.string(forKey: kAppearanceModeKey) ?? AppAppearanceMode.system.rawValue
-            return AppAppearanceMode(rawValue: raw) ?? .system
-        }
-        set {
-            UserDefaults.standard.set(newValue.rawValue, forKey: kAppearanceModeKey)
-            viewModel.appearanceMode = newValue
-            applyAppearanceMode()
+            statusMenuLaunchMinItem?.state = newValue ? .on : .off
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        viewModel.showDockIcon = !hideDockIcon
-        viewModel.openWindowAtLaunch = !launchMinimized
-        viewModel.appearanceMode = appearanceMode
-
-        applyAppearanceMode()
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         applyDockPolicy()
         wireViewModelActions()
         buildMainMenu()
@@ -198,17 +182,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         resizeMainWindowToFit()
     }
 
-    private func applyAppearanceMode() {
-        switch appearanceMode {
-        case .system: NSApp.appearance = nil
-        case .light:  NSApp.appearance = NSAppearance(named: .aqua)
-        case .dark:   NSApp.appearance = NSAppearance(named: .darkAqua)
-        }
-    }
-
     private func applyDockPolicy() {
         let policy: NSApplication.ActivationPolicy = hideDockIcon ? .accessory : .regular
         NSApp.setActivationPolicy(policy)
+        statusMenuHideDockItem?.state = hideDockIcon ? .on : .off
     }
 
     private func refreshRegistrationStatus() {
@@ -219,10 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.onToggleEnable = { [weak self] next in self?.applyUserToggleEnable(next) }
         viewModel.onToggleFlip = { [weak self] in self?.onUserToggleFlip() }
         viewModel.onOpenBattleNet = { [weak self] in self?.onOpenBattleNet() }
-        viewModel.onReconnectDaemon = { [weak self] in self?.onReconnectDaemon() }
         viewModel.onToggleDaemon = { [weak self] in self?.onToggleDaemon() }
-        viewModel.onUninstallDaemon = { [weak self] in self?.confirmAndUninstallDaemon() }
-        viewModel.onOpenSettings = { [weak self] in self?.onOpenSettingsWindow() }
         viewModel.onOpenLoginItems = { [weak self] in self?.onOpenLoginItemsSettings() }
         viewModel.onOpenReleasesPage = { [weak self] in self?.onOpenReleasesPage() }
         viewModel.onOpenLogWindow = { [weak self] in self?.onOpenLogWindow() }
@@ -234,26 +208,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.logEntries.removeAll()
             self.viewModel.logEntries = []
             self.viewModel.logLines = []
-        }
-        viewModel.onSetShowDockIcon = { [weak self] show in
-            guard let self = self else { return }
-            self.hideDockIcon = !show
-            self.appendLog(show
-                ? "[界面] 已恢复 Dock 图标显示"
-                : "[界面] 已隐藏 Dock 图标（随时可从菜单栏图标打开主窗口）")
-            if show { self.showMainWindow() }
-        }
-        viewModel.onSetOpenWindowAtLaunch = { [weak self] openAtLaunch in
-            guard let self = self else { return }
-            self.launchMinimized = !openAtLaunch
-            self.appendLog(openAtLaunch
-                ? "[界面] 已设为启动时显示主窗口"
-                : "[界面] 已设为启动时最小化到菜单栏")
-        }
-        viewModel.onSetAppearanceMode = { [weak self] mode in
-            guard let self = self else { return }
-            self.appearanceMode = mode
-            self.appendLog("[界面] 外观已切换为「\(mode.displayTitle)」")
         }
         viewModel.onLayoutSizeChanged = { [weak self] in self?.resizeMainWindowToFit() }
     }
@@ -267,9 +221,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let appMenu = NSMenu(title: "CN-WoW Patcher")
         appMenu.addItem(withTitle: "关于 CN-WoW Patcher", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
-        let settingsItem = NSMenuItem(title: "设置…", action: #selector(onOpenSettingsWindow), keyEquivalent: ",")
-        settingsItem.target = self
-        appMenu.addItem(settingsItem)
         let relItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
         relItem.target = self
         appMenu.addItem(relItem)
@@ -290,7 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
         editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
-        let redoItem = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        let redoItem = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
         redoItem.keyEquivalentModifierMask = [.command, .shift]
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
@@ -422,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuBnetItem.image = menuIcon("play.circle")
         menu.addItem(statusMenuBnetItem)
 
-        statusMenuEnableItem = NSMenuItem(title: "为新启动的游戏启用反和谐", action: #selector(onMenuToggleEnable), keyEquivalent: "")
+        statusMenuEnableItem = NSMenuItem(title: "启用反和谐", action: #selector(onMenuToggleEnable), keyEquivalent: "")
         statusMenuEnableItem.target = self
         statusMenuEnableItem.state = .on
         statusMenuEnableItem.image = menuIcon("shield.checkered")
@@ -434,15 +385,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         showItem.image = menuIcon("macwindow")
         menu.addItem(showItem)
 
-        let logItem = NSMenuItem(title: "查看运行日志与诊断…", action: #selector(onOpenLogWindow), keyEquivalent: "l")
+        let logItem = NSMenuItem(title: "查看运行日志与诊断", action: #selector(onOpenLogWindow), keyEquivalent: "l")
         logItem.target = self
         logItem.image = menuIcon("doc.text")
         menu.addItem(logItem)
 
-        let settingsItem = NSMenuItem(title: "设置…", action: #selector(onOpenSettingsWindow), keyEquivalent: ",")
-        settingsItem.target = self
-        settingsItem.image = menuIcon("gearshape")
-        menu.addItem(settingsItem)
+        menu.addItem(.separator())
+        statusMenuLaunchMinItem = NSMenuItem(title: "启动时自动最小化到菜单栏", action: #selector(onToggleLaunchMinimized), keyEquivalent: "")
+        statusMenuLaunchMinItem.target = self
+        statusMenuLaunchMinItem.state = launchMinimized ? .on : .off
+        menu.addItem(statusMenuLaunchMinItem)
+
+        statusMenuHideDockItem = NSMenuItem(title: "隐藏 Dock 图标（仅菜单栏运行）", action: #selector(onToggleHideDock), keyEquivalent: "")
+        statusMenuHideDockItem.target = self
+        statusMenuHideDockItem.state = hideDockIcon ? .on : .off
+        menu.addItem(statusMenuHideDockItem)
+
+        let relItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
+        relItem.target = self
+        relItem.image = menuIcon("arrow.up.right.square")
+        menu.addItem(relItem)
 
         menu.addItem(.separator())
         statusMenuReconnectItem = NSMenuItem(title: "重新连接后台", action: #selector(onReconnectDaemon), keyEquivalent: "")
@@ -451,11 +413,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuReconnectItem.isHidden = true
         menu.addItem(statusMenuReconnectItem)
 
-        statusMenuDaemonItem = NSMenuItem(title: "安装后台服务…", action: #selector(onToggleDaemon), keyEquivalent: "")
+        statusMenuDaemonItem = NSMenuItem(title: "安装后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
         statusMenuDaemonItem.target = self
         menu.addItem(statusMenuDaemonItem)
 
-        statusMenuUninstallItem = NSMenuItem(title: "卸载后台服务…", action: #selector(onUninstallDaemonOnly), keyEquivalent: "")
+        statusMenuUninstallItem = NSMenuItem(title: "卸载后台服务", action: #selector(onUninstallDaemonOnly), keyEquivalent: "")
         statusMenuUninstallItem.target = self
         statusMenuUninstallItem.isHidden = true
         menu.addItem(statusMenuUninstallItem)
@@ -470,11 +432,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuRevealHelperItem.isHidden = true
         menu.addItem(statusMenuRevealHelperItem)
 
-        let relItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
-        relItem.target = self
-        relItem.image = menuIcon("arrow.up.right.square")
-        menu.addItem(relItem)
-
         menu.addItem(.separator())
         statusMenuQuitItem = NSMenuItem(title: "退出界面", action: #selector(onQuitApp), keyEquivalent: "q")
         statusMenuQuitItem.target = self
@@ -484,8 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateDaemonButtonTitle()
     }
 
-    /// T1 refined vector linear shield + W glyph with transparent-cutout corner status dot,
-    /// dynamically adapting to Dark & Light Retina menu bars with distinct non-color contours (M01/M04).
+    /// T1 refined vector linear shield + W glyph with transparent-cutout corner status dot for Dark & Light Retina menu bars.
     private func makeTrayImage(mode: TrayMode) -> NSImage {
         let sz = NSSize(width: 18, height: 18)
         let img = NSImage(size: sz, flipped: false) { _ in
@@ -502,10 +458,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             shield.line(to: NSPoint(x: 2.9, y: 14.1))
             shield.close()
 
-            NSColor.labelColor.withAlphaComponent(mode == .active ? 0.20 : (mode == .paused ? 0.06 : 0.11)).setFill()
+            NSColor.labelColor.withAlphaComponent(mode == .paused ? 0.08 : 0.13).setFill()
             shield.fill()
             ink.setStroke()
-            shield.lineWidth = (mode == .active) ? 1.5 : 1.35
+            shield.lineWidth = 1.35
             shield.lineJoinStyle = .round
             shield.stroke()
 
@@ -521,17 +477,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             wPath.lineJoinStyle = .round
             ink.setStroke()
             wPath.stroke()
-
-            // Subtle non-color diagonal indicator when paused/disconnected (M04 color-independent cue)
-            if mode == .paused {
-                let slash = NSBezierPath()
-                slash.move(to: NSPoint(x: 3.4, y: 4.0))
-                slash.line(to: NSPoint(x: 14.4, y: 15.0))
-                slash.lineWidth = 1.35
-                slash.lineCapStyle = .round
-                NSColor.labelColor.withAlphaComponent(0.72).setStroke()
-                slash.stroke()
-            }
 
             // Clean transparent cutout ring around corner status dot (adapts cleanly to Dark & Light macOS menu bars)
             let dotRect = NSRect(x: 12.0, y: 1.3, width: 5.0, height: 5.0)
@@ -587,7 +532,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 guard let self = self else { return }
                 self.probingLocalSIP = false
                 self.cachedLocalSIP = status
-                self.viewModel.sipStatus = status
                 if status == .restricted && !self.didAutoExpandSIPGuide {
                     self.didAutoExpandSIPGuide = true
                     self.viewModel.showSIPGuide = true
@@ -645,9 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         toggleSession.handleDisconnect()
         viewModel.isSocketOpen = false
-        viewModel.daemonInstalled = installed
         viewModel.registrationStatus = regStatus
-        viewModel.sipStatus = cachedLocalSIP
         viewModel.state = daemonSession.latestState
         viewModel.togglePendingLabel = nil
         viewModel.toggleFeedback = nil
@@ -663,11 +605,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.instanceCards = []
         viewModel.hintText = hint.text
         viewModel.hintTone = hint.tone
-        viewModel.canManualReconnect = daemonSession.canExecuteManualReconnect(installed: installed)
 
         if let lastSt = daemonSession.lastKnownConnectedState {
             viewModel.lastKnownCards = PatcherViewModel.buildHistoricalCards(from: lastSt)
-            viewModel.lastKnownEnabled = lastSt.enabled
             if let ts = daemonSession.lastKnownSnapshotAt {
                 let fmt = DateFormatter()
                 fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -678,7 +618,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             }
         } else {
             viewModel.lastKnownCards = []
-            viewModel.lastKnownEnabled = nil
             viewModel.lastKnownUpdatedTime = nil
         }
 
@@ -729,7 +668,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         reconnectBackoff.reset()
         let installed = isDaemonInstalled()
-        viewModel.daemonInstalled = installed
         let canControl = st.isControlsEnabled
         statusMenuEnableItem?.isEnabled = canControl
         let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : (installed ? "退出界面（后台可能仍在运行）" : "退出界面")
@@ -750,7 +688,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.statusTone = disp.tone
             viewModel.statusPulse = true
             viewModel.instanceCards = []
-            viewModel.canManualReconnect = false
             statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
             statusMenuInfoItem.title = disp.menuTitle
             updateTrayInstanceItems(st)
@@ -761,7 +698,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         if st.phase == .ready {
             cachedLocalSIP = st.sipStatus
-            viewModel.sipStatus = st.sipStatus
             if st.sipStatus == .allowed {
                 didAutoExpandSIPGuide = false
                 if viewModel.showSIPGuide {
@@ -854,7 +790,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         viewModel.hintTone = hint.tone
         viewModel.showPermActions = st.hasPermDenied
         viewModel.instanceCards = cards
-        viewModel.canManualReconnect = daemonSession.canExecuteManualReconnect(installed: installed)
 
         statusMenuDiskPermItem?.isHidden = !st.hasPermDenied
         statusMenuRevealHelperItem?.isHidden = !st.hasPermDenied && viewModel.externalWoWVolumes.isEmpty
@@ -869,9 +804,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applyDaemonControls(_ ctl: DaemonControlsState) {
         let installed = isDaemonInstalled()
         viewModel.controls = ctl
-        viewModel.daemonInstalled = installed
         let canReconnect = daemonSession.canExecuteManualReconnect(installed: installed)
-        viewModel.canManualReconnect = canReconnect
         statusMenuDaemonItem?.title = ctl.menuDaemonTitle
         statusMenuDaemonItem?.isEnabled = ctl.menuDaemonEnabled
         statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
@@ -893,7 +826,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.helperTone = .orange
             viewModel.statusText = (ctl.primaryAction == .newerDaemon)
                 ? "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
-                : "后台同步超时，未收到首份有效状态（可在菜单栏重新连接或在设置中维护）"
+                : "后台同步超时，未收到首份有效状态（可在菜单栏重连或点击右下角重装）"
             viewModel.statusTone = .orange
             viewModel.statusPulse = false
         } else if daemonSession.isInitialScanPendingTimedOutOrStale {
@@ -920,7 +853,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
             daemonSession.handleReconnectAttemptFailed()
-            appendLog("[警告] 重新连接后台服务失败，可在「设置」中重装后台服务或检查系统登录项批准状态")
+            appendLog("[警告] 重新连接后台服务失败，可点击右下角「重装后台服务」或检查系统登录项批准状态")
             refreshLocalIndicators()
         }
     }
@@ -1251,35 +1184,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         resizeMainWindowToFit()
     }
 
-    @objc private func onOpenSettingsWindow() {
-        refreshRegistrationStatus()
-        if settingsWindow == nil {
-            let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 448, height: 390),
-                styleMask: [.titled, .closable],
-                backing: .buffered,
-                defer: false
-            )
-            win.title = "设置"
-            win.backgroundColor = .windowBackgroundColor
-            win.isReleasedWhenClosed = false
-            let host = NSHostingView(rootView: SettingsWindowView(model: viewModel))
-            win.contentView = host
-            win.setContentSize(host.fittingSize)
-            win.center()
-            settingsWindow = win
-        }
-        if let sw = settingsWindow {
-            if let vis = (mainWindow.screen ?? NSScreen.main)?.visibleFrame {
-                var frame = sw.frame
-                let maxX = max(vis.minX, vis.maxX - frame.width)
-                let maxY = max(vis.minY, vis.maxY - frame.height)
-                frame.origin.x = min(max(frame.origin.x, vis.minX), maxX)
-                frame.origin.y = min(max(frame.origin.y, vis.minY), maxY)
-                sw.setFrameOrigin(frame.origin)
-            }
-            NSApp.activate(ignoringOtherApps: true)
-            sw.makeKeyAndOrderFront(nil)
+    @objc private func onToggleLaunchMinimized() {
+        launchMinimized.toggle()
+        appendLog(launchMinimized
+            ? "[界面] 已设为启动时自动最小化到菜单栏"
+            : "[界面] 已设为启动时显示控制面板")
+    }
+
+    @objc private func onToggleHideDock() {
+        hideDockIcon.toggle()
+        appendLog(hideDockIcon
+            ? "[界面] 已隐藏 Dock 图标（随时可从菜单栏图标打开主窗口）"
+            : "[界面] 已恢复 Dock 图标显示")
+        if !hideDockIcon {
+            showMainWindow()
         }
     }
 
@@ -1305,13 +1223,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func onOpenLogWindow() {
         if logWindow == nil {
             let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 660, height: 420),
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 390),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
             win.title = "CN-WoW Patcher · 运行日志与脱敏诊断"
-            win.backgroundColor = .windowBackgroundColor
+            win.backgroundColor = NSColor(red: 0x15/255.0, green: 0x17/255.0, blue: 0x1E/255.0, alpha: 1.0)
             win.isReleasedWhenClosed = false
             win.contentView = NSHostingView(rootView: LogWindowView(model: viewModel))
             logWindow = win

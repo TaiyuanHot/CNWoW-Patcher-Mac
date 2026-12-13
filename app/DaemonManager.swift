@@ -23,16 +23,6 @@ enum LegacyDaemonRegistrationStatus: Equatable {
         case .unknown:          return "unknown"
         }
     }
-
-    var displayText: String {
-        switch self {
-        case .enabled:          return "系统已批准"
-        case .requiresApproval: return "等待系统登录项批准"
-        case .notRegistered:    return "未在系统注册"
-        case .notFound:         return "未安装"
-        case .unknown:          return "未检测"
-        }
-    }
 }
 
 /// M02: Decoupled launch-window policy — Dock visibility & launch-window visibility are 100% independent.
@@ -955,18 +945,18 @@ struct DaemonLifecycleSession {
         }
         switch controls.primaryAction {
         case .reinstall:
-            return BottomHint(text: "已检测到后台服务，可先点击「重新连接」，或在「设置」中重装服务", tone: .muted)
+            return BottomHint(text: "已检测到后台服务，可先在菜单栏「重新连接后台」，或点击右下角「重装后台服务」", tone: .muted)
         case .install, .update:
             return BottomHint(
                 text: bnetRunning
                     ? "完成后台服务安装后，从战网启动游戏即可自动生效"
-                    : "完成后台服务安装后，正常从战网启动游戏即可自动生效",
+                    : "完成后台服务安装后，点击上方「打开战网」正常进入游戏即可自动生效",
                 tone: bnetRunning ? .gold : .muted
             )
         case .newerDaemon:
-            return BottomHint(text: "后台版本需核对，请在「设置」中查看版本信息后决定操作", tone: .orange)
+            return BottomHint(text: "后台版本需核对，请在日志或发布页核对版本信息后再操作", tone: .orange)
         case .busy, .uninstall:
-            return BottomHint(text: "后台服务暂未连接，可稍候或尝试重新连接", tone: .muted)
+            return BottomHint(text: "后台服务暂未连接，可稍候或在菜单栏点击「重新连接后台」", tone: .muted)
         }
     }
 
@@ -1130,11 +1120,11 @@ struct DaemonLifecycleSession {
                     let tmoNote = daemonHandshakeTimedOut ? "；上次安装校验超时" : ""
                     statusText = "后台服务已断开（上次识别为未知版本 \(formattedLastSeenVersion)\(tmoNote)），请核对后决定是否重装或卸载"
                 } else if daemonHandshakeTimedOut && installed {
-                    statusText = "后台服务已注册但未就绪，可先尝试重新连接，或在设置中重装/卸载"
+                    statusText = "后台服务已注册但未就绪，可先在菜单栏重连，或点击右下角「重装后台服务」"
                 } else if installed {
-                    statusText = "后台服务已安装但未连接，可先点击「重新连接」或在设置中重装"
+                    statusText = "检测到未连接的后台服务，可在菜单栏重连，或点击右下角「重装后台服务」"
                 } else {
-                    statusText = "请点击「安装后台服务」（仅需输入一次密码，后续开机静默生效）"
+                    statusText = "请点击右下角「安装后台服务」（仅需输入一次密码）"
                 }
             case .restricted:
                 sipText = "SIP 调试：未放行"

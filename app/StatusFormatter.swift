@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3013
+let kExpectedHelperBuild  = 3014
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -15,21 +15,6 @@ let kPrivilegedHelperPath = "/Library/PrivilegedHelperTools/com.cnwow.patcher.he
 let kMaintLockDir         = "/var/run/cnwow-patcher-maint.lock"
 let kHideDockKey          = "CNWoWHideDockIcon"
 let kLaunchMinimizedKey   = "CNWoWLaunchMinimized"
-let kAppearanceModeKey    = "CNWoWAppearanceMode"
-
-enum AppAppearanceMode: String, CaseIterable, Equatable {
-    case system = "system"
-    case light  = "light"
-    case dark   = "dark"
-
-    var displayTitle: String {
-        switch self {
-        case .system: return "跟随系统"
-        case .light:  return "浅色"
-        case .dark:   return "深色"
-        }
-    }
-}
 
 // MARK: - SemVer Parsing & Comparison (R16: prevents reverse-downgrade prompts against newer daemons)
 struct SemVer: Equatable, Comparable {

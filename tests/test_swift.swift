@@ -3271,7 +3271,7 @@ func testHelperClientSecurityAndEofFraming() {
                   "Case 7p-closed timeout completed full disconnected rendering without exclusivity trap")
             check(hostA.logs.contains(where: { $0.contains("5 秒内未返回握手") }),
                   "Case 7p-closed warning logged")
-            check(hostA.lblStatus.stringValue == "后台服务已注册但未就绪，可先尝试重新连接，或在设置中重装/卸载" &&
+            check(hostA.lblStatus.stringValue == "后台服务已注册但未就绪，可先在菜单栏重连，或点击右下角「重装后台服务」" &&
                   hostA.lblHelper.stringValue == "后台服务：未连接" &&
                   hostA.menuInfoItem.title == "CN-WoW Patcher · 未连接",
                   "Case 7p-closed status clearly shows daemon not ready (got status=\(hostA.lblStatus.stringValue), helper=\(hostA.lblHelper.stringValue))")
@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3012)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3014)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -5975,20 +5975,31 @@ func testR44R47R50AndMacNativeM01ToM06() {
         check(rb.shouldAttempt(monoNow: 40) && rb.consecutiveFailures == 0, "M06 reset restores immediate attempt")
     }
 
-    // 6. R50 & SettingsWindowView/LogWindowView Aqua + Dark Aqua rendering smoke test
+    // 6. R50 & ControlCenterView/LogWindowView locked-Dark rendering smoke test
     do {
         _ = NSApplication.shared
         let vm = PatcherViewModel()
-        let settingsHost = NSHostingView(rootView: SettingsWindowView(model: vm))
-        settingsHost.frame = NSRect(x: 0, y: 0, width: 448, height: 420)
-        settingsHost.layoutSubtreeIfNeeded()
-        check(settingsHost.fittingSize.height > 200, "SettingsWindowView renders cleanly: \(settingsHost.fittingSize)")
+        vm.isSocketOpen = false
+        vm.registrationStatus = .requiresApproval
+        vm.lastKnownUpdatedTime = "09:15"
+        vm.lastKnownCards = [
+            InstanceCardItem(
+                id: 1, ordinal: 1, flavor: "retail", flavorLabel: "正式服", launchTime: "09:10",
+                stateBadge: "上次已验证", stateTone: .gray, extraBadge: nil, extraTone: .gray,
+                detail: "上次确认于 09:10:02 · 12.0", isStale: true
+            )
+        ]
+        let mainHost = NSHostingView(rootView: ControlCenterView(model: vm))
+        mainHost.frame = NSRect(x: 0, y: 0, width: 444, height: 420)
+        mainHost.layoutSubtreeIfNeeded()
+        check(mainHost.fittingSize.width >= 440 && mainHost.fittingSize.height > 260,
+              "ControlCenterView locked-Dark renders cleanly: \(mainHost.fittingSize)")
 
         vm.logEntries = [LogEntry(id: 1, text: "[系统] 测试日志")]
         let logHost = NSHostingView(rootView: LogWindowView(model: vm))
-        logHost.frame = NSRect(x: 0, y: 0, width: 640, height: 380)
+        logHost.frame = NSRect(x: 0, y: 0, width: 620, height: 390)
         logHost.layoutSubtreeIfNeeded()
-        check(logHost.fittingSize.width >= 600, "LogWindowView renders cleanly: \(logHost.fittingSize)")
+        check(logHost.fittingSize.width >= 560, "LogWindowView renders cleanly: \(logHost.fittingSize)")
     }
 
     print("  [OK] R44/R47/R50 + M01-M06 (conflict vs write-fail, offline hints, Login Items status, decoupled launch policy, visibleFrame clamp, LogEntry 205-wrap, ReconnectBackoff) passed")
