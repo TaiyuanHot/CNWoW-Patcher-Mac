@@ -29,8 +29,12 @@
  * Keep this internal header minimal so compiler visibility enforces module isolation.
  */
 
+/* 64-bit macOS (arm64) enforces a 4 GB __PAGEZERO segment (0x0 .. 0x100000000).
+ * No valid user-space Mach-O or heap pointer can ever exist below 0x100000000ULL;
+ * using macOS's native 4 GB floor excludes 32-bit scalar fields such as IEEE-754
+ * float load_factor 1.0f (0x000000003F800000) inside Retail g_LocaleDB. */
 static inline bool cnwow_int_is_valid_user_ptr(uint64_t ptr) {
-    return (ptr >= 0x10000ULL && ptr < 0x0001000000000000ULL && (ptr & 7ULL) == 0ULL);
+    return (ptr >= 0x100000000ULL && ptr < 0x0001000000000000ULL && (ptr & 7ULL) == 0ULL);
 }
 
 /* Read & validate current integer value of overrideArchive CVar* at cvar_slot_addr (-1 if invalid). */

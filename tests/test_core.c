@@ -3495,14 +3495,27 @@ int main(int argc, char **argv) {
             cnwow_retail_bfs_result_t r_genuine_short;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar_mid, root_va, 1, 64, 1024, &r_genuine_short);
 
+            /* 7g-7 (macOS 4GB __PAGEZERO scalar regression): Real Retail g_LocaleDB contains IEEE-754
+             * float 1.0f (0x000000003F800000) at +0x90/+0xb0/+0x108/... which MUST be ignored by the
+             * native 64-bit __PAGEZERO floor (< 0x100000000ULL) with 0 child_read_failures! */
+            write_u64(amem + 0x1000 + 0x58, c1_va);
+            write_u64(amem + 0x1000 + 0x60, 0ULL);
+            write_u64(amem + 0x1000 + 0x90, 0x000000003F800000ULL);
+            write_u64(amem + 0x1000 + 0xB0, 0x000000003F400000ULL);
+            write_u64(amem + 0x1000 + 0x108, 0x00000000FFFFF000ULL);
+            cnwow_retail_bfs_result_t r_pagezero;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_pagezero);
+
             int ok7g = (r_both.count == 2 && r_both.child_read_failures == 0 && r_both.dependent_read_failures == 0 &&
                         r_child_fail.count == 1 && r_child_fail.child_read_failures == 1 && r_child_fail.dependent_read_failures == 0 &&
                         r_dep_fail.count == 1 && r_dep_fail.dependent_read_failures == 1 &&
                         r_root_short.count == 1 && r_root_short.root_short_read &&
                         r_page_edge.count == 1 && r_page_edge.child_page_end_clamps == 1 && r_page_edge.child_short_reads == 0 &&
                         r_page_edge.items[0].desc_addr == edge_child_va + 0x98ULL &&
-                        r_genuine_short.child_short_reads == 1 && r_genuine_short.child_page_end_clamps == 0);
-            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d(clamp=%llu,short=%llu) mid_short=%llu\n",
+                        r_genuine_short.child_short_reads == 1 && r_genuine_short.child_page_end_clamps == 0 &&
+                        r_pagezero.count == 1 && r_pagezero.child_read_failures == 0 &&
+                        r_pagezero.child_short_reads == 0 && r_pagezero.nodes_visited == 2ULL);
+            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d(clamp=%llu,short=%llu) mid_short=%llu pg0_cfail=%llu\n",
                    ok7g, r_both.count,
                    (unsigned long long)r_child_fail.child_read_failures,
                    (unsigned long long)r_dep_fail.dependent_read_failures,
@@ -3510,7 +3523,8 @@ int main(int argc, char **argv) {
                    r_page_edge.count,
                    (unsigned long long)r_page_edge.child_page_end_clamps,
                    (unsigned long long)r_page_edge.child_short_reads,
-                   (unsigned long long)r_genuine_short.child_short_reads);
+                   (unsigned long long)r_genuine_short.child_short_reads,
+                   (unsigned long long)r_pagezero.child_read_failures);
             if (!ok7g) fails++;
             free(amem);
         }
