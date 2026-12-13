@@ -108,6 +108,36 @@ final class PatcherViewModel: ObservableObject {
         return "注意：上次记录已达追踪上限，部分运行窗口可能未完整列出"
     }
 
+    /// M07: Compute log window target origin only when opening for the first time / hidden or unreachable off-screen.
+    /// Returns `nil` when the log window is already visible and intersects any active display so ⌘F preserves user placement.
+    static func resolvedLogWindowOrigin(
+        currentOrigin: CGPoint,
+        logSize: CGSize,
+        isVisible: Bool,
+        mainFrame: CGRect,
+        hostVisibleFrame: CGRect?,
+        allVisibleFrames: [CGRect]
+    ) -> CGPoint? {
+        if isVisible {
+            let currentRect = CGRect(origin: currentOrigin, size: logSize)
+            if allVisibleFrames.contains(where: { $0.intersects(currentRect) }) {
+                return nil
+            }
+        }
+        var pt = mainFrame.origin
+        pt.x += mainFrame.width + 12
+        if let vis = hostVisibleFrame {
+            if pt.x + logSize.width > vis.maxX {
+                pt.x = mainFrame.minX - logSize.width - 12
+            }
+            let maxX = max(vis.minX, vis.maxX - logSize.width)
+            let maxY = max(vis.minY, vis.maxY - logSize.height)
+            pt.x = min(max(pt.x, vis.minX), maxX)
+            pt.y = min(max(pt.y, vis.minY), maxY)
+        }
+        return pt
+    }
+
     static func buildInstanceCards(from st: HelperState, timeZone: TimeZone = .current) -> [InstanceCardItem] {
         guard st.phase == .ready && st.hasInstanceSnapshots && st.negotiationState != .negotiatingV2 else {
             return []

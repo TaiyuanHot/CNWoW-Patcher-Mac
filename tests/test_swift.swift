@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3023)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3024)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6802,6 +6802,181 @@ func testR44R47R50AndMacNativeM01ToM06() {
                 let dDone = StatusFormatter.format(psOn.state, timeZone: utc)
                 check(psOn.state.hasReceivedLegacyState && dDone.text.contains("已生效"),
                       "R67 legacy-complete recovers to active summary: \(dDone.text)")
+            }
+
+            // 23. R68: Base-first live refresh clears maintenance residue on exact exit (Path A: wseq=0 verify timeout; Path B: local-timeout deploy/uninstall cancel)
+            do {
+                final class R68Host: DaemonMaintenanceHost {
+                    var daemonSession = DaemonLifecycleSession()
+                    var isHelperSocketOpen = true
+                    var installed = true
+                    var statusText = ""
+                    var helperText = ""
+                    var hintText = ""
+                    var menuTitle = ""
+                    var trayDesc = ""
+                    var controls = DaemonControlsState(primaryAction: .install, buttonTitle: "", buttonEnabled: true, menuDaemonTitle: "", menuDaemonEnabled: true, menuUninstallHidden: true, menuUninstallEnabled: false)
+                    var logs: [String] = []
+                    func isDaemonInstalled() -> Bool { installed }
+                    func appendMaintenanceLog(_ message: String) { logs.append(message) }
+                    func renderDisconnectedLocalIndicators() {}
+                    func applyDaemonControls(_ ctl: DaemonControlsState) {
+                        controls = ctl
+                        guard isHelperSocketOpen && daemonSession.latestState.isConnected else { return }
+                        let st = daemonSession.latestState
+                        let baseDisp = StatusFormatter.format(st)
+                        let baseHint = StatusFormatter.bottomHint(st)
+                        helperText = StatusFormatter.daemonLabel(st)
+                        statusText = baseDisp.text
+                        hintText = baseHint.text
+                        menuTitle = baseDisp.menuTitle
+                        trayDesc = StatusFormatter.trayAccessibilityDescription(for: st, display: baseDisp)
+                        if let maintText = daemonSession.connectedMaintenanceStatusText() {
+                            helperText = daemonSession.daemonOpInProgress ? "后台服务：维护中…" : "后台校验中…"
+                            statusText = maintText
+                            hintText = "后台服务正在部署与校验，请稍候片刻…"
+                            menuTitle = "CN-WoW Patcher · \(maintText)"
+                            trayDesc = daemonSession.daemonOpInProgress ? "CN-WoW Patcher 后台维护中" : "CN-WoW Patcher 后台校验中"
+                        } else if daemonSession.isNegotiationSyncTimedOut {
+                            let syncText = daemonSession.syncTimedOutStatusText(controls: ctl)
+                            helperText = "后台服务：同步超时"
+                            statusText = syncText
+                            hintText = daemonSession.syncTimedOutBottomHint(controls: ctl).text
+                            menuTitle = "CN-WoW Patcher · \(syncText)"
+                            trayDesc = "CN-WoW Patcher 后台同步超时"
+                        } else if daemonSession.isInitialScanPendingTimedOutOrStale {
+                            let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
+                            helperText = "后台服务：等待首扫…"
+                            statusText = initText
+                            menuTitle = "CN-WoW Patcher · \(initText)"
+                            trayDesc = "CN-WoW Patcher 后台首次扫描中"
+                        }
+                    }
+                }
+
+                // Path A: deploy ok -> READY + HELLO_OK + wseq=0 empty snapshot -> 5s verify timeout (NO next frame!)
+                let hostA = R68Host()
+                _ = hostA.daemonSession.beginInstall(openBattleNetOnReady: false)
+                let planA = hostA.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+                var psA = HelperProtocolSession(); psA.resetForHandshake()
+                _ = psA.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=910\tcaps=inst_v1", now: t0, monoNow: 100.0)
+                _ = psA.ingestLine("HELLO_OK\tproto=2\tepoch=910\tcaps=inst_v1", now: t0, monoNow: 100.1)
+                _ = psA.ingestLine("SNAP_BEGIN\tepoch=910\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 100.2)
+                _ = psA.ingestLine("SNAP_END\tepoch=910\tseq=1\tcount=0", now: t0, monoNow: 100.2)
+                _ = hostA.daemonSession.applyReadyState(psA.state)
+                hostA.refreshDaemonUI()
+                check(hostA.hintText == "后台服务正在部署与校验，请稍候片刻…" && hostA.trayDesc == "CN-WoW Patcher 后台校验中",
+                      "R68 Path A before timeout shows verifying hint & tray desc")
+                let firedA = hostA.handleScheduledVerifyTimeout(expectedGen: planA.verifyGen)
+                check(firedA && hostA.controls.buttonTitle == "卸载后台服务" && hostA.controls.buttonEnabled &&
+                      hostA.daemonSession.canExecuteManualReconnect(installed: true) &&
+                      hostA.hintText == "后台已完成连接，正在执行首次进程扫描，请稍候…" &&
+                      !hostA.hintText.contains("部署与校验") &&
+                      hostA.trayDesc == "CN-WoW Patcher 后台首次扫描中",
+                      "R68 Path A zero-expire MUST immediately clear verifying hint without waiting for next frame: hint=\(hostA.hintText)")
+
+                // Path B: local verify timeout on negotiatingV2 (no client 6.5s timeout yet) -> start deploy/uninstall -> cancel (NO next frame!)
+                for opKind in ["deploy", "uninstall"] {
+                    let hostB = R68Host()
+                    _ = hostB.daemonSession.beginInstall(openBattleNetOnReady: false)
+                    let planB = hostB.daemonSession.applyInstallCompletion(ok: true, stderr: "")
+                    var psB = HelperProtocolSession(); psB.resetForHandshake()
+                    _ = psB.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=911\tcaps=inst_v1", now: t0, monoNow: 200.0)
+                    _ = psB.ingestLine("HELLO_OK\tproto=2\tepoch=911\tcaps=inst_v1", now: t0, monoNow: 200.1)
+                    _ = hostB.daemonSession.applyReadyState(psB.state)
+                    _ = hostB.handleScheduledVerifyTimeout(expectedGen: planB.verifyGen)
+                    check(hostB.daemonSession.isNegotiationSyncTimedOut && hostB.controls.primaryAction == .reinstall,
+                          "R68 Path B(\(opKind)): local timeout enables reinstall")
+                    let okStart = (opKind == "deploy") ? hostB.daemonSession.beginInstall(openBattleNetOnReady: false) : hostB.daemonSession.beginUninstall()
+                    hostB.refreshDaemonUI()
+                    check(okStart && hostB.statusText.contains("正在执行部署或卸载维护") && hostB.trayDesc == "CN-WoW Patcher 后台维护中",
+                          "R68 Path B(\(opKind)): op started shows maintenance")
+                    if opKind == "deploy" {
+                        _ = hostB.daemonSession.applyInstallCompletion(ok: false, stderr: "User canceled")
+                    } else {
+                        _ = hostB.daemonSession.applyUninstallCompletion(ok: false, stderr: "User canceled")
+                    }
+                    hostB.refreshDaemonUI()
+                    check(hostB.statusText == "正在同步后台状态…" &&
+                          hostB.hintText == "正在与后台协商协议并同步首份状态，请稍候…" &&
+                          hostB.menuTitle == "CN-WoW Patcher · 正在同步后台状态…" &&
+                          hostB.trayDesc == "CN-WoW Patcher 正在同步后台状态" &&
+                          !hostB.statusText.contains("维护") && !hostB.hintText.contains("部署与校验"),
+                          "R68 Path B(\(opKind)): immediate cancel clears maintenance residue on exact refresh: status=\(hostB.statusText), hint=\(hostB.hintText)")
+                }
+            }
+
+            // 24. R69: Menu bar tray icon accessibilityDescription accurately reflects live/syncing/stale/idle states
+            do {
+                var ps = HelperProtocolSession(); ps.resetForHandshake()
+                var stHs = HelperState(); stHs.phase = .handshaking
+                check(StatusFormatter.trayAccessibilityDescription(for: stHs) == "CN-WoW Patcher 正在连接后台",
+                      "R69 handshaking must not say 等待游戏启动")
+                check(StatusFormatter.trayAccessibilityDescription(for: HelperState()) == "CN-WoW Patcher 后台未连接",
+                      "R69 disconnected reports 后台未连接")
+                _ = ps.ingestLine("READY\tpid=80\tsip=1\tdaemon=1\tver=2.4.7\tenabled=1", now: t0, monoNow: 500.0)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps.state) == "CN-WoW Patcher 正在等待后台状态",
+                      "R69 legacy-on must not claim 等待游戏启动")
+                _ = ps.ingestLine("STATE\tinvalid=1", now: t0.addingTimeInterval(1), monoNow: 501.0)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps.state) == "CN-WoW Patcher 正在等待后台状态",
+                      "R69 legacy-bad must not claim 等待游戏启动")
+                _ = ps.ingestLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(2), monoNow: 502.0)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps.state) == "CN-WoW Patcher 反和谐已生效",
+                      "R69 legacy-done reports 反和谐已生效")
+
+                var ps2 = HelperProtocolSession(); ps2.resetForHandshake()
+                _ = ps2.ingestLine("READY\tpid=81\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=920\tcaps=inst_v1", now: t0, monoNow: 600.0)
+                _ = ps2.ingestLine("HELLO_OK\tproto=2\tepoch=920\tcaps=inst_v1", now: t0, monoNow: 600.1)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 正在同步后台状态",
+                      "R69 negotiatingV2 reports 正在同步后台状态")
+                _ = ps2.ingestLine("SNAP_BEGIN\tepoch=920\tseq=1\tcount=0\tcap_trunc=0\twseq=0\twage_ms=-1\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0, monoNow: 600.2)
+                _ = ps2.ingestLine("SNAP_END\tepoch=920\tseq=1\tcount=0", now: t0, monoNow: 600.2)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 后台首次扫描中",
+                      "R69 wseq=0 must report 后台首次扫描中, NOT 等待游戏启动")
+                _ = ps2.ingestLine("SNAP_BEGIN\tepoch=920\tseq=2\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(1), monoNow: 601.0)
+                _ = ps2.ingestLine("SNAP_END\tepoch=920\tseq=2\tcount=0", now: t0.addingTimeInterval(1), monoNow: 601.0)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 等待游戏启动",
+                      "R69 valid non-stale idle reports 等待游戏启动")
+                _ = ps2.ingestLine("SNAP_BEGIN\tepoch=920\tseq=3\tcount=1\tcap_trunc=0\twseq=2\twage_ms=7000\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(8), monoNow: 608.0)
+                _ = ps2.ingestLine("INST\tepoch=920\tseq=3\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: t0.addingTimeInterval(8), monoNow: 608.0)
+                _ = ps2.ingestLine("SNAP_END\tepoch=920\tseq=3\tcount=1", now: t0.addingTimeInterval(8), monoNow: 608.0)
+                check(StatusFormatter.trayAccessibilityDescription(for: ps2.state) == "CN-WoW Patcher 后台暂未更新",
+                      "R69 stale snapshot with cards must report 后台暂未更新, NOT 等待游戏启动")
+                var stPaused = ps2.state; stPaused.isStateStale = false; stPaused.gameRunning = false; stPaused.enabled = false
+                check(StatusFormatter.trayAccessibilityDescription(for: stPaused) == "CN-WoW Patcher 反和谐已暂停",
+                      "R69 paused reports 反和谐已暂停")
+            }
+
+            // 25. M07: Log window positioning preserves user placement when already visible on-screen, docks when hidden or off-screen
+            do {
+                let screenVis = CGRect(x: 0, y: 0, width: 1512, height: 900)
+                let logSize = CGSize(width: 620, height: 390)
+                let mainRight = CGRect(x: 74, y: 138, width: 444, height: 400)
+                // Visible & on-screen user-moved position -> returns nil (DO NOT move on ⌘F!)
+                let keepPos = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: 832, y: 405), logSize: logSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis]
+                )
+                check(keepPos == nil, "M07 visible on-screen log window keeps user placement on ⌘F")
+                // Visible but off-screen (e.g. unplugged monitor) -> recovers cleanly beside main window
+                let recoverPos = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: -1100, y: 405), logSize: logSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis]
+                )
+                check(recoverPos == CGPoint(x: 530, y: 138), "M07 off-screen log window recovers to (530, 138): \(String(describing: recoverPos))")
+                // First open / hidden with room on right -> docks right
+                let dockRight = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: .zero, logSize: logSize, isVisible: false,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis]
+                )
+                check(dockRight == CGPoint(x: 530, y: 138), "M07 hidden log window docks right (530, 138)")
+                // Hidden with main window near right edge -> docks left
+                let mainNearRight = CGRect(x: 1020, y: 138, width: 444, height: 400)
+                let dockLeft = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: .zero, logSize: logSize, isVisible: false,
+                    mainFrame: mainNearRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis]
+                )
+                check(dockLeft == CGPoint(x: 388, y: 138), "M07 hidden log window near right edge docks left (388, 138): \(String(describing: dockLeft))")
             }
         }
 

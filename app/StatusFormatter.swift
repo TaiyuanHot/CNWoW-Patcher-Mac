@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3023
+let kExpectedHelperBuild  = 3024
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -960,6 +960,50 @@ enum StatusFormatter {
         default:
             let text = "检测到运行中游戏 (\(st.procCount) 个进程，状态未知)"
             return DisplayStatus(text: text, tone: .orange, trayMode: .ready, menuTitle: "CN-WoW Patcher · \(text)")
+        }
+    }
+
+    /// R69: State-accurate accessibility description for the menu bar tray icon (decoupled from the 3 visual TrayMode styles).
+    /// Only reports "等待游戏启动" once an authoritative, non-stale idle snapshot confirms no game is running.
+    static func trayAccessibilityDescription(for st: HelperState, display: DisplayStatus? = nil) -> String {
+        if st.phase == .handshaking {
+            return "CN-WoW Patcher 正在连接后台"
+        }
+        if st.phase != .ready {
+            return "CN-WoW Patcher 后台未连接"
+        }
+        if st.protocolIncompatible || st.isDaemonVersionUnknown {
+            return "CN-WoW Patcher 后台版本需核对"
+        }
+        if st.negotiationState == .negotiatingV2 {
+            return st.initialSyncTimedOut ? "CN-WoW Patcher 后台同步超时" : "CN-WoW Patcher 正在同步后台状态"
+        }
+        if st.isStateStale {
+            return "CN-WoW Patcher 后台暂未更新"
+        }
+        if st.negotiationState == .v2Ready && !st.hasCompletedInitialScan {
+            return "CN-WoW Patcher 后台首次扫描中"
+        }
+        switch st.sipStatus {
+        case .restricted, .unknown:
+            return "CN-WoW Patcher SIP 状态异常"
+        case .allowed:
+            break
+        }
+        if st.negotiationState == .v1Settled && !st.hasReceivedLegacyState {
+            return st.enabled ? "CN-WoW Patcher 正在等待后台状态" : "CN-WoW Patcher 反和谐已暂停"
+        }
+        if !st.gameRunning {
+            return st.enabled ? "CN-WoW Patcher 等待游戏启动" : "CN-WoW Patcher 反和谐已暂停"
+        }
+        let disp = display ?? format(st)
+        switch disp.trayMode {
+        case .active:
+            return "CN-WoW Patcher 反和谐已生效"
+        case .paused:
+            return "CN-WoW Patcher 反和谐已暂停"
+        case .ready:
+            return "CN-WoW Patcher 状态待确认"
         }
     }
 

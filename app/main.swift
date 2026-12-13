@@ -390,7 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
-            btn.image = makeTrayImage(mode: .ready)
+            btn.image = makeTrayImage(mode: .ready, accessibilityDescription: "CN-WoW Patcher")
             btn.toolTip = "CN-WoW Patcher \(kAppVersion)"
         }
         let menu = NSMenu()
@@ -473,7 +473,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     /// T1 refined vector linear shield + W glyph with transparent-cutout corner status dot for Dark & Light Retina menu bars.
-    private func makeTrayImage(mode: TrayMode) -> NSImage {
+    /// R69: Keep the 3 visual TrayMode styles while binding accessibilityDescription to the actual state (never assume idle).
+    private func makeTrayImage(mode: TrayMode, accessibilityDescription: String? = nil) -> NSImage {
         let sz = NSSize(width: 18, height: 18)
         let img = NSImage(size: sz, flipped: false) { _ in
             let inkAlpha: CGFloat = (mode == .paused) ? 0.56 : 0.94
@@ -530,10 +531,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return true
         }
         img.isTemplate = false
-        switch mode {
-        case .active: img.accessibilityDescription = "CN-WoW Patcher 反和谐已生效"
-        case .ready:  img.accessibilityDescription = "CN-WoW Patcher 等待游戏启动"
-        case .paused: img.accessibilityDescription = "CN-WoW Patcher 已暂停或未连接"
+        if let desc = accessibilityDescription, !desc.isEmpty {
+            img.accessibilityDescription = desc
+        } else {
+            switch mode {
+            case .active: img.accessibilityDescription = "CN-WoW Patcher 反和谐已生效"
+            case .ready:  img.accessibilityDescription = "CN-WoW Patcher"
+            case .paused: img.accessibilityDescription = "CN-WoW Patcher 已暂停或未连接"
+            }
         }
         return img
     }
@@ -667,7 +672,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appMenuQuitItem?.title = quitTitle
         statusMenuDiskPermItem?.isHidden = true
         statusMenuRevealHelperItem?.isHidden = viewModel.externalWoWVolumes.isEmpty
-        statusItem.button?.image = makeTrayImage(mode: .paused)
+        let discTrayDesc: String
+        if daemonSession.daemonOpInProgress {
+            discTrayDesc = "CN-WoW Patcher 后台维护中"
+        } else if daemonSession.pendingDaemonVerify {
+            discTrayDesc = "CN-WoW Patcher 后台校验中"
+        } else if regStatus == .requiresApproval {
+            discTrayDesc = "CN-WoW Patcher 等待系统批准"
+        } else {
+            discTrayDesc = "CN-WoW Patcher 后台未连接"
+        }
+        statusItem.button?.image = makeTrayImage(mode: .paused, accessibilityDescription: discTrayDesc)
         statusMenuInfoItem.title = ind.menuInfoTitle
         updateTrayInstanceItems(HelperState())
         resizeMainWindowToFit()
@@ -733,7 +748,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.instanceCards = []
             viewModel.hintText = hint.text
             viewModel.hintTone = hint.tone
-            statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
+            statusItem.button?.image = makeTrayImage(
+                mode: disp.trayMode,
+                accessibilityDescription: StatusFormatter.trayAccessibilityDescription(for: st, display: disp)
+            )
             statusMenuInfoItem.title = disp.menuTitle
             updateTrayInstanceItems(st)
             updateDaemonButtonTitle()
@@ -817,7 +835,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         statusMenuDiskPermItem?.isHidden = !st.hasPermDenied
         statusMenuRevealHelperItem?.isHidden = !st.hasPermDenied && viewModel.externalWoWVolumes.isEmpty
-        statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
+        statusItem.button?.image = makeTrayImage(
+            mode: disp.trayMode,
+            accessibilityDescription: StatusFormatter.trayAccessibilityDescription(for: st, display: disp)
+        )
         statusMenuInfoItem.title = disp.menuTitle
         updateTrayInstanceItems(st)
         updateDaemonButtonTitle()
@@ -870,10 +891,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuReconnectItem?.isHidden = !canReconnect
         statusMenuReconnectItem?.isEnabled = canReconnect
 
-        let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
-        if daemonSession.latestState.isConnected, let maintText = daemonSession.connectedMaintenanceStatusText() {
-            // R61: Connected maintenance (deploy/uninstall/verify) overrides stale sync-timeout or normal text
-            // so panel title, hint, and tray menu never recommend disabled/hidden recovery controls.
+        guard isHelperSocketOpen && daemonSession.latestState.isConnected else { return }
+
+        // R68 + R69: Always rebuild the complete base live display FIRST, then apply at most one
+        // active override (maintenance / sync timeout / initial-scan pending). This ensures exiting
+        // maintenance (verify timeout, cancel, or failure) restores title, helper, hint, menu, and
+        // tray icon accessibility on the exact same refresh without waiting for a subsequent frame.
+        let st = daemonSession.latestState
+        let baseHelper = connectedHelperDisplay(for: st)
+        let baseDisp = StatusFormatter.format(st)
+        let baseHint = StatusFormatter.bottomHint(st)
+        viewModel.helperText = baseHelper.text
+        viewModel.helperTone = baseHelper.tone
+        viewModel.statusText = baseDisp.text
+        viewModel.statusTone = baseDisp.tone
+        viewModel.statusPulse = connectedShouldPulse(for: st)
+        viewModel.hintText = baseHint.text
+        viewModel.hintTone = baseHint.tone
+        statusMenuInfoItem.title = baseDisp.menuTitle
+        statusItem.button?.image = makeTrayImage(
+            mode: baseDisp.trayMode,
+            accessibilityDescription: StatusFormatter.trayAccessibilityDescription(for: st, display: baseDisp)
+        )
+
+        if let maintText = daemonSession.connectedMaintenanceStatusText() {
+            // R61: Connected maintenance overrides live/sync-timeout text so disabled controls are never recommended.
             viewModel.helperText = daemonSession.daemonOpInProgress ? "后台服务：维护中…" : "后台校验中…"
             viewModel.helperTone = .orange
             viewModel.statusText = maintText
@@ -882,17 +924,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.hintText = "后台服务正在部署与校验，请稍候片刻…"
             viewModel.hintTone = .muted
             statusMenuInfoItem.title = "CN-WoW Patcher · \(maintText)"
-        } else if ctl.primaryAction == .busy {
-            if daemonSession.isInitialScanPendingTimedOutOrStale {
-                let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
-                viewModel.helperText = "后台服务：等待首扫…"
-                viewModel.helperTone = .orange
-                viewModel.statusText = initText
-                viewModel.statusTone = .orange
-                viewModel.statusPulse = true
-                statusMenuInfoItem.title = "CN-WoW Patcher · \(initText)"
-            }
-        } else if syncTimedOut {
+            statusItem.button?.image = makeTrayImage(
+                mode: .ready,
+                accessibilityDescription: daemonSession.daemonOpInProgress ? "CN-WoW Patcher 后台维护中" : "CN-WoW Patcher 后台校验中"
+            )
+        } else if daemonSession.isNegotiationSyncTimedOut {
             let syncText = daemonSession.syncTimedOutStatusText(controls: ctl)
             let syncHint = daemonSession.syncTimedOutBottomHint(controls: ctl)
             viewModel.helperText = "后台服务：同步超时"
@@ -903,6 +939,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.hintText = syncHint.text
             viewModel.hintTone = syncHint.tone
             statusMenuInfoItem.title = "CN-WoW Patcher · \(syncText)"
+            statusItem.button?.image = makeTrayImage(mode: .ready, accessibilityDescription: "CN-WoW Patcher 后台同步超时")
         } else if daemonSession.isInitialScanPendingTimedOutOrStale {
             let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
             viewModel.helperText = "后台服务：等待首扫…"
@@ -910,20 +947,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             viewModel.statusText = initText
             viewModel.statusTone = .orange
             viewModel.statusPulse = true
+            // Note: baseHint already restored StatusFormatter.bottomHint(st) ("后台已完成连接，正在执行首次进程扫描，请稍候…")
             statusMenuInfoItem.title = "CN-WoW Patcher · \(initText)"
-        } else if isHelperSocketOpen && daemonSession.latestState.isConnected {
-            let st = daemonSession.latestState
-            let helperDisp = connectedHelperDisplay(for: st)
-            let disp = StatusFormatter.format(st)
-            let hint = StatusFormatter.bottomHint(st)
-            viewModel.helperText = helperDisp.text
-            viewModel.helperTone = helperDisp.tone
-            viewModel.statusText = disp.text
-            viewModel.statusTone = disp.tone
-            viewModel.statusPulse = connectedShouldPulse(for: st)
-            viewModel.hintText = hint.text
-            viewModel.hintTone = hint.tone
-            statusMenuInfoItem.title = disp.menuTitle
+            statusItem.button?.image = makeTrayImage(mode: .ready, accessibilityDescription: "CN-WoW Patcher 后台首次扫描中")
         }
     }
 
@@ -1351,18 +1377,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             logWindow = win
         }
         if let lw = logWindow {
-            var pt = mainWindow.frame.origin
-            pt.x += mainWindow.frame.width + 12
-            if let vis = (mainWindow.screen ?? NSScreen.main)?.visibleFrame {
-                if pt.x + lw.frame.width > vis.maxX {
-                    pt.x = mainWindow.frame.minX - lw.frame.width - 12
-                }
-                let maxX = max(vis.minX, vis.maxX - lw.frame.width)
-                let maxY = max(vis.minY, vis.maxY - lw.frame.height)
-                pt.x = min(max(pt.x, vis.minX), maxX)
-                pt.y = min(max(pt.y, vis.minY), maxY)
+            // M07: Preserve user's placement when the log window is already visible and reachable on any screen;
+            // reposition beside the main panel only on first open, reopen from hidden, or off-screen recovery.
+            if let pt = PatcherViewModel.resolvedLogWindowOrigin(
+                currentOrigin: lw.frame.origin,
+                logSize: lw.frame.size,
+                isVisible: lw.isVisible,
+                mainFrame: mainWindow.frame,
+                hostVisibleFrame: (mainWindow.screen ?? NSScreen.main)?.visibleFrame,
+                allVisibleFrames: NSScreen.screens.map(\.visibleFrame)
+            ) {
+                lw.setFrameOrigin(pt)
             }
-            lw.setFrameOrigin(pt)
             NSApp.activate(ignoringOtherApps: true)
             lw.makeKeyAndOrderFront(nil)
         }
