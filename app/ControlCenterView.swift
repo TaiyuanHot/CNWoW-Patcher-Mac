@@ -49,6 +49,7 @@ final class PatcherViewModel: ObservableObject {
     @Published var instanceCards: [InstanceCardItem] = []
     @Published var lastKnownCards: [InstanceCardItem] = []
     @Published var lastKnownUpdatedTime: String? = nil
+    @Published var lastKnownToggleEnabled: Bool? = nil
     @Published var showSIPGuide = false
     @Published var togglePendingLabel: String? = nil
     @Published var toggleFeedback: String? = nil
@@ -82,6 +83,17 @@ final class PatcherViewModel: ObservableObject {
 
     var canToggleEnable: Bool {
         state.isControlsEnabled
+    }
+
+    /// M04: Honest VoiceOver toggle value distinguishing live enabled/paused vs disconnected cold/historical state.
+    var toggleAccessibilityValue: String {
+        if state.isConnected {
+            return state.enabled ? "已启用" : "已暂停"
+        }
+        if let prev = lastKnownToggleEnabled {
+            return prev ? "未连接（上次已启用）" : "未连接（上次已暂停）"
+        }
+        return "尚未连接"
     }
 
     static func buildInstanceCards(from st: HelperState, timeZone: TimeZone = .current) -> [InstanceCardItem] {
@@ -142,9 +154,8 @@ final class PatcherViewModel: ObservableObject {
                 default:               badge = "上次记录"
                 }
                 var detailParts: [String] = []
-                if inst.confirmEpoch > 0 {
-                    let cStr = StatusFormatter.formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
-                    detailParts.append("上次确认于 \(cStr)")
+                if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: true, compactCard: true, timeZone: timeZone) {
+                    detailParts.append(tsText)
                 }
                 if inst.flavor == "retail", let rp = inst.retailPatch {
                     let rd = StatusFormatter.retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
@@ -176,23 +187,19 @@ final class PatcherViewModel: ObservableObject {
             case "active":
                 badge = "反和谐已验证"
                 tone = .green
-                var scopeRetailProblem = false
                 if inst.flavor == "retail", let rp = inst.retailPatch {
                     let rd = StatusFormatter.retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
                     extraBadge = rd.label
                     if rd.isProblem || rd.isUnknown {
                         extraTone = (rp == 3) ? .red : .orange
-                        scopeRetailProblem = true
                     } else if rd.isFinalConfirmed {
                         extraTone = .green
                     } else {
                         extraTone = .gray // blue progress badge rendered specially
-                        scopeRetailProblem = true
                     }
                 }
-                if inst.confirmEpoch > 0 {
-                    let cStr = StatusFormatter.formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
-                    detailParts.append(scopeRetailProblem ? "反和谐核对于 \(cStr)" : "确认于 \(cStr)")
+                if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: false, compactCard: true, timeZone: timeZone) {
+                    detailParts.append(tsText)
                 } else {
                     detailParts.append("overrideArchive = 0")
                 }
@@ -200,6 +207,20 @@ final class PatcherViewModel: ObservableObject {
                 badge = "已锁定(未读回)"
                 tone = .orange
                 detailParts.append("默认值已写入，未读回 CVar 验证")
+                if inst.flavor == "retail", let rp = inst.retailPatch {
+                    let rd = StatusFormatter.retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
+                    extraBadge = rd.label
+                    if rd.isProblem || rd.isUnknown {
+                        extraTone = (rp == 3) ? .red : .orange
+                    } else if rd.isFinalConfirmed {
+                        extraTone = .green
+                        if let tsText = StatusFormatter.formatInstanceTimestamp(inst, historical: false, compactCard: true, timeZone: timeZone) {
+                            detailParts.append(tsText)
+                        }
+                    } else {
+                        extraTone = .gray
+                    }
+                }
             case "need_restart":
                 badge = "需重启"
                 tone = .orange
@@ -455,7 +476,7 @@ struct ControlCenterView: View {
                         .labelsHidden()
                         .disabled(!model.canToggleEnable)
                         .accessibilityLabel("反和谐总开关")
-                        .accessibilityValue(model.state.enabled ? "已启用" : "已暂停")
+                        .accessibilityValue(model.toggleAccessibilityValue)
                         .help("一键暂停或启用反和谐（仅影响后台此后新识别的游戏窗口，已接管窗口保持现状，无需卸载后台服务）")
                     }
                 }

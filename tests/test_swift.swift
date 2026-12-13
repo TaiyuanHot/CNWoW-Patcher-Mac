@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3020)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3021)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6249,6 +6249,220 @@ func testR44R47R50AndMacNativeM01ToM06() {
                 let pCards = PatcherViewModel.buildInstanceCards(from: stPausedInst, timeZone: TimeZone(secondsFromGMT: 0)!)
                 check(pCards.count == 1 && pCards[0].detail.contains("后台识别时") && !pCards[0].detail.contains("启动时"),
                       "R52 paused instance card uses recognition-time basis: \(pCards[0].detail)")
+            }
+
+            // 13. R61: Exported diagnostics summary strictly matches System Registration status & never recommends hidden controls
+            do {
+                let dReq = DiagnosticsBuilder.buildReport(
+                    state: HelperState(), cachedLocalSIP: .allowed, daemonInstalled: true,
+                    macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                    localBattleNetRunning: false, registrationStatus: .requiresApproval, now: t0, timeZone: utc
+                )
+                check(dReq.contains("System Registration: requires_approval") &&
+                      dReq.contains("Summary: 后台服务等待系统批准") &&
+                      dReq.contains("无需重装") &&
+                      !dReq.contains("可点击「重装后台服务」"),
+                      "R61 requires_approval diagnostic summary guides to System Settings without hidden Reinstall: \(dReq)")
+
+                let dEn = DiagnosticsBuilder.buildReport(
+                    state: HelperState(), cachedLocalSIP: .allowed, daemonInstalled: true,
+                    macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                    localBattleNetRunning: false, registrationStatus: .enabled, now: t0, timeZone: utc
+                )
+                check(dEn.contains("System Registration: enabled") &&
+                      dEn.contains("Summary: 后台服务未连接（系统已允许运行），可先在菜单栏「重新连接后台」"),
+                      "R61 enabled disconnected summary prioritizes menu-bar reconnect: \(dEn)")
+
+                for reg in [LegacyDaemonRegistrationStatus.notRegistered, .notFound] {
+                    let dNR = DiagnosticsBuilder.buildReport(
+                        state: HelperState(), cachedLocalSIP: .allowed, daemonInstalled: true,
+                        macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                        localBattleNetRunning: false, registrationStatus: reg, now: t0, timeZone: utc
+                    )
+                    check(dNR.contains("Summary: 后台服务未连接（已安装文件但系统未注册/未找到）") &&
+                          dNR.contains("核对安装状态"),
+                          "R61 \(reg.diagnosticLabel) summary advises checking install/reinstall: \(dNR)")
+                }
+
+                var stHs61 = HelperState(); stHs61.phase = .handshaking
+                let dHs = DiagnosticsBuilder.buildReport(
+                    state: stHs61, cachedLocalSIP: .allowed, daemonInstalled: true,
+                    macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                    localBattleNetRunning: false, registrationStatus: .enabled, now: t0, timeZone: utc
+                )
+                check(dHs.contains("Summary: 正在与后台服务握手验证…"), "R61 handshaking summary preserved: \(dHs)")
+            }
+
+            // 14. R62 (Option 1): Disconnected historical cards strictly preserve same-frame provenance:
+            //     5,999ms fresh updates; 6,000/6,001/7,000ms stale retains prior valid frame; first-frame-stale
+            //     leaves history nil (no Date() fabrication); same-wseq repeat never mixes instances/timestamp;
+            //     fresh recovery updates together; fresh empty exit clears old cards.
+            do {
+                let baseT = Date(timeIntervalSince1970: 1700001001) // 2023-11-14 22:30:01 UTC
+                func makeReadySession() -> (HelperProtocolSession, DaemonLifecycleSession) {
+                    var ps = HelperProtocolSession()
+                    ps.resetForHandshake()
+                    _ = ps.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=700\tcaps=inst_v1", now: baseT, monoNow: 100.0)
+                    _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=700\tcaps=inst_v1", now: baseT, monoNow: 100.1)
+                    let dm = DaemonLifecycleSession()
+                    return (ps, dm)
+                }
+                func sendSnap(_ ps: inout HelperProtocolSession, _ dm: inout DaemonLifecycleSession,
+                              seq: Int, wseq: Int, wageMs: Int, instLine: String?, at: Date, mono: TimeInterval) {
+                    let cnt = instLine == nil ? 0 : 1
+                    let game = instLine == nil ? 0 : 1
+                    let rstate = instLine == nil ? "idle" : "active"
+                    let rpatch = instLine == nil ? 0 : 1
+                    _ = ps.ingestLine("SNAP_BEGIN\tepoch=700\tseq=\(seq)\tcount=\(cnt)\tcap_trunc=0\twseq=\(wseq)\twage_ms=\(wageMs)\tsip=1\tbnet=1\tgame=\(game)\tforever=0\tretail=\(game)\tprocs=\(cnt)\tuncensor=\(rstate)\tfstate=idle\trstate=\(rstate)\tenabled=1\tgear=fast\trpatch=\(rpatch)\tperm=0", now: at, monoNow: mono)
+                    if let il = instLine {
+                        _ = ps.ingestLine(il, now: at, monoNow: mono)
+                    }
+                    let res = ps.ingestLine("SNAP_END\tepoch=700\tseq=\(seq)\tcount=\(cnt)", now: at, monoNow: mono)
+                    if case .state(let st) = res.event {
+                        _ = dm.applyReadyState(st)
+                    }
+                }
+                let inst15 = "INST\tepoch=700\tseq=1\tid=15\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=7\trcov=conflict\trstab=invalidated\tlaunch_ts=1700000100\tconfirm_ts=1700000120"
+                let inst16Seq2 = "INST\tepoch=700\tseq=2\tid=16\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=1\trcov=complete\trstab=confirmed\tlaunch_ts=1700000200\tconfirm_ts=1700000220"
+                let inst16Seq3 = "INST\tepoch=700\tseq=3\tid=16\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=1\trcov=complete\trstab=confirmed\tlaunch_ts=1700000200\tconfirm_ts=1700000220"
+
+                // (a) 5,999ms fresh boundary updates content & timestamp together
+                do {
+                    var (ps, dm) = makeReadySession()
+                    sendSnap(&ps, &dm, seq: 1, wseq: 10, wageMs: 5, instLine: inst15, at: baseT, mono: 101.0)
+                    let t2 = baseT.addingTimeInterval(10)
+                    sendSnap(&ps, &dm, seq: 2, wseq: 11, wageMs: 5999, instLine: inst16Seq2, at: t2, mono: 111.0)
+                    dm.handleDisconnect()
+                    check(dm.lastKnownConnectedState?.instances.first?.id == 16 && dm.lastKnownSnapshotAt == t2,
+                          "R62 5999ms fresh frame updates history content & timestamp together")
+                }
+
+                // (b) 6,000ms & 6,001ms & 7,000ms stale frames MUST retain Frame 1 (id=15 + baseT), then recover cleanly on Frame 3, then clear on empty Frame 4
+                for staleAge in [6000, 6001, 7000] {
+                    var (ps, dm) = makeReadySession()
+                    sendSnap(&ps, &dm, seq: 1, wseq: 10, wageMs: 5, instLine: inst15, at: baseT, mono: 101.0)
+                    let tStale = baseT.addingTimeInterval(121)
+                    sendSnap(&ps, &dm, seq: 2, wseq: 11, wageMs: staleAge, instLine: inst16Seq2, at: tStale, mono: 222.0)
+                    check(dm.lastKnownConnectedState?.instances.first?.id == 15 &&
+                          dm.lastKnownConnectedState?.snapshotSeq == 1 &&
+                          dm.lastKnownSnapshotAt == baseT,
+                          "R62 wage_ms=\(staleAge) stale frame MUST NOT overwrite Frame 1 (id=15) or mismatch timestamp")
+
+                    let tRec = baseT.addingTimeInterval(122)
+                    sendSnap(&ps, &dm, seq: 3, wseq: 12, wageMs: 10, instLine: inst16Seq3, at: tRec, mono: 223.0)
+                    check(dm.lastKnownConnectedState?.instances.first?.id == 16 &&
+                          dm.lastKnownConnectedState?.snapshotSeq == 3 &&
+                          dm.lastKnownSnapshotAt == tRec,
+                          "R62 fresh recovery frame (seq=3) atomically updates id=16 & tRec")
+
+                    let tExit = baseT.addingTimeInterval(130)
+                    sendSnap(&ps, &dm, seq: 4, wseq: 13, wageMs: 10, instLine: nil, at: tExit, mono: 231.0)
+                    dm.handleDisconnect()
+                    check(dm.lastKnownConnectedState?.instances.isEmpty == true &&
+                          PatcherViewModel.buildHistoricalCards(from: dm.lastKnownConnectedState!, timeZone: utc).isEmpty,
+                          "R62 fresh empty exit frame clears historical cards on disconnect")
+                }
+
+                // (c) First frame already stale (7,000ms, never valid) -> NO history card, NO Date() fallback!
+                do {
+                    var (ps, dm) = makeReadySession()
+                    let inst16First = "INST\tepoch=700\tseq=1\tid=16\tflavor=retail\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=1\trcov=complete\trstab=confirmed\tlaunch_ts=1700000200\tconfirm_ts=1700000220"
+                    sendSnap(&ps, &dm, seq: 1, wseq: 10, wageMs: 7000, instLine: inst16First, at: baseT.addingTimeInterval(121), mono: 222.0)
+                    dm.handleDisconnect()
+                    check(dm.lastKnownConnectedState == nil && dm.lastKnownSnapshotAt == nil,
+                          "R62 first-frame-stale leaves history nil with ZERO Date() clock fallback")
+                }
+
+                // (d) Same-wseq repeat (not marked stale, but workerAdvanced==false) MUST NOT mix new window with old timestamp!
+                do {
+                    var (ps, dm) = makeReadySession()
+                    sendSnap(&ps, &dm, seq: 1, wseq: 10, wageMs: 5, instLine: inst15, at: baseT, mono: 101.0)
+                    sendSnap(&ps, &dm, seq: 2, wseq: 10, wageMs: 5, instLine: inst16Seq2, at: baseT.addingTimeInterval(5), mono: 106.0)
+                    dm.handleDisconnect()
+                    check(dm.lastKnownConnectedState?.instances.first?.id == 15 &&
+                          dm.lastKnownSnapshotAt == baseT,
+                          "R62 same-wseq repeat MUST NOT overwrite Frame 1 content with unrenewed timestamp")
+                }
+            }
+
+            // 15. R63: Separate locked (unverified write-only) vs active (verified) timestamps across menu, live card & historical card
+            do {
+                // locked + Retail rpatch in {0, 6, 7}: NEVER "反和谐确认于" or generic "确认于"
+                for (code, cov, stab) in [(0, "na", "na"), (6, "partial", "pending"), (7, "conflict", "invalidated")] {
+                    var stL = stReady; stL.gameRunning = true; stL.hasRetail = true; stL.procCount = 1
+                    stL.instances = [
+                        HelperInstanceState(id: 51, flavor: "retail", state: "locked", needRestart: false, restartReason: "none",
+                                            persisted: true, firstEffect: "locked", retailPatch: code,
+                                            retailCoverage: cov, retailStability: stab,
+                                            launchEpoch: 1700600000, confirmEpoch: 1700600010)
+                    ]
+                    let lineL = StatusFormatter.formatInstanceLine(stL.instances[0], index: 1, timeZone: utc)
+                    let liveL = PatcherViewModel.buildInstanceCards(from: stL, timeZone: utc)
+                    let histL = PatcherViewModel.buildHistoricalCards(from: stL, timeZone: utc)
+                    check(lineL.contains("已锁定(未读回 CVar)") && lineL.contains("记录于 ") &&
+                          !lineL.contains("反和谐确认于") && !lineL.contains(" · 确认于"),
+                          "R63 locked+\(code) menu uses neutral 记录于, never 反和谐确认于: \(lineL)")
+                    check(liveL.count == 1 && liveL[0].stateTone == .orange && liveL[0].detail.contains("未读回 CVar 验证") &&
+                          !liveL[0].detail.contains("确认于"),
+                          "R63 locked+\(code) live card preserves unverified state: \(liveL[0])")
+                    check(histL.count == 1 && histL[0].stateBadge == "上次已锁定" &&
+                          histL[0].detail.contains("上次记录于 ") && !histL[0].detail.contains("上次确认于"),
+                          "R63 locked+\(code) historical card uses 上次记录于: \(histL[0].detail)")
+                }
+
+                // locked + Retail rpatch=1 (complete/confirmed): scope confirmation strictly to loading screen ("载入界面确认于")
+                do {
+                    var stL1 = stReady; stL1.gameRunning = true; stL1.hasRetail = true; stL1.procCount = 1
+                    stL1.instances = [
+                        HelperInstanceState(id: 52, flavor: "retail", state: "locked", needRestart: false, restartReason: "none",
+                                            persisted: true, firstEffect: "locked", retailPatch: 1,
+                                            retailCoverage: "complete", retailStability: "confirmed",
+                                            launchEpoch: 1700600000, confirmEpoch: 1700600010)
+                    ]
+                    let lineL1 = StatusFormatter.formatInstanceLine(stL1.instances[0], index: 1, timeZone: utc)
+                    let liveL1 = PatcherViewModel.buildInstanceCards(from: stL1, timeZone: utc)
+                    let histL1 = PatcherViewModel.buildHistoricalCards(from: stL1, timeZone: utc)
+                    check(lineL1.contains("载入界面确认于 ") && !lineL1.contains(" · 确认于") && !lineL1.contains("反和谐确认于"),
+                          "R63 locked+12.0 menu scopes confirmation strictly to loading screen: \(lineL1)")
+                    check(liveL1.count == 1 && liveL1[0].stateTone == .orange && liveL1[0].extraBadge == "12.0 已确认" &&
+                          liveL1[0].extraTone == .green && liveL1[0].detail.contains("载入界面确认于 "),
+                          "R63 locked+12.0 live card allows orange main + green extra with scoped ts: \(liveL1[0])")
+                    check(histL1.count == 1 && histL1[0].stateBadge == "上次已锁定" &&
+                          histL1[0].detail.contains("上次载入界面确认于 ") && histL1[0].detail.contains("12.0 已确认"),
+                          "R63 locked+12.0 historical card scopes loading-screen ts: \(histL1[0].detail)")
+                }
+
+                // active + Retail conflict (7): live card AND historical card BOTH scope timestamp to anti-censorship!
+                do {
+                    var stAC = stReady; stAC.gameRunning = true; stAC.hasRetail = true; stAC.procCount = 1
+                    stAC.instances = [
+                        HelperInstanceState(id: 53, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+                                            persisted: true, firstEffect: "verified", retailPatch: 7,
+                                            retailCoverage: "conflict", retailStability: "invalidated",
+                                            launchEpoch: 1700600000, confirmEpoch: 1700600010)
+                    ]
+                    let liveAC = PatcherViewModel.buildInstanceCards(from: stAC, timeZone: utc)
+                    let histAC = PatcherViewModel.buildHistoricalCards(from: stAC, timeZone: utc)
+                    check(liveAC[0].detail.contains("反和谐核对于 ") &&
+                          histAC[0].detail.contains("上次反和谐核对于 ") &&
+                          !histAC[0].detail.contains("上次确认于 ") &&
+                          histAC[0].detail.contains("载入界面结果冲突，未能确认"),
+                          "R63 active+conflict historical card keeps scoped 上次反和谐核对于: \(histAC[0].detail)")
+                }
+            }
+
+            // 16. M04: VoiceOver toggleAccessibilityValue distinguishes cold/historical disconnected vs live states
+            do {
+                let vmA11y = PatcherViewModel()
+                check(vmA11y.toggleAccessibilityValue == "尚未连接", "M04 cold disconnected value: \(vmA11y.toggleAccessibilityValue)")
+                vmA11y.lastKnownToggleEnabled = false
+                check(vmA11y.toggleAccessibilityValue == "未连接（上次已暂停）", "M04 disconnected last-paused value")
+                vmA11y.lastKnownToggleEnabled = true
+                check(vmA11y.toggleAccessibilityValue == "未连接（上次已启用）", "M04 disconnected last-enabled value")
+                vmA11y.state.phase = .ready; vmA11y.state.enabled = false
+                check(vmA11y.toggleAccessibilityValue == "已暂停", "M04 live paused value")
+                vmA11y.state.enabled = true
+                check(vmA11y.toggleAccessibilityValue == "已启用", "M04 live enabled value")
             }
         }
 

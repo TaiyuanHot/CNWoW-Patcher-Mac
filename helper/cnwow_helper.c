@@ -14,7 +14,7 @@
 #include <sys/un.h>
 
 #define HELPER_VER        "3.0.0-beta.3"
-#define HELPER_BUILD      3020
+#define HELPER_BUILD      3021
 
 volatile sig_atomic_t g_running = 1;
 

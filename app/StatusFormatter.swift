@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3020
+let kExpectedHelperBuild  = 3021
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -220,6 +220,7 @@ struct HelperState: Equatable {
     var hasCompletedInitialScan = true // Default true for synthetic states; set false on READY until first valid scan/STATE (R18 C22 / R26)
     var serverEpoch: UInt64 = 0
     var snapshotSeq: UInt64 = 0
+    var lastFreshSnapshotSeq: UInt64 = 0 // R62: seq of the exact snapshot that last renewed lastValidSnapshotAt
     var workerTickSeq: UInt64 = 0
     var workerAgeMs: Int64 = -1
     var capTruncated = false
@@ -448,6 +449,47 @@ enum StatusFormatter {
         }
     }
 
+    /// R47 + R63: Unified per-instance timestamp formatter shared by menu lines, live cards, and disconnected historical cards.
+    /// Strictly distinguishes verified anti-censorship (`active`) from unverified write-only (`locked`),
+    /// and scopes loading-screen vs anti-censorship timestamps so disconnected cards never broaden confirmation scope.
+    static func formatInstanceTimestamp(
+        _ inst: HelperInstanceState,
+        historical: Bool,
+        compactCard: Bool = false,
+        timeZone: TimeZone = .current
+    ) -> String? {
+        guard inst.confirmEpoch > 0 else { return nil }
+        let tStr = formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
+        let hasRetailExtra: Bool
+        let retailFinal: Bool
+        if inst.flavor == "retail", let rp = inst.retailPatch {
+            hasRetailExtra = true
+            retailFinal = retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability).isFinalConfirmed
+        } else {
+            hasRetailExtra = false
+            retailFinal = false
+        }
+
+        switch inst.state {
+        case "active":
+            if hasRetailExtra && !retailFinal {
+                if historical { return "上次反和谐核对于 \(tStr)" }
+                return compactCard ? "反和谐核对于 \(tStr)" : "反和谐确认于 \(tStr)"
+            }
+            return historical ? "上次确认于 \(tStr)" : "确认于 \(tStr)"
+        case "locked":
+            // R63: Unverified write-only CVar MUST NEVER claim "反和谐确认于" or generic "确认于".
+            // Only scope to loading-screen confirmation when Retail 12.0 itself is final-confirmed;
+            // otherwise use neutral "记录于" because confirmEpoch is shared across multiple events.
+            if hasRetailExtra && retailFinal {
+                return historical ? "上次载入界面确认于 \(tStr)" : "载入界面确认于 \(tStr)"
+            }
+            return historical ? "上次记录于 \(tStr)" : "记录于 \(tStr)"
+        default:
+            return historical ? "上次记录于 \(tStr)" : nil
+        }
+    }
+
     /// Anonymous per-instance line for status bar menu / detail list (R10/R11/R21/§2.2).
     static func formatInstanceLine(
         _ inst: HelperInstanceState,
@@ -508,17 +550,7 @@ enum StatusFormatter {
             }
         }
 
-        if inst.confirmEpoch > 0 && (inst.state == "active" || inst.state == "locked") {
-            let confirmStr = formatClockTime(Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)), timeZone: timeZone)
-            // R47: Scope confirmation timestamp clearly to anti-censorship when Retail loading screen has an unconfirmed/problem state.
-            let scopeRetailProblem: Bool
-            if inst.flavor == "retail", let rp = inst.retailPatch {
-                let rd = retailPatchDetailV2(rp, coverage: inst.retailCoverage, stability: inst.retailStability)
-                scopeRetailProblem = !rd.isFinalConfirmed
-            } else {
-                scopeRetailProblem = false
-            }
-            let tsLabel = scopeRetailProblem ? "反和谐确认于 \(confirmStr)" : "确认于 \(confirmStr)"
+        if let tsLabel = formatInstanceTimestamp(inst, historical: false, compactCard: false, timeZone: timeZone) {
             return "\(prefix) · \(stateText) · \(tsLabel)"
         }
         return "\(prefix) · \(stateText)"

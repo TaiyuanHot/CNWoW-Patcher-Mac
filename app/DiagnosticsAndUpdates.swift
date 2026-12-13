@@ -174,10 +174,21 @@ enum DiagnosticsBuilder {
             freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_wseq=\(state.workerTickSeq)"
             if state.phase == .handshaking {
                 summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+            } else if !daemonInstalled {
+                summaryText = "后台服务未连接（未安装），请点击右下角「安装后台服务」"
             } else {
-                summaryText = daemonInstalled
-                    ? "后台服务未连接（已安装），可点击「重装后台服务」或在菜单栏卸载"
-                    : "后台服务未连接（未安装），请点击右下角「安装后台服务」"
+                // R61: Match disconnected recovery guidance to System Registration status so exported
+                // diagnostics never contradict the panel or suggest a hidden Reinstall button.
+                switch registrationStatus {
+                case .requiresApproval:
+                    summaryText = "后台服务等待系统批准，请在「系统设置 → 登录项与扩展」允许后台运行，返回后将自动连接（无需重装）"
+                case .enabled:
+                    summaryText = "后台服务未连接（系统已允许运行），可先在菜单栏「重新连接后台」，仍失败时查看日志或重装"
+                case .notRegistered, .notFound:
+                    summaryText = "后台服务未连接（已安装文件但系统未注册/未找到），请核对安装状态，必要时点击「重装后台服务」或在菜单栏卸载"
+                case .unknown:
+                    summaryText = "后台服务未连接（已安装），可点击「重装后台服务」或在菜单栏卸载"
+                }
             }
         }
 

@@ -274,6 +274,8 @@ struct HelperProtocolSession {
             state.hasReceivedLegacyState = false
             state.hasCompletedInitialScan = false
             state.negotiatedProto = 1
+            state.snapshotSeq = 0
+            state.lastFreshSnapshotSeq = 0
             state.instances = []
             state.instanceOrdinals = [:]
             state.capTruncated = false
@@ -608,6 +610,7 @@ struct HelperProtocolSession {
                 lastCommittedWorkerSeq = snap.workerTickSeq
                 state.hasCompletedInitialScan = true
                 state.lastValidSnapshotAt = now
+                state.lastFreshSnapshotSeq = snap.seq
                 lastFreshMonoSec = mono
                 state.isStateStale = false
                 state.staleReason = ""

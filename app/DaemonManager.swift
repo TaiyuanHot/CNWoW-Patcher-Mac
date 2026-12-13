@@ -708,9 +708,22 @@ struct DaemonLifecycleSession {
         lastSeenHelperVersion = st.helperVersion
         lastSeenHelperBuildState = st.helperBuildState
         lastSeenVersionRelation = st.daemonVersionRelation
-        if st.isBusinessReadyForVerify || (st.hasInstanceSnapshots && st.negotiationState == .v2Ready) {
+        // R62 (Option 1): Retain disconnected history strictly from a single fresh, valid frame so
+        // window content and timestamp always share the exact same provenance (never overwrite with
+        // stale or repeated-wseq frames, and never fabricate Date() when no valid frame existed).
+        let isSameFrameFreshV2 = (st.negotiationState == .v2Ready &&
+                                  st.hasInstanceSnapshots &&
+                                  st.hasCompletedInitialScan &&
+                                  !st.isStateStale &&
+                                  st.lastValidSnapshotAt != nil &&
+                                  st.lastFreshSnapshotSeq == st.snapshotSeq)
+        let isSameFrameFreshV1 = (st.negotiationState == .v1Settled &&
+                                  st.hasReceivedLegacyState &&
+                                  !st.isStateStale &&
+                                  st.lastValidSnapshotAt != nil)
+        if st.isBusinessReadyForVerify && (isSameFrameFreshV2 || isSameFrameFreshV1) {
             lastKnownConnectedState = st
-            lastKnownSnapshotAt = st.lastValidSnapshotAt ?? Date()
+            lastKnownSnapshotAt = st.lastValidSnapshotAt
         }
         var logs: [String] = []
         var openBnet = false

@@ -639,6 +639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         if let lastSt = daemonSession.lastKnownConnectedState {
             viewModel.lastKnownCards = PatcherViewModel.buildHistoricalCards(from: lastSt)
+            viewModel.lastKnownToggleEnabled = lastSt.enabled
             if let ts = daemonSession.lastKnownSnapshotAt {
                 let fmt = DateFormatter()
                 fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -650,6 +651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             viewModel.lastKnownCards = []
             viewModel.lastKnownUpdatedTime = nil
+            viewModel.lastKnownToggleEnabled = nil
         }
 
         statusMenuEnableItem?.isEnabled = false
@@ -742,6 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 viewModel.showSIPGuide = true
             }
             let readyPlan = daemonSession.applyReadyState(st)
+            viewModel.lastKnownToggleEnabled = daemonSession.lastKnownConnectedState?.enabled ?? st.enabled
             for msg in readyPlan.logs { appendLog(msg) }
             if readyPlan.shouldOpenBattleNet {
                 client.sendCommand("WAKE")
