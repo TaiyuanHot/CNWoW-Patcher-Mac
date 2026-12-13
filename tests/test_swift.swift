@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3024)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3025)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6822,35 +6822,13 @@ func testR44R47R50AndMacNativeM01ToM06() {
                     func renderDisconnectedLocalIndicators() {}
                     func applyDaemonControls(_ ctl: DaemonControlsState) {
                         controls = ctl
-                        guard isHelperSocketOpen && daemonSession.latestState.isConnected else { return }
-                        let st = daemonSession.latestState
-                        let baseDisp = StatusFormatter.format(st)
-                        let baseHint = StatusFormatter.bottomHint(st)
-                        helperText = StatusFormatter.daemonLabel(st)
-                        statusText = baseDisp.text
-                        hintText = baseHint.text
-                        menuTitle = baseDisp.menuTitle
-                        trayDesc = StatusFormatter.trayAccessibilityDescription(for: st, display: baseDisp)
-                        if let maintText = daemonSession.connectedMaintenanceStatusText() {
-                            helperText = daemonSession.daemonOpInProgress ? "后台服务：维护中…" : "后台校验中…"
-                            statusText = maintText
-                            hintText = "后台服务正在部署与校验，请稍候片刻…"
-                            menuTitle = "CN-WoW Patcher · \(maintText)"
-                            trayDesc = daemonSession.daemonOpInProgress ? "CN-WoW Patcher 后台维护中" : "CN-WoW Patcher 后台校验中"
-                        } else if daemonSession.isNegotiationSyncTimedOut {
-                            let syncText = daemonSession.syncTimedOutStatusText(controls: ctl)
-                            helperText = "后台服务：同步超时"
-                            statusText = syncText
-                            hintText = daemonSession.syncTimedOutBottomHint(controls: ctl).text
-                            menuTitle = "CN-WoW Patcher · \(syncText)"
-                            trayDesc = "CN-WoW Patcher 后台同步超时"
-                        } else if daemonSession.isInitialScanPendingTimedOutOrStale {
-                            let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
-                            helperText = "后台服务：等待首扫…"
-                            statusText = initText
-                            menuTitle = "CN-WoW Patcher · \(initText)"
-                            trayDesc = "CN-WoW Patcher 后台首次扫描中"
-                        }
+                        guard daemonSession.latestState.isConnected else { return }
+                        let ui = daemonSession.resolveConnectedDisplay(controls: ctl)
+                        helperText = ui.helperText
+                        statusText = ui.statusText
+                        hintText = ui.hintText
+                        menuTitle = ui.menuTitle
+                        trayDesc = ui.trayAccessibilityDescription
                     }
                 }
 
@@ -6977,6 +6955,98 @@ func testR44R47R50AndMacNativeM01ToM06() {
                     mainFrame: mainNearRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis]
                 )
                 check(dockLeft == CGPoint(x: 388, y: 138), "M07 hidden log window near right edge docks left (388, 138): \(String(describing: dockLeft))")
+                // Barely-peeking edge slivers (1pt / 12pt / 48pt overlap -> search bar off-screen) rescue back beside main window
+                for peek in [1.0, 12.0, 48.0] {
+                    let sliverOrigin = CGPoint(x: screenVis.maxX - peek, y: 405)
+                    let rescued = PatcherViewModel.resolvedLogWindowOrigin(
+                        currentOrigin: sliverOrigin, logSize: logSize, isVisible: true,
+                        mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [screenVis]
+                    )
+                    check(rescued == CGPoint(x: 530, y: 138), "M07 \(Int(peek))pt edge sliver rescues to (530, 138): \(String(describing: rescued))")
+                }
+                // Secondary monitor full placement stays untouched
+                let leftScreen = CGRect(x: -1440, y: 0, width: 1440, height: 900)
+                let keepSecondary = PatcherViewModel.resolvedLogWindowOrigin(
+                    currentOrigin: CGPoint(x: -1100, y: 405), logSize: logSize, isVisible: true,
+                    mainFrame: mainRight, hostVisibleFrame: screenVis, allVisibleFrames: [leftScreen, screenVis]
+                )
+                check(keepSecondary == nil, "M07 usable placement on secondary monitor stays untouched on ⌘F")
+            }
+
+            // 26. R70: First received positive-wseq snapshot that is already stale (wage_ms >= 6000 or < 0) reports "后台暂未更新", NOT "首次扫描"
+            do {
+                for hasCard in [false, true] {
+                    for wageMs in [-1, 6000, 6001, 7000] {
+                        var ps = HelperProtocolSession(); ps.resetForHandshake()
+                        _ = ps.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=930\tcaps=inst_v1", now: t0, monoNow: 100.0)
+                        _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=930\tcaps=inst_v1", now: t0, monoNow: 100.1)
+                        let cnt = hasCard ? 1 : 0
+                        let unc = hasCard ? "active" : "idle"
+                        let fst = hasCard ? "active" : "idle"
+                        _ = ps.ingestLine("SNAP_BEGIN\tepoch=930\tseq=1\tcount=\(cnt)\tcap_trunc=0\twseq=2\twage_ms=\(wageMs)\tsip=1\tbnet=1\tgame=\(cnt)\tforever=\(cnt)\tretail=0\tprocs=\(cnt)\tuncensor=\(unc)\tfstate=\(fst)\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 100.2)
+                        if hasCard {
+                            _ = ps.ingestLine("INST\tepoch=930\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: t0, monoNow: 100.2)
+                        }
+                        _ = ps.ingestLine("SNAP_END\tepoch=930\tseq=1\tcount=\(cnt)", now: t0, monoNow: 100.2)
+                        var dm = DaemonLifecycleSession(); _ = dm.applyReadyState(ps.state)
+                        let ctl = dm.controlsState(installed: true)
+                        let ui = dm.resolveConnectedDisplay(controls: ctl, timeZone: utc)
+                        check(dm.isFirstPositiveSnapshotStale && dm.canExecuteTrayReconnect &&
+                              ui.helperText == "后台常驻 · 暂未更新" &&
+                              ui.statusText.contains("后台暂未更新") && !ui.statusText.contains("首次扫描") &&
+                              ui.hintText.contains("暂未返回最新有效状态") && !ui.hintText.contains("首次进程扫描") &&
+                              ui.trayAccessibilityDescription == "CN-WoW Patcher 后台暂未更新" &&
+                              dm.lastKnownConnectedState == nil,
+                              "R70 stale first positive wseq (card=\(hasCard), wage=\(wageMs)) reports 后台暂未更新 & keeps reconnect: \(ui)")
+
+                        // Subsequent fresh wseq=3 recovers immediately to valid active or idle
+                        _ = ps.ingestLine("SNAP_BEGIN\tepoch=930\tseq=2\tcount=\(cnt)\tcap_trunc=0\twseq=3\twage_ms=1\tsip=1\tbnet=1\tgame=\(cnt)\tforever=\(cnt)\tretail=0\tprocs=\(cnt)\tuncensor=\(unc)\tfstate=\(fst)\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(2), monoNow: 102.0)
+                        if hasCard {
+                            _ = ps.ingestLine("INST\tepoch=930\tseq=2\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: t0.addingTimeInterval(2), monoNow: 102.0)
+                        }
+                        _ = ps.ingestLine("SNAP_END\tepoch=930\tseq=2\tcount=\(cnt)", now: t0.addingTimeInterval(2), monoNow: 102.0)
+                        _ = dm.applyReadyState(ps.state)
+                        let uiRec = dm.resolveConnectedDisplay(controls: dm.controlsState(installed: true), timeZone: utc)
+                        let expDesc = hasCard ? "CN-WoW Patcher 反和谐已生效" : "CN-WoW Patcher 等待游戏启动"
+                        check(!dm.isFirstPositiveSnapshotStale && !dm.canExecuteTrayReconnect &&
+                              uiRec.trayAccessibilityDescription == expDesc,
+                              "R70 fresh wseq=3 recovery (card=\(hasCard), wage=\(wageMs)): \(uiRec.trayAccessibilityDescription)")
+                    }
+                    // Contrast: fresh 5999ms on first wseq=2 is NOT stale!
+                    var psOk = HelperProtocolSession(); psOk.resetForHandshake()
+                    _ = psOk.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=931\tcaps=inst_v1", now: t0, monoNow: 100.0)
+                    _ = psOk.ingestLine("HELLO_OK\tproto=2\tepoch=931\tcaps=inst_v1", now: t0, monoNow: 100.1)
+                    let cnt = hasCard ? 1 : 0
+                    let unc = hasCard ? "active" : "idle"
+                    let fst = hasCard ? "active" : "idle"
+                    _ = psOk.ingestLine("SNAP_BEGIN\tepoch=931\tseq=1\tcount=\(cnt)\tcap_trunc=0\twseq=2\twage_ms=5999\tsip=1\tbnet=1\tgame=\(cnt)\tforever=\(cnt)\tretail=0\tprocs=\(cnt)\tuncensor=\(unc)\tfstate=\(fst)\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0, monoNow: 100.2)
+                    if hasCard {
+                        _ = psOk.ingestLine("INST\tepoch=931\tseq=1\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: t0, monoNow: 100.2)
+                    }
+                    _ = psOk.ingestLine("SNAP_END\tepoch=931\tseq=1\tcount=\(cnt)", now: t0, monoNow: 100.2)
+                    var dmOk = DaemonLifecycleSession(); _ = dmOk.applyReadyState(psOk.state)
+                    let uiOk = dmOk.resolveConnectedDisplay(controls: dmOk.controlsState(installed: true), timeZone: utc)
+                    let expOk = hasCard ? "CN-WoW Patcher 反和谐已生效" : "CN-WoW Patcher 等待游戏启动"
+                    check(!dmOk.isFirstPositiveSnapshotStale && uiOk.trayAccessibilityDescription == expOk,
+                          "R70 5999ms boundary (card=\(hasCard)) is fresh: \(uiOk.trayAccessibilityDescription)")
+                }
+            }
+
+            // 27. R71: Manual reconnect failure warning log never recommends hidden Reinstall when requiresApproval or absent
+            do {
+                let wReq = DaemonLifecycleSession.reconnectFailureWarningLog(installed: true, registrationStatus: .requiresApproval)
+                check(wReq.contains("无需重装") && !wReq.contains("可点击右下角「重装"),
+                      "R71 requires_approval log never points to hidden reinstall: \(wReq)")
+                let wAbs = DaemonLifecycleSession.reconnectFailureWarningLog(installed: false, registrationStatus: .notFound)
+                check(wAbs.contains("安装后台服务") && !wAbs.contains("重装后台服务"),
+                      "R71 absent files log points to install, not reinstall: \(wAbs)")
+                let wEn = DaemonLifecycleSession.reconnectFailureWarningLog(installed: true, registrationStatus: .enabled)
+                check(wEn.contains("重新连接后台服务失败"), "R71 enabled log reports failure cleanly: \(wEn)")
+                for reg in [LegacyDaemonRegistrationStatus.notRegistered, .notFound, .unknown] {
+                    let wOther = DaemonLifecycleSession.reconnectFailureWarningLog(installed: true, registrationStatus: reg)
+                    check(wOther.contains("按控制面板当前提示") && !wOther.contains("可点击右下角「重装"),
+                          "R71 \(reg.diagnosticLabel) log defers safely to panel: \(wOther)")
+                }
             }
         }
 

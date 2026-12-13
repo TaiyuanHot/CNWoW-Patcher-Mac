@@ -109,7 +109,8 @@ final class PatcherViewModel: ObservableObject {
     }
 
     /// M07: Compute log window target origin only when opening for the first time / hidden or unreachable off-screen.
-    /// Returns `nil` when the log window is already visible and intersects any active display so ⌘F preserves user placement.
+    /// Returns `nil` when the log window is already visible with enough usable overlap on any display so ⌘F preserves user placement,
+    /// while rescuing 1..48pt barely-peeking edge slivers whose search bar lies off-screen.
     static func resolvedLogWindowOrigin(
         currentOrigin: CGPoint,
         logSize: CGSize,
@@ -120,7 +121,13 @@ final class PatcherViewModel: ObservableObject {
     ) -> CGPoint? {
         if isVisible {
             let currentRect = CGRect(origin: currentOrigin, size: logSize)
-            if allVisibleFrames.contains(where: { $0.intersects(currentRect) }) {
+            let minUsableW = min(200.0, logSize.width * 0.4)
+            let minUsableH = min(120.0, logSize.height * 0.3)
+            let isUsablyReachable = allVisibleFrames.contains { vis in
+                let inter = vis.intersection(currentRect)
+                return !inter.isNull && inter.width >= minUsableW && inter.height >= minUsableH
+            }
+            if isUsablyReachable {
                 return nil
             }
         }

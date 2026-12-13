@@ -812,71 +812,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case .unknown:    sipText = "SIP 状态：检测失败"; sipTone = .orange
         }
 
-        let helperDisp = connectedHelperDisplay(for: st)
-        let disp = StatusFormatter.format(st)
-        let hint = StatusFormatter.bottomHint(st)
         let cards = PatcherViewModel.buildInstanceCards(from: st)
-        let shouldPulse = connectedShouldPulse(for: st)
 
         viewModel.isSocketOpen = true
         viewModel.state = st
         viewModel.sipText = sipText
         viewModel.sipTone = sipTone
-        viewModel.helperText = helperDisp.text
-        viewModel.helperTone = helperDisp.tone
         viewModel.bnetRunning = effectiveBnetRunning
-        viewModel.statusText = disp.text
-        viewModel.statusTone = disp.tone
-        viewModel.statusPulse = shouldPulse
-        viewModel.hintText = hint.text
-        viewModel.hintTone = hint.tone
         viewModel.showPermActions = st.hasPermDenied
         viewModel.instanceCards = cards
 
         statusMenuDiskPermItem?.isHidden = !st.hasPermDenied
         statusMenuRevealHelperItem?.isHidden = !st.hasPermDenied && viewModel.externalWoWVolumes.isEmpty
-        statusItem.button?.image = makeTrayImage(
-            mode: disp.trayMode,
-            accessibilityDescription: StatusFormatter.trayAccessibilityDescription(for: st, display: disp)
-        )
-        statusMenuInfoItem.title = disp.menuTitle
         updateTrayInstanceItems(st)
+        // Single-commit connected UI update (helperText, statusText, hintText, menuTitle & tray icon) via resolveConnectedDisplay.
         updateDaemonButtonTitle()
         resizeMainWindowToFit()
-    }
-
-    private func connectedHelperDisplay(for st: HelperState) -> (text: String, tone: StatusTone) {
-        let helperWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.isDaemonVersionUnknown ||
-                         st.protocolIncompatible || st.isStateStale || st.negotiationState == .negotiatingV2 ||
-                         (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState)
-        let helperText: String
-        if !st.isConnected {
-            helperText = "后台服务：未连接"
-        } else if st.protocolIncompatible {
-            helperText = "后台协议不兼容（只读）"
-        } else if st.negotiationState == .negotiatingV2 {
-            helperText = daemonSession.isNegotiationSyncTimedOut ? "后台服务：同步超时" : "后台服务：同步中…"
-        } else if st.isDaemonNewer {
-            helperText = "后台版本较新 (\(st.helperVersion))"
-        } else if st.isDaemonVersionUnknown {
-            let v = st.helperVersion.isEmpty ? "未知" : st.helperVersion
-            helperText = "后台版本未知 (\(v))"
-        } else if st.isDaemonOutdated {
-            let v = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
-            helperText = st.daemonMode ? "后台服务待更新 (\(v))" : "检测到旧按需服务，请安装常驻"
-        } else {
-            helperText = StatusFormatter.daemonLabel(st)
-        }
-        return (helperText, helperWarn ? .orange : .green)
-    }
-
-    private func connectedShouldPulse(for st: HelperState) -> Bool {
-        st.negotiationState == .negotiatingV2 ||
-        (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState && st.enabled) ||
-        st.isStateStale ||
-        st.uncensorState == "pinning" ||
-        st.uncensorState == "calibrating" ||
-        st.instances.contains(where: { $0.state == "pinning" || $0.state == "calibrating" || $0.retailPatch == 6 })
     }
 
     // MARK: - LaunchDaemon Lifecycle Actions
@@ -891,66 +842,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuReconnectItem?.isHidden = !canReconnect
         statusMenuReconnectItem?.isEnabled = canReconnect
 
-        guard isHelperSocketOpen && daemonSession.latestState.isConnected else { return }
+        guard daemonSession.latestState.isConnected else { return }
 
-        // R68 + R69: Always rebuild the complete base live display FIRST, then apply at most one
-        // active override (maintenance / sync timeout / initial-scan pending). This ensures exiting
-        // maintenance (verify timeout, cancel, or failure) restores title, helper, hint, menu, and
-        // tray icon accessibility on the exact same refresh without waiting for a subsequent frame.
-        let st = daemonSession.latestState
-        let baseHelper = connectedHelperDisplay(for: st)
-        let baseDisp = StatusFormatter.format(st)
-        let baseHint = StatusFormatter.bottomHint(st)
-        viewModel.helperText = baseHelper.text
-        viewModel.helperTone = baseHelper.tone
-        viewModel.statusText = baseDisp.text
-        viewModel.statusTone = baseDisp.tone
-        viewModel.statusPulse = connectedShouldPulse(for: st)
-        viewModel.hintText = baseHint.text
-        viewModel.hintTone = baseHint.tone
-        statusMenuInfoItem.title = baseDisp.menuTitle
+        // R68 + R69 + R70: Resolve the complete connected presentation once via the shared pure model
+        // (single commit for panel, menu bar title, and tray icon accessibility — zero duplicate icon writes).
+        let ui = daemonSession.resolveConnectedDisplay(controls: ctl)
+        viewModel.helperText = ui.helperText
+        viewModel.helperTone = ui.helperTone
+        viewModel.statusText = ui.statusText
+        viewModel.statusTone = ui.statusTone
+        viewModel.statusPulse = ui.statusPulse
+        viewModel.hintText = ui.hintText
+        viewModel.hintTone = ui.hintTone
+        statusMenuInfoItem.title = ui.menuTitle
         statusItem.button?.image = makeTrayImage(
-            mode: baseDisp.trayMode,
-            accessibilityDescription: StatusFormatter.trayAccessibilityDescription(for: st, display: baseDisp)
+            mode: ui.trayMode,
+            accessibilityDescription: ui.trayAccessibilityDescription
         )
-
-        if let maintText = daemonSession.connectedMaintenanceStatusText() {
-            // R61: Connected maintenance overrides live/sync-timeout text so disabled controls are never recommended.
-            viewModel.helperText = daemonSession.daemonOpInProgress ? "后台服务：维护中…" : "后台校验中…"
-            viewModel.helperTone = .orange
-            viewModel.statusText = maintText
-            viewModel.statusTone = .orange
-            viewModel.statusPulse = true
-            viewModel.hintText = "后台服务正在部署与校验，请稍候片刻…"
-            viewModel.hintTone = .muted
-            statusMenuInfoItem.title = "CN-WoW Patcher · \(maintText)"
-            statusItem.button?.image = makeTrayImage(
-                mode: .ready,
-                accessibilityDescription: daemonSession.daemonOpInProgress ? "CN-WoW Patcher 后台维护中" : "CN-WoW Patcher 后台校验中"
-            )
-        } else if daemonSession.isNegotiationSyncTimedOut {
-            let syncText = daemonSession.syncTimedOutStatusText(controls: ctl)
-            let syncHint = daemonSession.syncTimedOutBottomHint(controls: ctl)
-            viewModel.helperText = "后台服务：同步超时"
-            viewModel.helperTone = .orange
-            viewModel.statusText = syncText
-            viewModel.statusTone = .orange
-            viewModel.statusPulse = false
-            viewModel.hintText = syncHint.text
-            viewModel.hintTone = syncHint.tone
-            statusMenuInfoItem.title = "CN-WoW Patcher · \(syncText)"
-            statusItem.button?.image = makeTrayImage(mode: .ready, accessibilityDescription: "CN-WoW Patcher 后台同步超时")
-        } else if daemonSession.isInitialScanPendingTimedOutOrStale {
-            let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
-            viewModel.helperText = "后台服务：等待首扫…"
-            viewModel.helperTone = .orange
-            viewModel.statusText = initText
-            viewModel.statusTone = .orange
-            viewModel.statusPulse = true
-            // Note: baseHint already restored StatusFormatter.bottomHint(st) ("后台已完成连接，正在执行首次进程扫描，请稍候…")
-            statusMenuInfoItem.title = "CN-WoW Patcher · \(initText)"
-            statusItem.button?.image = makeTrayImage(mode: .ready, accessibilityDescription: "CN-WoW Patcher 后台首次扫描中")
-        }
     }
 
     @objc private func onReconnectDaemon() {
@@ -968,7 +876,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
             daemonSession.handleReconnectAttemptFailed()
-            appendLog("[警告] 重新连接后台服务失败，可点击右下角「重装后台服务」或检查系统登录项批准状态")
+            refreshRegistrationStatus()
+            let installedAfter = isDaemonInstalled()
+            appendLog(DaemonLifecycleSession.reconnectFailureWarningLog(
+                installed: installedAfter,
+                registrationStatus: viewModel.registrationStatus
+            ))
             refreshLocalIndicators()
         }
     }

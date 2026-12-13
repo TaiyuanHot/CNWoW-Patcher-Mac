@@ -160,6 +160,21 @@ struct DaemonDisconnectedIndicatorsState: Equatable {
     let menuInfoTitle: String
 }
 
+/// Unified connected-state presentation model shared directly between AppDelegate and unit tests
+/// (eliminates duplicate tray-icon commits and guarantees R68/R69/R70 test sensitivity).
+struct ConnectedDisplayModel: Equatable {
+    let helperText: String
+    let helperTone: StatusTone
+    let statusText: String
+    let statusTone: StatusTone
+    let statusPulse: Bool
+    let hintText: String
+    let hintTone: HintTone
+    let menuTitle: String
+    let trayMode: TrayMode
+    let trayAccessibilityDescription: String
+}
+
 struct ToggleRequestPlan: Equatable {
     let commands: [String]
     let bannerText: String?
@@ -921,6 +936,12 @@ struct DaemonLifecycleSession {
         (currentConnectionVerifyTimedOut || latestState.isStateStale)
     }
 
+    /// R70: True when connected v2 received a positive-wseq snapshot that is already stale before any fresh scan completed.
+    /// Keeps reconnect permission active while distinguishing stale data ("后台暂未更新") from true wseq=0 initial scan.
+    var isFirstPositiveSnapshotStale: Bool {
+        isInitialScanPendingAfterConnect && latestState.workerTickSeq > 0 && latestState.isStateStale
+    }
+
     /// Single source of truth for exposing & authorizing zero-password "重新连接后台" (R32, R33 & R33-P3 busy).
     var canExecuteTrayReconnect: Bool {
         !isMaintenanceBusy && (isNegotiationSyncTimedOut || isInitialScanPendingTimedOutOrStale)
@@ -941,14 +962,40 @@ struct DaemonLifecycleSession {
         canExecuteTrayReconnect || canExecuteDisconnectedReconnect(installed: installed)
     }
 
-    /// R33-P3 & R33 edge: Accurate status guidance during initial-scan-pending, listing ONLY actions enabled right now
-    /// (derives uninstall mention strictly from `controls` so online-without-plist NEVER suggests an unavailable uninstall!).
+    /// R71: State-accurate warning log when manual reconnect fails, referencing only controls visible on the panel.
+    static func reconnectFailureWarningLog(
+        installed: Bool,
+        registrationStatus: LegacyDaemonRegistrationStatus
+    ) -> String {
+        if !installed {
+            return "[警告] 重新连接后台服务失败（未检测到已安装的后台服务文件，请按控制面板提示点击「安装后台服务」）"
+        }
+        switch registrationStatus {
+        case .requiresApproval:
+            return "[警告] 重新连接后台服务失败（系统尚未批准后台运行，请按控制面板提示在系统设置中允许运行，无需重装）"
+        case .enabled:
+            return "[警告] 重新连接后台服务失败，可稍后重试或按控制面板提示处理"
+        case .notRegistered, .notFound, .unknown:
+            return "[警告] 重新连接后台服务失败，请按控制面板当前提示核对状态或处理"
+        }
+    }
+
+    /// R33-P3, R33 edge & R70: Accurate status guidance during initial-scan-pending or stale positive-wseq first frame,
+    /// listing ONLY actions enabled right now.
     func initialScanPendingStatusText(controls: DaemonControlsState) -> String {
         if isMaintenanceBusy || controls.primaryAction == .busy {
-            return "后台服务已连接，正在等待首次扫描与握手校验，请稍候…"
+            return isFirstPositiveSnapshotStale
+                ? "后台暂未更新，正在等待最新状态与握手校验，请稍候…"
+                : "后台服务已连接，正在等待首次扫描与握手校验，请稍候…"
         }
         let canUninstallNow = (controls.primaryAction == .uninstall && controls.buttonEnabled) ||
                               (!controls.menuUninstallHidden && controls.menuUninstallEnabled)
+        if isFirstPositiveSnapshotStale {
+            if !canUninstallNow || controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
+                return "后台暂未更新，正在等待最新状态（可继续等待或在菜单栏点击「重新连接后台」）"
+            }
+            return "后台暂未更新，正在等待最新状态（可继续等待或在菜单栏点击「重新连接后台」/卸载）"
+        }
         if !canUninstallNow || controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
             return "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」）"
         }
@@ -1002,6 +1049,110 @@ struct DaemonLifecycleSession {
         default:
             return BottomHint(text: "首份状态同步已超时，可在菜单栏尝试重新连接或稍候重试", tone: .orange)
         }
+    }
+
+    /// R61 / R66 / R68 / R69 / R70: Single-source-of-truth connected presentation resolver.
+    /// Always builds the complete base live display first, then layers at most one active override
+    /// (maintenance / sync timeout / initial-scan or stale-first-frame wait) so exiting maintenance
+    /// never leaves stale text and AppDelegate commits panel/menu/tray icon exactly once per refresh.
+    func resolveConnectedDisplay(
+        controls ctl: DaemonControlsState,
+        timeZone: TimeZone = .current
+    ) -> ConnectedDisplayModel {
+        let st = latestState
+        let baseWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.isDaemonVersionUnknown ||
+                       st.protocolIncompatible || st.isStateStale || st.negotiationState == .negotiatingV2 ||
+                       (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState)
+        var helperText: String
+        if !st.isConnected {
+            helperText = "后台服务：未连接"
+        } else if st.protocolIncompatible {
+            helperText = "后台协议不兼容（只读）"
+        } else if st.negotiationState == .negotiatingV2 {
+            helperText = isNegotiationSyncTimedOut ? "后台服务：同步超时" : "后台服务：同步中…"
+        } else if st.isDaemonNewer {
+            helperText = "后台版本较新 (\(st.helperVersion))"
+        } else if st.isDaemonVersionUnknown {
+            let v = st.helperVersion.isEmpty ? "未知" : st.helperVersion
+            helperText = "后台版本未知 (\(v))"
+        } else if st.isDaemonOutdated {
+            let v = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
+            helperText = st.daemonMode ? "后台服务待更新 (\(v))" : "检测到旧按需服务，请安装常驻"
+        } else {
+            helperText = StatusFormatter.daemonLabel(st)
+        }
+        var helperTone: StatusTone = baseWarn ? .orange : .green
+
+        let baseDisp = StatusFormatter.format(st, timeZone: timeZone)
+        let baseHint = StatusFormatter.bottomHint(st)
+        var statusText = baseDisp.text
+        var statusTone = baseDisp.tone
+        var statusPulse = st.negotiationState == .negotiatingV2 ||
+                          (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState && st.enabled) ||
+                          st.isStateStale ||
+                          st.uncensorState == "pinning" ||
+                          st.uncensorState == "calibrating" ||
+                          st.instances.contains(where: { $0.state == "pinning" || $0.state == "calibrating" || $0.retailPatch == 6 })
+        var hintText = baseHint.text
+        var hintTone = baseHint.tone
+        var menuTitle = baseDisp.menuTitle
+        var trayMode = baseDisp.trayMode
+        var trayDesc = StatusFormatter.trayAccessibilityDescription(for: st, display: baseDisp)
+
+        if let maintText = connectedMaintenanceStatusText() {
+            helperText = daemonOpInProgress ? "后台服务：维护中…" : "后台校验中…"
+            helperTone = .orange
+            statusText = maintText
+            statusTone = .orange
+            statusPulse = true
+            hintText = "后台服务正在部署与校验，请稍候片刻…"
+            hintTone = .muted
+            menuTitle = "CN-WoW Patcher · \(maintText)"
+            trayMode = .ready
+            trayDesc = daemonOpInProgress ? "CN-WoW Patcher 后台维护中" : "CN-WoW Patcher 后台校验中"
+        } else if isNegotiationSyncTimedOut {
+            let syncText = syncTimedOutStatusText(controls: ctl)
+            let syncHint = syncTimedOutBottomHint(controls: ctl)
+            helperText = "后台服务：同步超时"
+            helperTone = .orange
+            statusText = syncText
+            statusTone = .orange
+            statusPulse = false
+            hintText = syncHint.text
+            hintTone = syncHint.tone
+            menuTitle = "CN-WoW Patcher · \(syncText)"
+            trayMode = .ready
+            trayDesc = "CN-WoW Patcher 后台同步超时"
+        } else if isInitialScanPendingTimedOutOrStale {
+            let initText = initialScanPendingStatusText(controls: ctl)
+            if isFirstPositiveSnapshotStale {
+                // R70: Positive-wseq stale first frame reports "后台暂未更新" across helper, title, hint, menu & icon.
+                helperText = "后台常驻 · 暂未更新"
+                trayDesc = "CN-WoW Patcher 后台暂未更新"
+            } else {
+                helperText = "后台服务：等待首扫…"
+                trayDesc = "CN-WoW Patcher 后台首次扫描中"
+            }
+            helperTone = .orange
+            statusText = initText
+            statusTone = .orange
+            statusPulse = true
+            menuTitle = "CN-WoW Patcher · \(initText)"
+            trayMode = .ready
+        }
+
+        return ConnectedDisplayModel(
+            helperText: helperText,
+            helperTone: helperTone,
+            statusText: statusText,
+            statusTone: statusTone,
+            statusPulse: statusPulse,
+            hintText: hintText,
+            hintTone: hintTone,
+            menuTitle: menuTitle,
+            trayMode: trayMode,
+            trayAccessibilityDescription: trayDesc
+        )
     }
 
     /// Offline bottom hint derived strictly from current state & available action (fixes R36/R43 adjacent static install hint).

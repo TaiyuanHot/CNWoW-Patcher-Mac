@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3024
+let kExpectedHelperBuild  = 3025
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -1077,6 +1077,14 @@ enum StatusFormatter {
             )
         }
         if st.negotiationState == .v2Ready && !st.hasCompletedInitialScan {
+            if st.workerTickSeq > 0 && st.isStateStale {
+                // R70: Positive wseq proves the daemon has scanned before, but the first received frame is already stale
+                // (wage_ms >= 6000 or invalid < 0) — report stale wait instead of "执行首次进程扫描".
+                return BottomHint(
+                    text: "后台暂未返回最新有效状态，正在等待连接或工作线程恢复…",
+                    tone: .orange
+                )
+            }
             return BottomHint(
                 text: "后台已完成连接，正在执行首次进程扫描，请稍候…",
                 tone: .muted
