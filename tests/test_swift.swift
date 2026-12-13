@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3014)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3015)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&

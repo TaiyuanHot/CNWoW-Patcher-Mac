@@ -57,6 +57,7 @@ final class PatcherViewModel: ObservableObject {
     @Published var copiedDiag = false
     @Published var logEntries: [LogEntry] = []
     @Published var logLines: [String] = []
+    @Published var titlebarHeight: CGFloat = 32
     @Published var maxWindowHeight: CGFloat = 680 // R29 C32: updated dynamically from screen visibleFrame
 
     // Action closures wired by AppDelegate
@@ -582,8 +583,8 @@ struct ControlCenterView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Compact Top Header (below transparent macOS traffic lights)
+        VStack(alignment: .leading, spacing: 0) {
+            // Integrated Titlebar Header — vertically centered on the exact macOS traffic-light centerline
             HStack(spacing: 6) {
                 Spacer()
                 Text("CN-WoW Patcher")
@@ -598,11 +599,12 @@ struct ControlCenterView: View {
                     .clipShape(Capsule())
                 Spacer()
             }
-            .padding(.top, 2)
+            .frame(height: model.titlebarHeight)
             .fixedSize(horizontal: false, vertical: true)
             .layoutPriority(1)
 
-            // Scroll-safe middle section (compact without scrollbars for 0-2 instances on regular screens;
+            VStack(alignment: .leading, spacing: 12) {
+                // Scroll-safe middle section (compact without scrollbars for 0-2 instances on regular screens;
             // layout-driven ScrollView for low heights / tall states so bottom controls are NEVER clipped, R29 C32)
             if needsMiddleScroll {
                 ScrollView(.vertical, showsIndicators: true) {
@@ -764,10 +766,11 @@ struct ControlCenterView: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             .layoutPriority(1)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 6)
+            .padding(.bottom, 14)
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 8)
-        .padding(.bottom, 14)
         .frame(width: 444)
         .frame(maxHeight: model.maxWindowHeight)
         .preferredColorScheme(.dark)

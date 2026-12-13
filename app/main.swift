@@ -297,7 +297,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         visualEffect.blendingMode = .behindWindow
         visualEffect.state = .active
 
+        let tbH = max(28, ceil(mainWindow.frame.height - mainWindow.contentLayoutRect.height))
+        viewModel.titlebarHeight = tbH
+
         hostingView = NSHostingView(rootView: ControlCenterView(model: viewModel))
+        hostingView.safeAreaRegions = []
         hostingView.translatesAutoresizingMaskIntoConstraints = false
         visualEffect.addSubview(hostingView)
         NSLayoutConstraint.activate([
