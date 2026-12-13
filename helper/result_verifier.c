@@ -228,6 +228,15 @@ retail_evt_t retail_apply_direct_result(
     if (out_broadcast) *out_broadcast = false;
     if (!p || !res) return RETAIL_EVT_NONE;
 
+    p->retail_scan_attempts++;
+    p->retail_last_nodes = res->nodes_visited;
+    p->retail_last_bytes = res->bytes_read;
+    p->retail_last_cfail = res->child_read_failures;
+    p->retail_last_cshort = res->child_short_reads;
+    p->retail_last_gap = res->capture_gap;
+    p->retail_last_rshort = res->root_short_read;
+    p->retail_last_dfail = res->dependent_read_failed;
+
     /* R44: Revoked session must never advance or confirm */
     if (p->session_revoked) {
         rv_contract_input_t ci;

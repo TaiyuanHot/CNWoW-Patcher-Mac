@@ -399,12 +399,22 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     if (rep->ok) {
         const char *mode_str = rep->used_remap ? "共享内存直写" : "内核直写";
         if (rep->cvar_val_after == 0) {
-            emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
-                     cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
-                     (unsigned long long)rep->saw_nonzero_cnt,
-                     (unsigned long long)rep->cvar_vm_reads,
-                     (unsigned long long)rep->elapsed_ms,
-                     (unsigned long long)ctx->rva);
+            if (rep->cvar_zero_writes > 0) {
+                emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, CVar纠偏=%llu次, VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+                         cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
+                         (unsigned long long)rep->saw_nonzero_cnt,
+                         (unsigned long long)rep->cvar_zero_writes,
+                         (unsigned long long)rep->cvar_vm_reads,
+                         (unsigned long long)rep->elapsed_ms,
+                         (unsigned long long)ctx->rva);
+            } else {
+                emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+                         cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
+                         (unsigned long long)rep->saw_nonzero_cnt,
+                         (unsigned long long)rep->cvar_vm_reads,
+                         (unsigned long long)rep->elapsed_ms,
+                         (unsigned long long)ctx->rva);
+            }
         } else if (rep->cvar_val_after > 0) {
             emit_log("警告: 反和谐锁定后游戏 CVar 值仍为 %d (PID %d, %s, 拦截=%llu次, 耗时=%llums)，请重开一次",
                      rep->cvar_val_after, ctx->pid, mode_str,
@@ -949,6 +959,14 @@ void *retail_thread(void *arg) {
         bool gave_up_anchor_failed[MAX_PROCS];
         bool gave_up_write_failed[MAX_PROCS];
         bool gave_up_conflict[MAX_PROCS];
+        uint64_t gave_up_attempts[MAX_PROCS];
+        uint64_t gave_up_nodes[MAX_PROCS];
+        uint64_t gave_up_bytes[MAX_PROCS];
+        uint64_t gave_up_cfail[MAX_PROCS];
+        uint64_t gave_up_cshort[MAX_PROCS];
+        bool gave_up_gap[MAX_PROCS];
+        bool gave_up_rshort[MAX_PROCS];
+        bool gave_up_dfail[MAX_PROCS];
         int ngave = 0;
 
         bool any_urgent = false;
@@ -970,6 +988,14 @@ void *retail_thread(void *arg) {
                 gave_up_anchor_failed[ngave] = g_procs[i].retail_anchor_failed;
                 gave_up_write_failed[ngave] = g_procs[i].retail_write_failed;
                 gave_up_conflict[ngave] = g_procs[i].retail_conflict;
+                gave_up_attempts[ngave] = g_procs[i].retail_scan_attempts;
+                gave_up_nodes[ngave] = g_procs[i].retail_last_nodes;
+                gave_up_bytes[ngave] = g_procs[i].retail_last_bytes;
+                gave_up_cfail[ngave] = g_procs[i].retail_last_cfail;
+                gave_up_cshort[ngave] = g_procs[i].retail_last_cshort;
+                gave_up_gap[ngave] = g_procs[i].retail_last_gap;
+                gave_up_rshort[ngave] = g_procs[i].retail_last_rshort;
+                gave_up_dfail[ngave] = g_procs[i].retail_last_dfail;
                 ngave++;
             } else if (plan == RETAIL_PLAN_RESOLVE_ANCHOR ||
                        plan == RETAIL_PLAN_PATCH ||
@@ -999,7 +1025,20 @@ void *retail_thread(void *arg) {
                 char msg[256];
                 retail_format_give_up_log(gave_up_pids[i], gave_up_anchor_failed[i],
                                           gave_up_write_failed[i], gave_up_conflict[i], msg, sizeof(msg));
-                emit_log("%s", msg);
+                if (!gave_up_anchor_failed[i] && !gave_up_write_failed[i] && !gave_up_conflict[i]) {
+                    emit_log("%s [扫描=%llu次, 节点=%llu, 读=%.1fKB, 缺口=%d, 根短=%d, 子短=%llu, 子错=%llu, 桶错=%d]",
+                             msg,
+                             (unsigned long long)gave_up_attempts[i],
+                             (unsigned long long)gave_up_nodes[i],
+                             (double)gave_up_bytes[i] / 1024.0,
+                             gave_up_gap[i] ? 1 : 0,
+                             gave_up_rshort[i] ? 1 : 0,
+                             (unsigned long long)gave_up_cshort[i],
+                             (unsigned long long)gave_up_cfail[i],
+                             gave_up_dfail[i] ? 1 : 0);
+                } else {
+                    emit_log("%s", msg);
+                }
             }
             broadcast_state();
         }

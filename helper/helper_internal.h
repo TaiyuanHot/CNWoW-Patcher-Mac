@@ -227,6 +227,14 @@ typedef struct {
     rv_stability_state_t retail_stability;
     rv_hit_set_t retail_expected_set; /* R44: per-session baseline hit identities */
     uint64_t retail_set_gen;          /* R44: baseline generation counter */
+    uint64_t retail_scan_attempts;    /* diagnostic telemetry for 2-min give-up root-cause visibility */
+    uint64_t retail_last_nodes;
+    uint64_t retail_last_bytes;
+    uint64_t retail_last_cfail;
+    uint64_t retail_last_cshort;
+    bool retail_last_gap;
+    bool retail_last_rshort;
+    bool retail_last_dfail;
 } tracked_proc_t;
 
 typedef struct {

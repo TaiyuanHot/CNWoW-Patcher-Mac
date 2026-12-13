@@ -174,13 +174,13 @@ static cvar_guard_res_t try_zero_cvar_val(
     if (!is_valid_cvar_bool_pair(pair[0], pair[1])) {
         return CVAR_GUARD_MISMATCH;
     }
-    if (pair[1] == 0u) {
+    if (pair[0] == 0u && pair[1] == 0u) {
         return CVAR_GUARD_ALREADY_0;
     }
 
-    uint32_t zero32 = 0;
-    if (mach_vm_write(task, (mach_vm_address_t)(cptr + 0x14ULL),
-                      (vm_offset_t)(uintptr_t)&zero32, sizeof(zero32)) == KERN_SUCCESS) {
+    uint64_t zero64 = 0ULL;
+    if (mach_vm_write(task, (mach_vm_address_t)(cptr + 0x10ULL),
+                      (vm_offset_t)(uintptr_t)&zero64, sizeof(zero64)) == KERN_SUCCESS) {
         return CVAR_GUARD_ZEROED;
     }
     return CVAR_GUARD_MISMATCH;
@@ -220,6 +220,9 @@ int32_t cnwow_int_read_cvar_int_value_at_slot(mach_port_t task, uint64_t cvar_sl
     }
     if (!is_valid_cvar_bool_pair(pair[0], pair[1])) {
         return -1;
+    }
+    if (pair[1] == 0u && pair[0] != 0u) {
+        return 1; /* float/int split (1.0f / 0) is NOT cleanly zeroed */
     }
     return (int32_t)pair[1];
 }
@@ -421,14 +424,12 @@ bool cnwow_pin_uncensor_inst_ex(
             ? (_Atomic uint64_t *)(uintptr_t)(local_addr + (cvar_slot_addr - map_start))
             : NULL;
 
-        /* R48: Only emit initial remapped store if fault-in did not succeed or byte already changed,
-         * keeping writes_ok == default_zero_writes + cvar_zero_writes strictly 1:1 with physical writes. */
-        if (report->default_zero_writes == 0 ||
-            atomic_load_explicit(default_ptr, memory_order_acquire) != 0) {
-            atomic_store_explicit(default_ptr, 0, memory_order_release);
-            report->default_zero_writes++;
-            report->writes_ok++;
-        }
+        /* Pre-fault our local remapped ARM64 PTE as RW BEFORE the spin loop begins (matches v2.4.7 / 3011),
+         * avoiding any first-write fault latency during WoW's nanosecond CVar startup window while keeping
+         * R48 strict 1:1 accounting (writes_ok == default_zero_writes + cvar_zero_writes). */
+        atomic_store_explicit(default_ptr, 0, memory_order_release);
+        report->default_zero_writes++;
+        report->writes_ok++;
 
         bool saw_cvar = false;
         uint64_t last_unverified_cptr = 0;

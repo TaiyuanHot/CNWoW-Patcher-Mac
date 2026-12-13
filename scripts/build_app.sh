@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
 APP_VER="${APP_VER:-3.0.0-beta.3}"
-APP_BUILD="${APP_BUILD:-3015}"
+APP_BUILD="${APP_BUILD:-3016}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(

@@ -1581,21 +1581,24 @@ int main(int argc, char **argv) {
                         pthread_join(sim5k, NULL);
 
                         uint32_t final_cvar_5k = atomic_load(&g_fake_cvar.val);
+                        uint32_t final_fval_5k = atomic_load(&g_fake_cvar.fval);
                         uint8_t final_def_5k = atomic_load(&g_fake_default_byte);
-                        /* Exact real-write accounting: 1 fault-in + saw_nonzero_cnt + cvar_zero_writes (ZERO periodic dirty writes!) */
-                        uint64_t exp_writes_5k = 1ULL + rep5k.saw_nonzero_cnt + rep5k.cvar_zero_writes;
-                        printf("[Test 5k 2BThrottle]   ok=%d vm_reads=%llu writes=%llu(exp=%llu) cvar_zero=%llu late=%llu p1_cpu=%lluus p1_iters=%llu final=%u/%u\n",
+                        /* Exact 1:1 physical write accounting: 1 remote fault-in + 1 local PTE pre-fault
+                         * + saw_nonzero_cnt + cvar_zero_writes (ZERO periodic dirty writes!) */
+                        uint64_t exp_writes_5k = 2ULL + rep5k.saw_nonzero_cnt + rep5k.cvar_zero_writes;
+                        printf("[Test 5k 2BThrottle]   ok=%d vm_reads=%llu writes=%llu(exp=%llu) cvar_zero=%llu late=%llu p1_cpu=%lluus p1_iters=%llu final=%u/%u/%u\n",
                                ok_5k, (unsigned long long)rep5k.cvar_vm_reads,
                                (unsigned long long)rep5k.writes_ok, (unsigned long long)exp_writes_5k,
                                (unsigned long long)rep5k.cvar_zero_writes, (unsigned long long)rep5k.late_intercepts,
                                (unsigned long long)rep5k.phase1_cpu_us, (unsigned long long)rep5k.phase1_iters,
-                               final_def_5k, final_cvar_5k);
+                               final_def_5k, final_cvar_5k, final_fval_5k);
                         if (!ok_5k || !rep5k.used_remap ||
                             rep5k.cvar_vm_reads == 0 || rep5k.cvar_vm_reads >= 600ULL ||
                             rep5k.writes_ok != exp_writes_5k ||
+                            rep5k.writes_ok != (rep5k.default_zero_writes + rep5k.cvar_zero_writes) ||
                             rep5k.cvar_zero_writes < 2ULL || rep5k.late_intercepts < 1ULL ||
                             rep5k.phase1_iters == 0 || rep5k.phase1_cpu_us == 0 ||
-                            final_def_5k != 0 || final_cvar_5k != 0) {
+                            final_def_5k != 0 || final_cvar_5k != 0 || final_fval_5k != 0) {
                             printf("  FAIL Test 5k 2B throttle / zero dirty writes / Phase 2 direct CVar guard!\n");
                             fails++;
                         }
@@ -3420,15 +3423,29 @@ int main(int argc, char **argv) {
             cnwow_retail_bfs_result_t r_root_short;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, short_root_va, 1, 64, 1024, &r_root_short);
 
+            /* 7g-5 (Page-Edge Clamp regression): Child placed 0x180 (384B) before unmapped page end.
+             * Descriptor sits at +0x98..+0x108 (264B). Naive rlen/=2 (1024->512->256) missed +0x98..+0x108
+             * by 8 bytes; exact vm_page_size page_rem clamp reads all 0x180 bytes and matches cleanly! */
+            memset(amem + SZ - 0x200ULL, 0, 0x200u);
+            uint64_t edge_child_va = ar.base_va + SZ - 0x180ULL;
+            setup_desc_array(amem + SZ - 0x180ULL + 0x98u, b1_va, b2_va, b3_va, 0);
+            write_u64(amem + 0x1000 + 0x58, edge_child_va);
+            write_u64(amem + 0x1000 + 0x60, 0ULL);
+            cnwow_retail_bfs_result_t r_page_edge;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_page_edge);
+
             int ok7g = (r_both.count == 2 && r_both.child_read_failures == 0 && r_both.dependent_read_failures == 0 &&
                         r_child_fail.count == 1 && r_child_fail.child_read_failures == 1 && r_child_fail.dependent_read_failures == 0 &&
                         r_dep_fail.count == 1 && r_dep_fail.dependent_read_failures == 1 &&
-                        r_root_short.count == 1 && r_root_short.root_short_read);
-            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d\n",
+                        r_root_short.count == 1 && r_root_short.root_short_read &&
+                        r_page_edge.count == 1 && r_page_edge.child_short_reads == 1 &&
+                        r_page_edge.items[0].desc_addr == edge_child_va + 0x98ULL);
+            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d\n",
                    ok7g, r_both.count,
                    (unsigned long long)r_child_fail.child_read_failures,
                    (unsigned long long)r_dep_fail.dependent_read_failures,
-                   r_root_short.root_short_read ? 1 : 0);
+                   r_root_short.root_short_read ? 1 : 0,
+                   r_page_edge.count);
             if (!ok7g) fails++;
             free(amem);
         }

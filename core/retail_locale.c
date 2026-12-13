@@ -235,14 +235,38 @@ void cnwow_retail_bfs_walk_with_reader(
         retail_bfs_node_t cur = q[qhead++];
         size_t rlen = node_read_bytes;
         bool read_ok = false;
-        while (rlen >= 0x70u) {
-            out->vm_read_calls++;
-            if (read_fn(read_ctx, cur.addr, buf, rlen)) {
-                read_ok = true;
-                break;
-            }
+        out->vm_read_calls++;
+        if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+            read_ok = true;
+        } else {
             out->vm_read_failures++;
-            rlen /= 2u;
+            /* First clamp to exact remaining bytes in the current vm_page_size page so heap objects
+             * allocated 264..511B before an unmapped guard page are NOT over-truncated to 256B (0x100),
+             * which would miss Locale.db2's 3x0x28 descriptor at +0x98..+0x108 by 8 bytes! */
+            uint64_t page_sz = (uint64_t)vm_page_size;
+            if (page_sz == 0) page_sz = 16384ULL;
+            uint64_t page_rem = page_sz - (cur.addr & (page_sz - 1ULL));
+            if (page_rem >= 0x70ULL && page_rem < (uint64_t)node_read_bytes) {
+                rlen = (size_t)page_rem;
+                out->vm_read_calls++;
+                if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+                    read_ok = true;
+                } else {
+                    out->vm_read_failures++;
+                }
+            }
+            if (!read_ok) {
+                rlen = node_read_bytes / 2u;
+                while (rlen >= 0x70u) {
+                    out->vm_read_calls++;
+                    if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+                        read_ok = true;
+                        break;
+                    }
+                    out->vm_read_failures++;
+                    rlen /= 2u;
+                }
+            }
         }
         if (!read_ok) {
             if (cur.depth == 0) out->capture_gap = true;
