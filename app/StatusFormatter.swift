@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3017
+let kExpectedHelperBuild  = 3018
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -990,7 +990,7 @@ enum StatusFormatter {
         if !st.enabled {
             if st.isControlsEnabled {
                 return BottomHint(
-                    text: "当前已暂停反和谐，开启右侧开关后重新启动游戏即可恢复生效",
+                    text: "当前已暂停反和谐，开启右侧开关后，后台此后新识别的游戏窗口将自动生效",
                     tone: .muted
                 )
             }
@@ -1002,6 +1002,15 @@ enum StatusFormatter {
         if st.isLegacySummaryOnly && st.gameRunning {
             return BottomHint(
                 text: "当前连接旧版后台，仅有总体状态（更新后台服务后可查看逐窗口状态）",
+                tone: .orange
+            )
+        }
+        if st.hasInstanceSnapshots && st.instances.contains(where: { row in
+            guard row.flavor == "retail", row.state == "active", let code = row.retailPatch else { return false }
+            return retailPatchDetailV2(code, coverage: row.retailCoverage, stability: row.retailStability).isProblem
+        }) {
+            return BottomHint(
+                text: "正式服载入界面尚未确认，请查看对应窗口的状态与日志",
                 tone: .orange
             )
         }

@@ -96,9 +96,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
             guard let self = self else { return }
+            let wasReady = (self.latestState.phase == .ready)
             self.daemonSession.handleDisconnect()
             self.toggleSession.handleDisconnect()
-            self.reconnectBackoff.reset()
+            if wasReady {
+                self.reconnectBackoff.reset()
+            } else {
+                // M06: Handshake dropped before reaching .ready -> keep backing off instead of resetting.
+                self.reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
+            }
             self.appendLog("[系统] 与后台服务断开连接")
             self.refreshLocalIndicators()
         }
@@ -109,7 +115,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         refreshLocalIndicators()
 
         if client.connect() {
-            reconnectBackoff.reset()
             appendLog("[系统] 正在与后台服务握手…")
         } else {
             reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
@@ -123,8 +128,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 let mono = ProcessInfo.processInfo.systemUptime
                 guard self.reconnectBackoff.shouldAttempt(monoNow: mono) else { return }
                 if self.client.connect() {
-                    self.reconnectBackoff.reset()
-                    self.appendLog("[系统] 已重新连接到后台服务")
+                    self.appendLog("[系统] 已重新连接到后台服务，正在握手…")
                 } else {
                     self.reconnectBackoff.recordFailure(monoNow: mono)
                     self.daemonSession.handleReconnectAttemptFailed()
@@ -164,6 +168,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
         return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard !client.isConnected && !client.isSocketOpen else { return }
+        let prevReg = viewModel.registrationStatus
+        let freshReg = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        viewModel.registrationStatus = freshReg
+        if prevReg == .requiresApproval && freshReg == .enabled && !daemonOpInProgress {
+            reconnectBackoff.reset()
+            if client.connect() {
+                appendLog("[系统] 检测到系统已批准后台服务，正在自动连接…")
+                return
+            }
+        }
+        if freshReg != prevReg {
+            refreshLocalIndicators()
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -676,7 +697,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             refreshLocalIndicators()
             return
         }
-        reconnectBackoff.reset()
         let installed = isDaemonInstalled()
         let canControl = st.isControlsEnabled
         statusMenuEnableItem?.isEnabled = canControl
@@ -707,6 +727,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
 
         if st.phase == .ready {
+            reconnectBackoff.reset()
             cachedLocalSIP = st.sipStatus
             if st.sipStatus == .allowed {
                 didAutoExpandSIPGuide = false
@@ -1096,65 +1117,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     @objc private func onOpenBattleNet() {
-        let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
-        let ctlAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
-
-        if daemonOpInProgress || pendingDaemonVerify {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "后台服务正在部署中"
-            alert.informativeText = "后台服务维护与首扫校验尚未完成，请等待片刻亮绿灯后再进游戏；也可以先手动打开战网。"
-            alert.addButton(withTitle: "好，稍候再开")
-            alert.addButton(withTitle: "仍打开战网")
-            if alert.runModal() != .alertSecondButtonReturn {
-                return
+        let regStatus = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        viewModel.registrationStatus = regStatus
+        let plan = daemonSession.battleNetLaunchRecoveryPlan(
+            installed: isDaemonInstalled(),
+            isSocketOpen: client.isSocketOpen,
+            registrationStatus: regStatus
+        )
+        if plan.kind == .proceedDirect {
+            if latestState.isControlsEnabled {
+                client.sendCommand("WAKE")
             }
             launchBattleNetNow(isManualTrigger: true)
             return
         }
 
-        if client.isConnected && daemonSession.isInitialScanPendingAfterConnect {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "后台服务正在完成首次扫描"
-            alert.informativeText = "后台服务已连接，但尚未完成首次进程扫描。建议稍候片刻后再进游戏，或先手动打开战网；如持续等待可在菜单栏点击「重新连接后台」。"
-            alert.addButton(withTitle: "好，稍候再开")
-            alert.addButton(withTitle: "仍打开战网")
-            if alert.runModal() != .alertSecondButtonReturn {
-                return
-            }
-            launchBattleNetNow(isManualTrigger: true)
-            return
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = plan.alertTitle
+        alert.informativeText = plan.alertBody
+        alert.addButton(withTitle: plan.primaryButtonTitle)
+        if let secondary = plan.secondaryButtonTitle {
+            alert.addButton(withTitle: secondary)
         }
-
-        if !client.isConnected || (syncTimedOut && ctlAction != .newerDaemon) {
-            NSApp.activate(ignoringOtherApps: true)
-            let actionTitle = DaemonManager.isLaunchDaemonInstalled ? "重装后台服务" : "安装后台服务"
-            let alert = NSAlert()
-            alert.messageText = syncTimedOut ? "后台服务同步超时" : "后台服务尚未运行"
-            alert.informativeText = syncTimedOut
-                ? "当前已连接后台但尚未收到首份有效状态，直接进入游戏可能无法及时生效。建议点击「\(actionTitle)」或在菜单栏尝试重新连接，也可以先打开战网。"
-                : "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。"
-            alert.addButton(withTitle: actionTitle)
-            alert.addButton(withTitle: "仍打开战网")
+        if plan.hasCancelButton {
             alert.addButton(withTitle: "取消")
-            let resp = alert.runModal()
-            if resp == .alertFirstButtonReturn {
-                let latestAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
-                guard latestAction == .install || latestAction == .update || latestAction == .reinstall else {
-                    appendLog("[提示] 弹窗期间后台状态已变化，已取消自动安装（请以当前界面状态为准）")
-                    updateDaemonButtonTitle()
-                    return
-                }
-                installOrUpdateDaemon(openBattleNetOnReady: true)
-                return
-            } else if resp != .alertSecondButtonReturn {
+        }
+
+        let resp = alert.runModal()
+        if resp == .alertSecondButtonReturn, plan.secondaryButtonTitle != nil {
+            launchBattleNetNow(isManualTrigger: true)
+            return
+        }
+        guard resp == .alertFirstButtonReturn else { return }
+
+        // Re-validate state after modal returns so stale recovery intents cancel cleanly (R54).
+        let freshReg = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        viewModel.registrationStatus = freshReg
+        let freshPlan = daemonSession.battleNetLaunchRecoveryPlan(
+            installed: isDaemonInstalled(),
+            isSocketOpen: client.isSocketOpen,
+            registrationStatus: freshReg
+        )
+        switch plan.kind {
+        case .waitDeploying, .waitHandshaking, .waitInitialScan, .proceedDirect:
+            return
+        case .openLoginItemsApproval:
+            guard freshPlan.kind == .openLoginItemsApproval else {
+                appendLog("[提示] 后台批准状态已变化，请核对后再操作")
+                refreshLocalIndicators()
                 return
             }
-        } else if latestState.isControlsEnabled {
-            client.sendCommand("WAKE")
+            onOpenLoginItemsSettings()
+        case .reconnectApprovedDaemon:
+            guard freshPlan.kind == .reconnectApprovedDaemon else {
+                appendLog("[提示] 后台状态已变化，请核对后再操作")
+                refreshLocalIndicators()
+                return
+            }
+            onReconnectDaemon()
+        case .syncTimedOutRepair, .installOrReinstallDaemon:
+            guard freshPlan.kind == plan.kind else {
+                appendLog("[提示] 弹窗期间连接或批准状态已变化，已取消自动安装（请以当前界面状态为准）")
+                refreshLocalIndicators()
+                return
+            }
+            let latestAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
+            guard latestAction == .install || latestAction == .update || latestAction == .reinstall else {
+                appendLog("[提示] 弹窗期间后台状态已变化，已取消自动安装（请以当前界面状态为准）")
+                updateDaemonButtonTitle()
+                return
+            }
+            installOrUpdateDaemon(openBattleNetOnReady: true)
         }
-        launchBattleNetNow(isManualTrigger: true)
     }
 
     private func launchBattleNetNow(isManualTrigger: Bool) {
@@ -1226,7 +1261,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lastSeenHelperVersion: daemonSession.lastSeenHelperVersion,
             lastSeenHelperBuildState: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenHelperBuildState : nil,
             lastSeenVersionRelation: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenVersionRelation : nil,
-            registrationStatus: viewModel.registrationStatus
+            registrationStatus: DaemonManager.queryLegacyDaemonRegistrationStatus()
         )
     }
 

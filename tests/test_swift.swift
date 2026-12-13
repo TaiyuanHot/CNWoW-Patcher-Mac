@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3017)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3018)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -5745,7 +5745,7 @@ func testR38V2R41R42AndUnifiedGates() {
         vm.toggleFeedback = "正在暂停反和谐，等待后台确认…"
         let hPendingBanner = measureHeight()
         vm.togglePendingLabel = nil
-        vm.toggleFeedback = "已暂停：后续新启动的游戏将保持原版（已运行窗口不受影响）"
+        vm.toggleFeedback = "已暂停：仅影响后台此后新识别的游戏窗口（已接管窗口保持现状）"
         stIdle.enabled = false; vm.state = stIdle
         vm.statusText = StatusFormatter.format(stIdle).text
         vm.hintText = StatusFormatter.bottomHint(stIdle).text
@@ -5858,11 +5858,12 @@ func testR44R47R50AndMacNativeM01ToM06() {
             check(hReinst.text.contains("重新连接") && !hReinst.text.contains("安装后台服务后"),
                   "offline installed-disconnected hint: \(hReinst.text)")
 
-            // Installed + requiresApproval -> Login Items approval guidance
+            // Installed + requiresApproval -> Login Items approval guidance (without redundant triple repetition)
             let hAppr = dm.disconnectedHint(controls: ctlReinst, cachedLocalSIP: .allowed, registrationStatus: .requiresApproval, bnetRunning: bnet)
             let indAppr = dm.disconnectedIndicatorsState(cachedLocalSIP: .allowed, installed: true, registrationStatus: .requiresApproval)
-            check(hAppr.text.contains("登录项") && indAppr.statusText.contains("登录项") && indAppr.helperText.contains("等待系统批准"),
-                  "M03 requiresApproval guides to Login Items: \(hAppr.text) / \(indAppr.statusText)")
+            check(hAppr.text.contains("返回本界面") && hAppr.text.contains("无需重装") &&
+                  indAppr.statusText.contains("等待系统批准") && indAppr.helperText.contains("等待系统批准"),
+                  "M03 requiresApproval guides cleanly without triple repetition: \(hAppr.text) / \(indAppr.statusText)")
 
             // SIP restricted -> recovery mode guidance
             let hSip = dm.disconnectedHint(controls: ctlInst, cachedLocalSIP: .restricted, registrationStatus: .notFound, bnetRunning: bnet)
@@ -6009,6 +6010,95 @@ func testR44R47R50AndMacNativeM01ToM06() {
         check(sheenSub != nil && abs(sheenSub!.frame.maxY - 480.0) < 0.5,
               "ObsidianGlassTintView sheenLayer tracks animated window resize flush at top (480pt)")
 
+        // R54: Unified Battle.net launch recovery decision & showsApprovalShortcut & handshaking gates
+        do {
+            var dmR54 = DaemonLifecycleSession()
+            // 1. requiresApproval -> openLoginItemsApproval (NOT reinstall!)
+            let pAppr = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: false, registrationStatus: .requiresApproval)
+            check(pAppr.kind == .openLoginItemsApproval && pAppr.primaryButtonTitle == "打开登录项设置" && pAppr.secondaryButtonTitle == "仍打开战网" && pAppr.hasCancelButton,
+                  "R54 requiresApproval defaults to Login Items: \(pAppr)")
+            // 2. approved & disconnected -> reconnectApprovedDaemon (NOT reinstall!)
+            let pEn = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: false, registrationStatus: .enabled)
+            check(pEn.kind == .reconnectApprovedDaemon && pEn.primaryButtonTitle == "重新连接后台" && pEn.hasCancelButton,
+                  "R54 enabled-disconnected defaults to reconnect: \(pEn)")
+            // 3. socket open / handshaking -> waitHandshaking (NOT reinstall!), isNegotiationSyncBusy=true, canExecuteDisconnectedReconnect=false
+            let pSock = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: true, registrationStatus: .enabled)
+            check(pSock.kind == .waitHandshaking && pSock.primaryButtonTitle == "等待连接",
+                  "R54 open socket defaults to waitHandshaking: \(pSock)")
+            dmR54.latestState.phase = .handshaking
+            check(!dmR54.canExecuteDisconnectedReconnect(installed: true) && dmR54.canStartInstall,
+                  "R54 handshaking disables disconnected reconnect while preserving manual repair escape hatch (R6 #3)")
+            let pHs = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: true, registrationStatus: .notFound)
+            check(pHs.kind == .waitHandshaking && pHs.primaryButtonTitle == "等待连接",
+                  "R54 handshaking phase defaults to waitHandshaking: \(pHs)")
+            // 4. notFound / notRegistered (installed, disconnected) -> installOrReinstallDaemon(installed: true)
+            dmR54.latestState.phase = .disconnected
+            check(dmR54.canExecuteDisconnectedReconnect(installed: true), "R54 disconnected restores reconnect")
+            let pNF = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: false, registrationStatus: .notFound)
+            let pNR = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: false, registrationStatus: .notRegistered)
+            check(pNF.kind == .installOrReinstallDaemon(installed: true) && pNF.primaryButtonTitle == "重装后台服务",
+                  "R54 notFound offers reinstall: \(pNF)")
+            check(pNR.kind == .installOrReinstallDaemon(installed: true) && pNR.primaryButtonTitle == "重装后台服务",
+                  "R54 notRegistered offers reinstall: \(pNR)")
+            // 5. Post-modal state drift: opened on notFound, changed to requiresApproval -> kinds differ -> stale reinstall cancelled
+            check(pNF.kind != pAppr.kind && pNF.kind != pHs.kind,
+                  "R54 post-modal drift cancels stale reinstall")
+            // 6. Uninstalled -> installOrReinstallDaemon(installed: false)
+            let pUninst = dmR54.battleNetLaunchRecoveryPlan(installed: false, isSocketOpen: false, registrationStatus: .notFound)
+            check(pUninst.kind == .installOrReinstallDaemon(installed: false) && pUninst.primaryButtonTitle == "安装后台服务",
+                  "R54 uninstalled offers install: \(pUninst)")
+            // 7. Ready & healthy -> proceedDirect
+            var stReady = HelperState()
+            stReady.phase = .ready; stReady.daemonMode = true; stReady.helperVersion = kExpectedHelperVer
+            stReady.helperBuild = kExpectedHelperBuild; stReady.sipOK = true; stReady.enabled = true
+            stReady.negotiationState = .v2Ready; stReady.hasInstanceSnapshots = true; stReady.hasCompletedInitialScan = true
+            _ = dmR54.applyReadyState(stReady)
+            let pReady = dmR54.battleNetLaunchRecoveryPlan(installed: true, isSocketOpen: true, registrationStatus: .enabled)
+            check(pReady.kind == .proceedDirect, "R54 ready daemon proceeds directly: \(pReady)")
+
+            // 8. showsApprovalShortcut hides redundant bottom-right Reinstall ONLY when offline + requiresApproval + primaryAction == .reinstall
+            let vmShortcut = PatcherViewModel()
+            vmShortcut.isSocketOpen = false
+            vmShortcut.registrationStatus = .requiresApproval
+            vmShortcut.controls = DaemonLifecycleSession().controlsState(installed: true)
+            check(vmShortcut.showsApprovalShortcut, "R54 showsApprovalShortcut true when offline requiresApproval")
+            vmShortcut.isSocketOpen = true
+            check(!vmShortcut.showsApprovalShortcut, "R54 showsApprovalShortcut false when socket open")
+            vmShortcut.isSocketOpen = false
+            vmShortcut.controls = DaemonLifecycleSession().controlsState(installed: false)
+            check(!vmShortcut.showsApprovalShortcut, "R54 showsApprovalShortcut false when uninstalled")
+
+            // 9. R54/R47 bottomHint prioritizes Retail 12.0 problem codes (3, 5, 7) over generic bnetRunning hint,
+            //    while keeping normal hint for confirmed (1) and rechecking (6)
+            for code in [3, 5, 7] {
+                var stProb = stReady
+                stProb.bnetRunning = true; stProb.gameRunning = true; stProb.hasRetail = true; stProb.procCount = 1
+                stProb.instances = [
+                    HelperInstanceState(id: 1, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+                                        persisted: true, firstEffect: "verified", retailPatch: code,
+                                        retailCoverage: code == 5 ? "undecided" : "conflict",
+                                        retailStability: code == 5 ? "pending" : "invalidated",
+                                        launchEpoch: 1700600000, confirmEpoch: 1700600010)
+                ]
+                let h = StatusFormatter.bottomHint(stProb)
+                check(h.tone == .orange && h.text.contains("正式服载入界面尚未确认"),
+                      "R54/R47 bottomHint problem code \(code) surfaces specific guidance: \(h.text)")
+            }
+            for code in [1, 6] {
+                var stOk = stReady
+                stOk.bnetRunning = true; stOk.gameRunning = true; stOk.hasRetail = true; stOk.procCount = 1
+                stOk.instances = [
+                    HelperInstanceState(id: 1, flavor: "retail", state: "active", needRestart: false, restartReason: "none",
+                                        persisted: true, firstEffect: "verified", retailPatch: code,
+                                        retailCoverage: "complete",
+                                        retailStability: code == 1 ? "confirmed" : "pending",
+                                        launchEpoch: 1700600000, confirmEpoch: 1700600010)
+                ]
+                let h = StatusFormatter.bottomHint(stOk)
+                check(h.text.contains("从战网正常进入游戏"), "R54/R47 bottomHint ok code \(code) keeps normal hint: \(h.text)")
+            }
+        }
+
         vm.logEntries = [LogEntry(id: 1, text: "[系统] 测试日志")]
         let logHost = NSHostingView(rootView: LogWindowView(model: vm))
         logHost.frame = NSRect(x: 0, y: 0, width: 620, height: 390)
@@ -6016,7 +6106,7 @@ func testR44R47R50AndMacNativeM01ToM06() {
         check(logHost.fittingSize.width >= 560, "LogWindowView renders cleanly: \(logHost.fittingSize)")
     }
 
-    print("  [OK] R44/R47/R50 + M01-M06 (conflict vs write-fail, offline hints, Login Items status, decoupled launch policy, visibleFrame clamp, LogEntry 205-wrap, ReconnectBackoff) passed")
+    print("  [OK] R44/R47/R50/R52/R54 + M01-M06 (conflict vs write-fail, unified launch recovery, approval shortcut, offline hints, decoupled launch policy, visibleFrame clamp, LogEntry 205-wrap, ReconnectBackoff) passed")
 }
 
 @main

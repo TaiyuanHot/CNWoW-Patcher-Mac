@@ -177,7 +177,8 @@ static void build_hit_set_from_direct(
         out->capture_gap = true;
         return;
     }
-    out->capture_gap = (res->capture_gap || res->root_short_read || res->dependent_read_failed);
+    out->capture_gap = (res->capture_gap || res->root_short_read || res->dependent_read_failed ||
+                        res->child_read_failures > 0ULL || res->child_short_reads > 0ULL);
     out->node_budget_truncated = res->truncated;
     out->same_addr_conflict = res->conflict;
 
@@ -300,13 +301,14 @@ retail_evt_t retail_apply_direct_result(
         rv_diff_result_t diff;
         rv_compare_sets(&p->retail_expected_set, &cand, &diff);
 
+        /* R44-1A: Full coverage strictly requires zero walk read gaps (including child read
+         * failures and genuine child short reads; verified unmapped page-end clamps in core
+         * do NOT increment child_short_reads because 0 mapped bytes were lost). */
         bool sample_complete = (!res->capture_gap && !res->truncated &&
                                 !res->root_short_read && !res->dependent_read_failed &&
+                                res->child_read_failures == 0ULL && res->child_short_reads == 0ULL &&
                                 !cand.capture_gap && !cand.capacity_overflow &&
                                 !cand.node_budget_truncated && !cand.same_addr_conflict);
-        bool any_walk_read_gap = (!sample_complete ||
-                                  res->child_read_failures > 0ULL ||
-                                  res->child_short_reads > 0ULL);
         bool desc_conflict = hit_sets_have_desc_mismatch(&p->retail_expected_set, &cand);
         bool value_mutated = (res->patched > 0) || (diff.content_mismatch > 0 && !desc_conflict);
 
@@ -333,19 +335,22 @@ retail_evt_t retail_apply_direct_result(
 
         /* Detect legitimate re-baseline scenarios (never confirm on the transition round itself):
          *  (a) Superset addition (all expected members still present + new verified member(s)),
-         *  (b) Clean full-turnover generation replacement (zero read failures anywhere & count >= expected),
-         *  (c) Baseline was originally captured under truncation/incomplete walk and is now clean. */
+         *  (b) Clean full-turnover generation replacement (zero read gaps anywhere & count >= expected),
+         *  (c) R51: Baseline was originally captured under an incomplete/truncated walk and a clean
+         *      full sample now reproduces the exact same member set -> promote to clean baseline and
+         *      require one additional independent clean recheck before confirming. */
         bool can_rebaseline_superset = (sample_complete && has_baseline &&
                                         diff.ref_only == 0 && diff.cand_only > 0 &&
                                         cand.count > 0);
-        bool can_rebaseline_turnover = (!any_walk_read_gap && has_baseline &&
+        bool can_rebaseline_turnover = (sample_complete && has_baseline &&
                                         diff.ref_only > 0 && diff.cand_only > 0 &&
                                         cand.count >= p->retail_expected_set.count);
         bool can_rebaseline_promote  = (sample_complete && has_baseline &&
                                         p->retail_baseline_incomplete &&
-                                        diff.verdict == RV_DIFF_EXACT_MATCH &&
-                                        res->patched == 0 &&
-                                        res->already_target == res->matched);
+                                        diff.ref_only == 0 && diff.cand_only == 0 &&
+                                        diff.intersection == cand.count &&
+                                        cand.count > 0 &&
+                                        res->matched > 0);
 
         rv_contract_input_t ci;
         rv_contract_output_t co;
@@ -353,9 +358,7 @@ retail_evt_t retail_apply_direct_result(
         ci.session_valid = true;
         ci.any_conflict = false;
         ci.prior_confirmed = p->retail_confirmed;
-        ci.sample_complete = exact_clean
-            ? true
-            : (diff.ref_only > 0 ? !any_walk_read_gap : sample_complete);
+        ci.sample_complete = sample_complete;
         ci.expected_set_closed = has_baseline && !p->retail_baseline_incomplete;
         ci.cand_equals_expected = exact_clean;
         ci.partial_subset_seen = (diff.intersection > 0);
@@ -381,19 +384,18 @@ retail_evt_t retail_apply_direct_result(
         p->retail_coverage = co.coverage;
         p->retail_stability = co.stability;
 
-        if (can_rebaseline_superset || can_rebaseline_turnover || can_rebaseline_promote) {
-            p->retail_set_gen++;
-            build_hit_set_from_direct(res, p->retail_set_gen, true, (uint32_t)RETAIL_TARGET_EXP, &p->retail_expected_set);
-            p->retail_baseline_incomplete = false;
-            if (can_rebaseline_promote) {
-                p->retail_coverage = RV_COV_COMPLETE;
-                p->retail_stability = RV_STAB_PENDING;
-            }
-        }
-
         if (since_first < RETAIL_STABILITY_LIMIT_MS) {
+            if (can_rebaseline_superset || can_rebaseline_turnover || can_rebaseline_promote) {
+                p->retail_set_gen++;
+                build_hit_set_from_direct(res, p->retail_set_gen, true, (uint32_t)RETAIL_TARGET_EXP, &p->retail_expected_set);
+                p->retail_baseline_incomplete = false;
+                if (can_rebaseline_promote) {
+                    p->retail_coverage = RV_COV_COMPLETE;
+                    p->retail_stability = RV_STAB_PENDING;
+                }
+            }
             p->retail_confirm_at_ms = done_ms + RETAIL_CONFIRM_DELAY_MS;
-            if (res->patched > 0 || can_rebaseline_superset || can_rebaseline_turnover) {
+            if (res->patched > 0 || can_rebaseline_superset || can_rebaseline_turnover || can_rebaseline_promote) {
                 return RETAIL_EVT_CONFIRM_REARMED;
             }
             return RETAIL_EVT_NONE;
@@ -409,7 +411,10 @@ retail_evt_t retail_apply_direct_result(
     if (res->matched > 0 && !res->capture_gap) {
         bool was_patched = p->retail_patched;
         bool incomplete_first = (res->truncated || res->root_short_read ||
-                                 res->dependent_read_failed || res->hit_count != res->matched);
+                                 res->dependent_read_failed ||
+                                 res->child_read_failures > 0ULL ||
+                                 res->child_short_reads > 0ULL ||
+                                 res->hit_count != res->matched);
         p->retail_patched = true;
         p->retail_write_failed = false;
         p->retail_conflict = false;

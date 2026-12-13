@@ -3476,9 +3476,9 @@ int main(int argc, char **argv) {
             cnwow_retail_bfs_result_t r_root_short;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, short_root_va, 1, 64, 1024, &r_root_short);
 
-            /* 7g-5 (Page-Edge Clamp regression): Child placed 0x180 (384B) before unmapped page end.
-             * Descriptor sits at +0x98..+0x108 (264B). Naive rlen/=2 (1024->512->256) missed +0x98..+0x108
-             * by 8 bytes; exact vm_page_size page_rem clamp reads all 0x180 bytes and matches cleanly! */
+            /* 7g-5 (Page-Edge Clamp regression + R44-1A): Child placed 0x180 (384B) before unmapped arena end.
+             * Descriptor sits at +0x98..+0x108 (264B). Exact vm_page_size page_rem clamp reads all 0x180 bytes,
+             * proves next page is unmapped, and records child_page_end_clamps == 1 with child_short_reads == 0! */
             memset(amem + SZ - 0x200ULL, 0, 0x200u);
             uint64_t edge_child_va = ar.base_va + SZ - 0x180ULL;
             setup_desc_array(amem + SZ - 0x180ULL + 0x98u, b1_va, b2_va, b3_va, 0);
@@ -3487,24 +3487,36 @@ int main(int argc, char **argv) {
             cnwow_retail_bfs_result_t r_page_edge;
             cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_page_edge);
 
+            /* 7g-6 (R44-1A genuine short-read counterexample): Child placed mid-page (0x2000, page_rem=8192)
+             * where arena only exposes 512B -> MUST count child_short_reads == 1, NOT page_end_clamp! */
+            write_u64(amem + 0x1000 + 0x58, c1_va);
+            write_u64(amem + 0x1000 + 0x60, 0ULL);
+            bfs_arena_t ar_mid = { .base_va = ar.base_va, .mem = amem, .size = 0x2200u };
+            cnwow_retail_bfs_result_t r_genuine_short;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar_mid, root_va, 1, 64, 1024, &r_genuine_short);
+
             int ok7g = (r_both.count == 2 && r_both.child_read_failures == 0 && r_both.dependent_read_failures == 0 &&
                         r_child_fail.count == 1 && r_child_fail.child_read_failures == 1 && r_child_fail.dependent_read_failures == 0 &&
                         r_dep_fail.count == 1 && r_dep_fail.dependent_read_failures == 1 &&
                         r_root_short.count == 1 && r_root_short.root_short_read &&
-                        r_page_edge.count == 1 && r_page_edge.child_short_reads == 1 &&
-                        r_page_edge.items[0].desc_addr == edge_child_va + 0x98ULL);
-            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d\n",
+                        r_page_edge.count == 1 && r_page_edge.child_page_end_clamps == 1 && r_page_edge.child_short_reads == 0 &&
+                        r_page_edge.items[0].desc_addr == edge_child_va + 0x98ULL &&
+                        r_genuine_short.child_short_reads == 1 && r_genuine_short.child_page_end_clamps == 0);
+            printf("[Test 7g R44 BFSGap]   ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d(clamp=%llu,short=%llu) mid_short=%llu\n",
                    ok7g, r_both.count,
                    (unsigned long long)r_child_fail.child_read_failures,
                    (unsigned long long)r_dep_fail.dependent_read_failures,
                    r_root_short.root_short_read ? 1 : 0,
-                   r_page_edge.count);
+                   r_page_edge.count,
+                   (unsigned long long)r_page_edge.child_page_end_clamps,
+                   (unsigned long long)r_page_edge.child_short_reads,
+                   (unsigned long long)r_genuine_short.child_short_reads);
             if (!ok7g) fails++;
             free(amem);
         }
     }
 
-    /* ---- Test 7h (Dim 1): Real Kernel mmap + mprotect(PROT_NONE) 128-point 8B-step Guard-Page Sweep ---- */
+    /* ---- Test 7h (Dim 1 / R55): Real Kernel mmap + mprotect(PROT_NONE) 128-point 8B-step Guard-Page Sweep ---- */
     {
         cnwow_binary_info_t self_bin7h;
         uint64_t self_base7h = 0;
@@ -3515,17 +3527,41 @@ int main(int argc, char **argv) {
         uint8_t *b1 = (uint8_t *)calloc(1, 256);
         uint8_t *b2 = (uint8_t *)calloc(1, 256);
         uint8_t *b3 = (uint8_t *)calloc(1, 256);
+        mach_port_t self_task_chk = MACH_PORT_NULL;
+        kern_return_t kr_prereq = cnwow_attach_task(getpid(), &self_task_chk);
+        if (kr_prereq == KERN_SUCCESS && self_task_chk != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), self_task_chk);
+        }
         if (pages == MAP_FAILED || !b1 || !b2 || !b3 ||
+            mprotect(pages + psz, psz, PROT_NONE) != 0 ||
             !cnwow_inspect_binary_ex(argv[0], false, &self_bin7h, err7h, sizeof(err7h)) ||
             !cnwow_get_main_base(mach_task_self(), &self_base7h, m7h, sizeof(m7h))) {
-            printf("  FAIL Test 7h setup!\n");
+            printf("  FAIL Test 7h setup (mmap/mprotect/binary/base)!\n");
+            fails++;
+        } else if (kr_prereq != KERN_SUCCESS) {
+            printf("  FAIL Test 7h prereq task_for_pid(self) unavailable (kr=%d): planned=128 attempted=0 visited=0 passed=0 failed=0 skipped=128\n",
+                   (int)kr_prereq);
             fails++;
         } else {
-            mprotect(pages + psz, psz, PROT_NONE);
             setup_b2_table(b2, true);
             setup_b3_table(b3);
             uint64_t ldb_rva7h = (uint64_t)(uintptr_t)g_fake_locale_db - self_base7h;
-            int retail_hit_ok = 0, retail_short_ok = 0, cvar_edge_ok = 0;
+            int pos_attempted = 0, pos_visited = 0, pos_passed = 0, pos_failed = 0;
+            int neg_attempted = 0, neg_visited = 0, neg_passed = 0, neg_failed = 0;
+            int cvar_attempted = 0, cvar_passed = 0, cvar_failed = 0;
+            int fail_logs = 0;
+
+            /* R55 reverse-control check: an early capture_gap with nodes_visited==0 MUST NEVER satisfy the negative predicate! */
+            cnwow_retail_direct_t bad_rstats;
+            int bad_p = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, 0ULL, 11, &bad_rstats);
+            bool neg_ctrl_rejected = !(bad_p == 0 && bad_rstats.matched == 0 && !bad_rstats.capture_gap &&
+                                       bad_rstats.nodes_visited == 2ULL && bad_rstats.child_read_failures == 0ULL &&
+                                       bad_rstats.child_short_reads == 0ULL && bad_rstats.child_page_end_clamps == 1ULL);
+            if (!neg_ctrl_rejected || !bad_rstats.capture_gap || bad_rstats.nodes_visited != 0ULL) {
+                printf("  FAIL Test 7h R55 reverse control: bad_p=%d gap=%d visits=%llu\n",
+                       bad_p, bad_rstats.capture_gap ? 1 : 0, (unsigned long long)bad_rstats.nodes_visited);
+                fails++;
+            }
 
             /* 1. Sweep all 128 8-byte aligned distances (8B..1024B) before real PROT_NONE page via real mach_vm_read/write */
             for (size_t rem = 8; rem <= 1024; rem += 8) {
@@ -3539,32 +3575,56 @@ int main(int argc, char **argv) {
                                      (uint64_t)(uintptr_t)b1,
                                      (uint64_t)(uintptr_t)b2,
                                      (uint64_t)(uintptr_t)b3, 0);
+                } else if (rem >= 0x9Cu) {
+                    /* Seed partial load-factor magic 0.75f to verify parser inspects partial bytes & cleanly rejects */
+                    uint32_t lf = 0x3f400000u;
+                    memcpy(child + 0x98, &lf, sizeof(lf));
                 }
                 cnwow_retail_direct_t rstats;
                 int p = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, ldb_rva7h, 11, &rstats);
+                uint64_t expect_clamp = (rem < 1024u) ? 1ULL : 0ULL;
                 if (rem >= 264) {
-                    if (p == 1 && rstats.matched == 1 && read_u32(b1 + 3 * 8 + 4) == 11u) {
-                        retail_hit_ok++;
+                    pos_attempted++;
+                    if (rstats.nodes_visited >= 2ULL) pos_visited++;
+                    if (!rstats.capture_gap && rstats.nodes_visited == 2ULL &&
+                        rstats.child_read_failures == 0ULL && rstats.child_short_reads == 0ULL &&
+                        rstats.child_page_end_clamps == expect_clamp &&
+                        p == 1 && rstats.matched == 1 && read_u32(b1 + 3 * 8 + 4) == 11u) {
+                        pos_passed++;
                     } else {
-                        printf("  FAIL Test 7h retail guard-page sweep at rem=%zu (0x%zX): p=%d matched=%d val=%u\n",
-                               rem, rem, p, rstats.matched, read_u32(b1 + 3 * 8 + 4));
-                        fails++;
-                        break;
+                        pos_failed++;
+                        if (fail_logs++ < 5) {
+                            printf("  FAIL Test 7h retail pos rem=%zu: p=%d m=%d vis=%llu gap=%d cf=%llu cs=%llu cl=%llu val=%u\n",
+                                   rem, p, rstats.matched, (unsigned long long)rstats.nodes_visited,
+                                   rstats.capture_gap ? 1 : 0, (unsigned long long)rstats.child_read_failures,
+                                   (unsigned long long)rstats.child_short_reads,
+                                   (unsigned long long)rstats.child_page_end_clamps, read_u32(b1 + 3 * 8 + 4));
+                        }
                     }
                 } else {
-                    if (p == 0 && rstats.matched == 0 && read_u32(b1 + 3 * 8 + 4) == 3u) {
-                        retail_short_ok++;
+                    neg_attempted++;
+                    if (rstats.nodes_visited >= 2ULL) neg_visited++;
+                    if (!rstats.capture_gap && rstats.nodes_visited == 2ULL &&
+                        rstats.child_read_failures == 0ULL && rstats.child_short_reads == 0ULL &&
+                        rstats.child_page_end_clamps == 1ULL &&
+                        p == 0 && rstats.matched == 0 && read_u32(b1 + 3 * 8 + 4) == 3u) {
+                        neg_passed++;
                     } else {
-                        printf("  FAIL Test 7h retail short-edge at rem=%zu: p=%d matched=%d\n",
-                               rem, p, rstats.matched);
-                        fails++;
-                        break;
+                        neg_failed++;
+                        if (fail_logs++ < 5) {
+                            printf("  FAIL Test 7h retail neg rem=%zu: p=%d m=%d vis=%llu gap=%d cf=%llu cs=%llu cl=%llu val=%u\n",
+                                   rem, p, rstats.matched, (unsigned long long)rstats.nodes_visited,
+                                   rstats.capture_gap ? 1 : 0, (unsigned long long)rstats.child_read_failures,
+                                   (unsigned long long)rstats.child_short_reads,
+                                   (unsigned long long)rstats.child_page_end_clamps, read_u32(b1 + 3 * 8 + 4));
+                        }
                     }
                 }
             }
 
             /* 2. Sweep all 109 8-byte aligned distances (160B..1024B) for CVar inline name before real PROT_NONE page */
             for (size_t rem = 160; rem <= 1024; rem += 8) {
+                cvar_attempted++;
                 uint8_t *cobj = pages + psz - rem;
                 memset(cobj, 0, rem);
                 memcpy(cobj + 0x88, "overrideArchive", 16);
@@ -3573,17 +3633,25 @@ int main(int argc, char **argv) {
                     dim1_real_vm_read, NULL, (uint64_t)(uintptr_t)cobj, &vm_reads
                 );
                 if (ok_cv && vm_reads >= 1ULL && vm_reads <= 2ULL) {
-                    cvar_edge_ok++;
+                    cvar_passed++;
                 } else {
-                    printf("  FAIL Test 7h CVar guard-page sweep at rem=%zu: ok=%d reads=%llu\n",
-                           rem, ok_cv ? 1 : 0, (unsigned long long)vm_reads);
-                    fails++;
-                    break;
+                    cvar_failed++;
+                    if (fail_logs++ < 5) {
+                        printf("  FAIL Test 7h CVar guard-page sweep at rem=%zu: ok=%d reads=%llu\n",
+                               rem, ok_cv ? 1 : 0, (unsigned long long)vm_reads);
+                    }
                 }
             }
-            printf("[Test 7h Dim1 GuardPg] retail_hit=%d/96 retail_short=%d/32 cvar_edge=%d/109\n",
-                   retail_hit_ok, retail_short_ok, cvar_edge_ok);
-            if (retail_hit_ok != 96 || retail_short_ok != 32 || cvar_edge_ok != 109) fails++;
+            int skipped = (96 - pos_attempted) + (32 - neg_attempted) + (109 - cvar_attempted);
+            printf("[Test 7h Dim1 GuardPg] pos=%d/%d(vis=%d,fail=%d) neg=%d/%d(vis=%d,fail=%d) cvar=%d/%d(fail=%d) skip=%d rev_ctrl=%d\n",
+                   pos_passed, pos_attempted, pos_visited, pos_failed,
+                   neg_passed, neg_attempted, neg_visited, neg_failed,
+                   cvar_passed, cvar_attempted, cvar_failed, skipped, neg_ctrl_rejected ? 1 : 0);
+            if (pos_passed != 96 || pos_visited != 96 || pos_failed != 0 ||
+                neg_passed != 32 || neg_visited != 32 || neg_failed != 0 ||
+                cvar_passed != 109 || cvar_failed != 0 || skipped != 0 || !neg_ctrl_rejected) {
+                fails++;
+            }
         }
         if (pages != MAP_FAILED) munmap(pages, psz * 2);
         free(b1); free(b2); free(b3);
@@ -3594,9 +3662,17 @@ int main(int argc, char **argv) {
         cnwow_binary_info_t self_bin7i;
         uint64_t self_base7i = 0;
         char err7i[128] = {0}, m7i[32] = {0};
+        mach_port_t t7i_chk = MACH_PORT_NULL;
+        kern_return_t kr7i = cnwow_attach_task(getpid(), &t7i_chk);
+        if (kr7i == KERN_SUCCESS && t7i_chk != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), t7i_chk);
+        }
         if (!cnwow_inspect_binary_ex(argv[0], false, &self_bin7i, err7i, sizeof(err7i)) ||
             !cnwow_get_main_base(mach_task_self(), &self_base7i, m7i, sizeof(m7i))) {
             printf("  FAIL Test 7i setup!\n");
+            fails++;
+        } else if (kr7i != KERN_SUCCESS) {
+            printf("  FAIL Test 7i prereq task_for_pid(self) unavailable (kr=%d)\n", (int)kr7i);
             fails++;
         } else {
             uint64_t def_rva7i  = (uint64_t)(uintptr_t)&g_fake_default_byte - self_base7i;

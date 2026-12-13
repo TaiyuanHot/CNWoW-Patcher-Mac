@@ -74,6 +74,12 @@ final class PatcherViewModel: ObservableObject {
     var onClearLogs: (() -> Void)?
     var onLayoutSizeChanged: (() -> Void)?
 
+    /// R54: Show the Login Items shortcut (and hide redundant bottom-right Reinstall) when waiting for approval.
+    var showsApprovalShortcut: Bool {
+        !isSocketOpen && registrationStatus == .requiresApproval &&
+            controls.primaryAction == .reinstall
+    }
+
     var canToggleEnable: Bool {
         state.isControlsEnabled
     }
@@ -450,7 +456,7 @@ struct ControlCenterView: View {
                         .disabled(!model.canToggleEnable)
                         .accessibilityLabel("反和谐总开关")
                         .accessibilityValue(model.state.enabled ? "已启用" : "已暂停")
-                        .help("一键暂停或启用反和谐（仅影响之后新启动的游戏窗口，无需卸载后台服务）")
+                        .help("一键暂停或启用反和谐（仅影响后台此后新识别的游戏窗口，已接管窗口保持现状，无需卸载后台服务）")
                     }
                 }
 
@@ -667,15 +673,15 @@ struct ControlCenterView: View {
                     .padding(.vertical, 10)
                     .background(
                         LinearGradient(
-                            colors: [Color(red: 0x1A/255.0, green: 0x8B/255.0, blue: 0xF5/255.0),
-                                     Color(red: 0x00/255.0, green: 0x68/255.0, blue: 0xD1/255.0)],
+                            colors: [Color(red: 0x06/255.0, green: 0x5D/255.0, blue: 0xB6/255.0),
+                                     Color(red: 0x00/255.0, green: 0x49/255.0, blue: 0x98/255.0)],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     )
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.24), lineWidth: 0.75))
                     .cornerRadius(10)
-                    .shadow(color: Color(red: 0x00/255.0, green: 0x67/255.0, blue: 0xCE/255.0).opacity(0.30), radius: 5, x: 0, y: 2)
+                    .shadow(color: Color(red: 0x00/255.0, green: 0x49/255.0, blue: 0x98/255.0).opacity(0.34), radius: 5, x: 0, y: 2)
                 }
                 .buttonStyle(.plain)
 
@@ -705,7 +711,7 @@ struct ControlCenterView: View {
                     .foregroundColor(model.toggleFeedback != nil ? .cGold.opacity(0.95) : .hint(model.hintTone))
                     .fixedSize(horizontal: false, vertical: true)
 
-                if !model.isSocketOpen && model.registrationStatus == .requiresApproval {
+                if model.showsApprovalShortcut {
                     Button(action: { model.onOpenLoginItems?() }) {
                         Label("打开系统登录项设置", systemImage: "gearshape")
                             .font(.system(size: 11, weight: .medium))
@@ -785,18 +791,20 @@ struct ControlCenterView: View {
                     .buttonStyle(.plain)
                     .help("在浏览器中打开 GitHub Releases 发布页查看版本更新")
 
-                    Button(action: { model.onToggleDaemon?() }) {
-                        Text(model.controls.buttonTitle)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.90) : .white.opacity(0.42))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(model.controls.buttonEnabled ? 0.09 : 0.04))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.13), lineWidth: 1))
-                            .cornerRadius(7)
+                    if !model.showsApprovalShortcut {
+                        Button(action: { model.onToggleDaemon?() }) {
+                            Text(model.controls.buttonTitle)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(model.controls.buttonEnabled ? .white.opacity(0.90) : .white.opacity(0.42))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.white.opacity(model.controls.buttonEnabled ? 0.09 : 0.04))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.13), lineWidth: 1))
+                                .cornerRadius(7)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!model.controls.buttonEnabled)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!model.controls.buttonEnabled)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
@@ -964,6 +972,7 @@ struct LogWindowView: View {
                     if !model.logQuery.isEmpty {
                         Button(action: { model.logQuery = "" }) {
                             Image(systemName: "xmark.circle.fill")
+                                .accessibilityLabel("清除日志筛选")
                                 .font(.system(size: 11))
                                 .foregroundColor(.white.opacity(0.5))
                         }
@@ -1030,7 +1039,7 @@ struct LogWindowView: View {
                 }
                 .background(Color(red: 0x10/255.0, green: 0x12/255.0, blue: 0x18/255.0))
                 .onChange(of: sourceEntries.last?.id) {
-                    if model.logQuery.isEmpty, let lastID = filteredEntries.last?.id {
+                    if model.logQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let lastID = filteredEntries.last?.id {
                         proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }

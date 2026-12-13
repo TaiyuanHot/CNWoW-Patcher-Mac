@@ -1105,11 +1105,11 @@ static void load_builtin_sidecar_locked(void) {
     g_sidecar_count = 0;
     sidecar_offset_entry_t b_forever = {
         SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
-        0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false
+        0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false, SIDECAR_CLEAR_NONE
     };
     sidecar_offset_entry_t b_retail = {
         SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
-        0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false
+        0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE
     };
     (void)add_sidecar_offset_locked(&b_forever, NULL);
     (void)add_sidecar_offset_locked(&b_retail, NULL);
@@ -1203,17 +1203,22 @@ bool sync_and_persist_sidecar_merged_ex(
                 continue;
             }
             /* R22: Never let an older disk entry clobber a newer value accepted in memory during EIO!
-             * R46: If a dirty in-memory entry shares the exact same binding, merge any missing non-zero fields from disk. */
+             * R46/R53: If a dirty in-memory entry shares the exact same binding, merge any missing
+             * non-zero fields from disk UNLESS the field was explicitly cleared during EIO. */
             if (has_dirty_in_mem_sidecar_locked(rec_staged[i].uuid)) {
                 for (int j = 0; j < g_sidecar_count; j++) {
                     if (strcmp(g_sidecar_offsets[j].uuid, rec_staged[i].uuid) == 0 &&
                         g_sidecar_offsets[j].schema_ver == SIDECAR_SCHEMA_VER &&
                         g_sidecar_offsets[j].bound_uncensor_rva == rec_staged[i].bound_uncensor_rva &&
                         g_sidecar_offsets[j].bound_cvar_ptr_rva == rec_staged[i].bound_cvar_ptr_rva) {
-                        if (g_sidecar_offsets[j].cxa_guard_rva == 0ULL && rec_staged[i].cxa_guard_rva != 0ULL) {
+                        if (g_sidecar_offsets[j].cxa_guard_rva == 0ULL &&
+                            !(g_sidecar_offsets[j].dirty_clear_mask & SIDECAR_CLEAR_CXA_GUARD) &&
+                            rec_staged[i].cxa_guard_rva != 0ULL) {
                             g_sidecar_offsets[j].cxa_guard_rva = rec_staged[i].cxa_guard_rva;
                         }
-                        if (g_sidecar_offsets[j].locale_db_rva == 0ULL && rec_staged[i].locale_db_rva != 0ULL) {
+                        if (g_sidecar_offsets[j].locale_db_rva == 0ULL &&
+                            !(g_sidecar_offsets[j].dirty_clear_mask & SIDECAR_CLEAR_LOCALE_DB) &&
+                            rec_staged[i].locale_db_rva != 0ULL) {
                             g_sidecar_offsets[j].locale_db_rva = rec_staged[i].locale_db_rva;
                         }
                         break;
@@ -1223,6 +1228,7 @@ bool sync_and_persist_sidecar_merged_ex(
             }
             sidecar_offset_entry_t clean_disk = rec_staged[i];
             clean_disk.dirty_in_mem = false;
+            clean_disk.dirty_clear_mask = SIDECAR_CLEAR_NONE;
             (void)add_sidecar_offset_locked(&clean_disk, NULL);
         }
         g_sidecar_load_degraded = false;
@@ -1234,14 +1240,16 @@ bool sync_and_persist_sidecar_merged_ex(
             accepted = false;
         } else {
             sidecar_offset_entry_t to_store = *opt_add;
-            /* R46: After final recovery & exact main-binding check, preserve existing non-zero fields
-             * for the EXACT same (uuid, bound_uncensor_rva, bound_cvar_ptr_rva) unless explicitly cleared.
-             * Changed bindings NEVER inherit stale fields. */
+            /* R46/R53: After final recovery & exact main-binding check, preserve existing non-zero fields
+             * for the EXACT same (uuid, bound_uncensor_rva, bound_cvar_ptr_rva) unless explicitly cleared,
+             * and retain explicit clear intent across EIO until disk recovers. Changed bindings NEVER inherit. */
+            uint32_t prior_clear_mask = SIDECAR_CLEAR_NONE;
             sidecar_offset_entry_t existing;
             if (lookup_sidecar_for_main_locked(opt_add->uuid,
                                                opt_add->bound_uncensor_rva,
                                                opt_add->bound_cvar_ptr_rva,
                                                &existing) == SIDECAR_MATCH_VALID) {
+                prior_clear_mask = existing.dirty_clear_mask;
                 if (to_store.cxa_guard_rva == 0ULL && !(clear_mask & SIDECAR_CLEAR_CXA_GUARD)) {
                     to_store.cxa_guard_rva = existing.cxa_guard_rva;
                 }
@@ -1249,7 +1257,11 @@ bool sync_and_persist_sidecar_merged_ex(
                     to_store.locale_db_rva = existing.locale_db_rva;
                 }
             }
+            uint32_t next_clear_mask = prior_clear_mask | clear_mask;
+            if (to_store.cxa_guard_rva != 0ULL) next_clear_mask &= ~SIDECAR_CLEAR_CXA_GUARD;
+            if (to_store.locale_db_rva != 0ULL) next_clear_mask &= ~SIDECAR_CLEAR_LOCALE_DB;
             to_store.dirty_in_mem = disk_still_degraded;
+            to_store.dirty_clear_mask = disk_still_degraded ? next_clear_mask : SIDECAR_CLEAR_NONE;
             accepted = add_sidecar_offset_locked(&to_store, &evicted);
         }
     }
@@ -1267,6 +1279,7 @@ bool sync_and_persist_sidecar_merged_ex(
             pthread_mutex_lock(&g_lock);
             for (int i = 0; i < g_sidecar_count; i++) {
                 g_sidecar_offsets[i].dirty_in_mem = false;
+                g_sidecar_offsets[i].dirty_clear_mask = SIDECAR_CLEAR_NONE;
             }
             pthread_mutex_unlock(&g_lock);
         }

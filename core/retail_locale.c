@@ -235,22 +235,32 @@ void cnwow_retail_bfs_walk_with_reader(
         retail_bfs_node_t cur = q[qhead++];
         size_t rlen = node_read_bytes;
         bool read_ok = false;
+        bool verified_page_end_clamp = false;
         out->vm_read_calls++;
         if (read_fn(read_ctx, cur.addr, buf, rlen)) {
             read_ok = true;
         } else {
             out->vm_read_failures++;
             /* First clamp to exact remaining bytes in the current vm_page_size page so heap objects
-             * allocated 264..511B before an unmapped guard page are NOT over-truncated to 256B (0x100),
-             * which would miss Locale.db2's 3x0x28 descriptor at +0x98..+0x108 by 8 bytes! */
+             * allocated 8..1023B before an unmapped guard page are read completely up to the exact
+             * VM page boundary without over-truncating 264..511B objects to 256B (0x100). */
             uint64_t page_sz = (uint64_t)vm_page_size;
             if (page_sz == 0) page_sz = 16384ULL;
             uint64_t page_rem = page_sz - (cur.addr & (page_sz - 1ULL));
-            if (page_rem >= 0x70ULL && page_rem < (uint64_t)node_read_bytes) {
+            if (page_rem >= 8ULL && page_rem < (uint64_t)node_read_bytes) {
                 rlen = (size_t)page_rem;
                 out->vm_read_calls++;
                 if (read_fn(read_ctx, cur.addr, buf, rlen)) {
                     read_ok = true;
+                    /* R44-1A: Independently probe the first 8 bytes of the next VM page.
+                     * If the next page is unmapped/unreadable, every mapped byte of this object
+                     * in the current Mach page was read (0 mapped bytes truncated). */
+                    uint8_t next_probe[8];
+                    out->vm_read_calls++;
+                    if (!read_fn(read_ctx, cur.addr + page_rem, next_probe, sizeof(next_probe))) {
+                        out->vm_read_failures++;
+                        verified_page_end_clamp = true;
+                    }
                 } else {
                     out->vm_read_failures++;
                 }
@@ -274,8 +284,13 @@ void cnwow_retail_bfs_walk_with_reader(
             continue;
         }
         if (rlen < node_read_bytes) {
-            if (cur.depth == 0) out->root_short_read = true;
-            else out->child_short_reads++;
+            if (cur.depth == 0) {
+                out->root_short_read = true;
+            } else if (verified_page_end_clamp) {
+                out->child_page_end_clamps++;
+            } else {
+                out->child_short_reads++;
+            }
         }
         out->nodes_visited++;
         out->bytes_read += (uint64_t)rlen;
@@ -430,6 +445,7 @@ int cnwow_patch_retail_locale_direct_ex(
     out->dependent_read_failed = (bfs.dependent_read_failures > 0);
     out->child_read_failures = bfs.child_read_failures;
     out->child_short_reads = bfs.child_short_reads;
+    out->child_page_end_clamps = bfs.child_page_end_clamps;
     out->matched = bfs.count;
     out->hit_count = (bfs.count <= CNWOW_RETAIL_BFS_MAX_HITS) ? bfs.count : CNWOW_RETAIL_BFS_MAX_HITS;
     for (int i = 0; i < out->hit_count; i++) {

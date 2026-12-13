@@ -400,7 +400,7 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
         const char *mode_str = rep->used_remap ? "共享内存直写" : "内核直写";
         if (rep->cvar_val_after == 0) {
             if (rep->cvar_zero_writes > 0) {
-                emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, CVar纠偏=%llu次, VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+                emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, CVar纠偏=%llu次, 轮询与复核VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
                          cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
                          (unsigned long long)rep->saw_nonzero_cnt,
                          (unsigned long long)rep->cvar_zero_writes,
@@ -408,7 +408,7 @@ static void on_uncensor_phase1(const cnwow_pin_report_t *rep, void *vctx) {
                          (unsigned long long)rep->elapsed_ms,
                          (unsigned long long)ctx->rva);
             } else {
-                emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
+                emit_log("反和谐已生效 [%s] (PID %d, %s, 拦截=%llu次, 轮询与复核VM读=%llu次, 耗时=%llums, RVA 0x%llX, overrideArchive=0 已验证)",
                          cnwow_flavor_name(ctx->flavor), ctx->pid, mode_str,
                          (unsigned long long)rep->saw_nonzero_cnt,
                          (unsigned long long)rep->cvar_vm_reads,
@@ -444,7 +444,7 @@ void set_tracked_bin_id_state(pid_t pid, uint64_t start_time_us, bin_id_state_t 
                 g_procs[i].bin_id_state = state;
                 if (state == BIN_ID_VERIFIED &&
                     g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
-                    g_uncensor_enabled) {
+                    !g_procs[i].paused_launch) {
                     wake_retail = true;
                 }
             }
@@ -695,7 +695,7 @@ void run_uncensor_target_with_ops(
                     if (g_procs[i].flavor == CNWOW_FLAVOR_RETAIL &&
                         g_procs[i].bin_id_state == BIN_ID_VERIFIED &&
                         !g_procs[i].session_revoked &&
-                        g_uncensor_enabled) {
+                        !g_procs[i].paused_launch) {
                         g_procs[i].retail_bin = bin;
                         wake_retail = true;
                     }
@@ -1166,18 +1166,23 @@ void *retail_thread(void *arg) {
                         emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核补修 %d 处 → %d.0 (%.2f ms，继续复核…)",
                                  todo_pid[i], res.patched, disp_ver, ms);
                     } else {
-                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 成员集合换代/新增 (%d 处)，已重建基准并继续复核 (%.2f ms)",
+                        emit_log("正式服载入界面 (PID %d): g_LocaleDB 完整基准已更新/换代 (%d 处)，继续复核 (%.2f ms)",
                                  todo_pid[i], res.matched, ms);
                     }
                     break;
                 case RETAIL_EVT_CONFIRM_DONE:
-                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核稳定 (%d 处 = %d.0, 读取 %.1f KB, %.2f ms)，已完成",
-                             todo_pid[i], res.matched, disp_ver, kb, ms);
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核稳定 (%d 处 = %d.0, 读取 %.1f KB / %llu 节点, 页尾钳位=%llu, %.2f ms)，已完成",
+                             todo_pid[i], res.matched, disp_ver, kb,
+                             (unsigned long long)res.nodes_visited,
+                             (unsigned long long)res.child_page_end_clamps, ms);
                     break;
                 case RETAIL_EVT_CONFIRM_UNVERIFIED:
-                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核未完整确认 (匹配=%d, 缺口=%d, 截断=%d, 依赖读错=%d)，已停止监听",
+                    emit_log("正式服载入界面 (PID %d): g_LocaleDB 复核未完整确认 (匹配=%d, 缺口=%d, 截断=%d, 根短读=%d, 依赖读错=%d, 子读错=%llu, 子短读=%llu, 页尾钳位=%llu)，已停止监听",
                              todo_pid[i], res.matched, res.capture_gap ? 1 : 0, res.truncated ? 1 : 0,
-                             res.dependent_read_failed ? 1 : 0);
+                             res.root_short_read ? 1 : 0, res.dependent_read_failed ? 1 : 0,
+                             (unsigned long long)res.child_read_failures,
+                             (unsigned long long)res.child_short_reads,
+                             (unsigned long long)res.child_page_end_clamps);
                     break;
                 case RETAIL_EVT_NONE:
                 default:

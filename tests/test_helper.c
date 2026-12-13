@@ -4110,7 +4110,7 @@ static void test_sidecar_r5(const char *tmpdir) {
     {
         sidecar_offset_entry_t orphan = {
             SIDECAR_SCHEMA_VER, "99999999-9999-9999-9999-999999999999",
-            0x6999999ULL, 0x6999900ULL, 0x69998D0ULL, 0x3999000ULL, false
+            0x6999999ULL, 0x6999900ULL, 0x69998D0ULL, 0x3999000ULL, false, SIDECAR_CLEAR_NONE
         };
         bool acc = true, ev = false;
         assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &orphan, &acc, &ev));
@@ -4118,7 +4118,7 @@ static void test_sidecar_r5(const char *tmpdir) {
 
         sidecar_offset_entry_t good = {
             SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333",
-            0x6333333ULL, 0x6333300ULL, 0x63332D0ULL, 0x3D70000ULL, false
+            0x6333333ULL, 0x6333300ULL, 0x63332D0ULL, 0x3D70000ULL, false, SIDECAR_CLEAR_NONE
         };
         /* Main-updated-then-interrupted (sidecar write error): main entry stays intact! */
         assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, fail_sidecar_write_stub, &good, &acc, &ev));
@@ -4200,8 +4200,8 @@ static void test_sidecar_r5(const char *tmpdir) {
     {
         pthread_mutex_lock(&g_lock);
         g_sidecar_count = 0;
-        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false };
-        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false };
+        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false, SIDECAR_CLEAR_NONE };
+        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE };
         assert(add_sidecar_offset_locked(&b0, NULL));
         assert(add_sidecar_offset_locked(&b1, NULL));
         bool saw_evict = false;
@@ -4236,8 +4236,8 @@ static void test_sidecar_r5(const char *tmpdir) {
         add_offset_locked("33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, NULL);
         pthread_mutex_unlock(&g_lock);
 
-        sidecar_offset_entry_t scA = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D68668ULL, false };
-        sidecar_offset_entry_t scB = { SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, 0x6332F00ULL, 0x3D6BBBBULL, false };
+        sidecar_offset_entry_t scA = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE };
+        sidecar_offset_entry_t scB = { SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, 0x6332F00ULL, 0x3D6BBBBULL, false, SIDECAR_CLEAR_NONE };
         bool acc = false, ev = false;
         assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scA, &acc, &ev) && acc);
         assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scB, &acc, &ev) && acc);
@@ -4249,12 +4249,12 @@ static void test_sidecar_r5(const char *tmpdir) {
         pthread_mutex_unlock(&g_lock);
 
         /* Adding C while EIO persists: accepted in memory, MUST NOT overwrite disk (wrote == false)! */
-        sidecar_offset_entry_t scC = { SIDECAR_SCHEMA_VER, "22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, 0x6221F00ULL, 0x3D69999ULL, false };
+        sidecar_offset_entry_t scC = { SIDECAR_SCHEMA_VER, "22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, 0x6221F00ULL, 0x3D69999ULL, false, SIDECAR_CLEAR_NONE };
         bool wrote_degraded = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scC, &acc, &ev);
         assert(acc && !wrote_degraded);
 
         /* R22 same-key conflict: updating A in memory during EIO MUST NOT be clobbered by older disk A on recovery! */
-        sidecar_offset_entry_t scA_new = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D6AAAAULL, false };
+        sidecar_offset_entry_t scA_new = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D6AAAAULL, false, SIDECAR_CLEAR_NONE };
         bool wrote_a_deg = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scA_new, &acc, &ev);
         assert(acc && !wrote_a_deg);
 
@@ -4977,21 +4977,101 @@ static void test_r44_r47_direct_verifier(void) {
     const uint32_t TGT   = (uint32_t)RETAIL_TARGET_EXP;
     bool bcast = false;
 
-    /* 1. Normal 1-item (A -> A) AND unrelated child branch failure (child_read_failures=4) -> clean CONFIRM_DONE */
+    /* 1. Normal 1-item (A -> A) with proven page-end clamps (0 child_read_failures, 0 child_short_reads) -> clean CONFIRM_DONE */
     {
         tracked_proc_t p; memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
         cnwow_retail_direct_t p1 = {
-            .matched = 1, .patched = 1, .hit_count = 1, .child_read_failures = 4,
+            .matched = 1, .patched = 1, .hit_count = 1, .child_page_end_clamps = 2,
             .hits = { { VAL_A, DESC_A, 10u } }
         };
         assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
         cnwow_retail_direct_t p2 = {
-            .matched = 1, .already_target = 1, .hit_count = 1, .child_read_failures = 4,
+            .matched = 1, .already_target = 1, .hit_count = 1, .child_page_end_clamps = 2,
             .hits = { { VAL_A, DESC_A, TGT } }
         };
         assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
         assert(p.retail_confirmed && p.retail_done && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+    }
+
+    /* 1b. R44-1A strict counterexamples: Same set (A,B -> A,B) with child_read_failures OR child_short_reads
+     *     MUST NEVER claim RV_COV_COMPLETE / CONFIRM_DONE; repeated gaps time out honestly as CONFIRM_UNVERIFIED! */
+    for (int gap_mode = 0; gap_mode < 3; gap_mode++) {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .child_short_reads = (gap_mode == 2) ? 1ULL : 0ULL,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t p2 = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .child_read_failures = (gap_mode == 0) ? 1ULL : 0ULL,
+            .child_short_reads = (gap_mode >= 1) ? 1ULL : 0ULL,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        for (int r = 0; r < 9; r++) {
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600ULL + (uint64_t)r * 1500ULL, &bcast) == RETAIL_EVT_NONE);
+            assert(!p.retail_confirmed && !p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+        }
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 2000ULL + RETAIL_STABILITY_LIMIT_MS + 10ULL, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(!p.retail_confirmed && p.retail_unverified && p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+    }
+
+    /* 1c. R51 same-set recovery matrix: Incomplete round 1 (dep_fail, root_short, truncated, child_fail, child_short)
+     *     followed by TWO clean AB rounds -> Round 2 promotes clean baseline (gen=2, NOT yet confirmed),
+     *     Round 3 independently confirms (RV_COV_COMPLETE / RV_STAB_CONFIRMED)! */
+    for (int r51_mode = 0; r51_mode < 5; r51_mode++) {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .dependent_read_failed = (r51_mode == 0),
+            .root_short_read       = (r51_mode == 1),
+            .truncated             = (r51_mode == 2),
+            .child_read_failures   = (r51_mode == 3) ? 1ULL : 0ULL,
+            .child_short_reads     = (r51_mode == 4) ? 1ULL : 0ULL,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        assert(p.retail_baseline_incomplete && p.retail_set_gen == 1ULL && p.retail_coverage == RV_COV_UNDECIDED);
+
+        cnwow_retail_direct_t clean_ab = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        /* Round 2: first clean sample promotes baseline to gen=2 and rearms — NEVER confirms immediately! */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean_ab, 3600, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!p.retail_confirmed && !p.retail_done && !p.retail_baseline_incomplete &&
+               p.retail_set_gen == 2ULL && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_PENDING);
+
+        /* Round 3: second independent clean sample confirms cleanly */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean_ab, 5200, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_confirmed && p.retail_done && !p.retail_unverified &&
+               p.retail_set_gen == 2ULL && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+    }
+
+    /* 1d. R51 fail-closed controls: incomplete AB -> clean shrunk A MUST NOT promote/confirm;
+     *     incomplete AB -> clean AB at 15s deadline MUST timeout as unverified (never confirm without 2nd clean pass)! */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2, .dependent_read_failed = true,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t shrunk = { .matched = 1, .already_target = 1, .hit_count = 1, .hits = { { VAL_A, DESC_A, TGT } } };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &shrunk, 3600, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && p.retail_baseline_incomplete && p.retail_set_gen == 1ULL);
+
+        cnwow_retail_direct_t clean_ab = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean_ab, 2000ULL + RETAIL_STABILITY_LIMIT_MS + 10ULL, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(!p.retail_confirmed && p.retail_unverified && p.retail_done && p.retail_coverage != RV_COV_COMPLETE);
     }
 
     /* 2. Stable 2-item (A,B -> A,B) -> clean CONFIRM_DONE */
@@ -5319,6 +5399,70 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
     pthread_mutex_unlock(&g_lock);
     assert(got.cxa_guard_rva == 0ULL && got.locale_db_rva == 0x106ULL);
 
+    /* 5b. R53: Explicit clear during persistent EIO MUST survive a subsequent normal EIO update AND
+     *     disk recovery reload (disk old value 0x103 MUST NOT resurrect)! */
+    {
+        /* Re-seed disk with (guard=0x103, locale=0x104) */
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
+        /* Enter degraded EIO state */
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
+        assert(g_sidecar_load_degraded);
+
+        /* Step 1 (EIO): explicitly clear cxa_guard while setting locale=0x105 */
+        sidecar_offset_entry_t eio_clr = init_sc;
+        eio_clr.cxa_guard_rva = 0ULL;
+        eio_clr.locale_db_rva = 0x105ULL;
+        assert(!sync_and_persist_sidecar_merged_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_clr,
+                                                   SIDECAR_CLEAR_CXA_GUARD, &acc, &ev) && acc);
+        /* Step 2 (still EIO): normal partial update setting locale=0x106 (clear_mask=0) preserves clear intent */
+        sidecar_offset_entry_t eio_next = init_sc;
+        eio_next.cxa_guard_rva = 0ULL;
+        eio_next.locale_db_rva = 0x106ULL;
+        assert(!sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_next, &acc, &ev) && acc);
+        /* Step 3: disk recovers during a normal update -> MUST persist (guard=0, locale=0x106), NOT 0x103! */
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &eio_next, &acc, &ev) && acc);
+        assert(!g_sidecar_load_degraded);
+
+        /* Reload from disk from scratch to prove 0x103 did NOT resurrect */
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        assert(lookup_sidecar_for_main_locked(U1, 0x101ULL, 0x102ULL, &got) == SIDECAR_MATCH_VALID);
+        pthread_mutex_unlock(&g_lock);
+        assert(got.cxa_guard_rva == 0ULL && got.locale_db_rva == 0x106ULL);
+
+        /* Re-setting a non-zero value during EIO after clear cancels clear intent and persists new value */
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
+        assert(!sync_and_persist_sidecar_merged_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_clr,
+                                                   SIDECAR_CLEAR_CXA_GUARD, &acc, &ev) && acc);
+        sidecar_offset_entry_t eio_set = init_sc;
+        eio_set.cxa_guard_rva = 0x109ULL;
+        eio_set.locale_db_rva = 0ULL;
+        assert(!sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_set, &acc, &ev) && acc);
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &eio_set, &acc, &ev) && acc);
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        assert(lookup_sidecar_for_main_locked(U1, 0x101ULL, 0x102ULL, &got) == SIDECAR_MATCH_VALID);
+        pthread_mutex_unlock(&g_lock);
+        assert(got.cxa_guard_rva == 0x109ULL && got.locale_db_rva == 0x105ULL);
+    }
+
     /* 6. Binding change MUST NEVER inherit fields from an old binding! */
     assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
     /* Update main table to new binding (0x201, 0x202) */
@@ -5349,7 +5493,7 @@ static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
     g_sidecar_load_degraded = false;
     pthread_mutex_unlock(&g_lock);
 
-    printf("  [OK] R46 sidecar field-level merge: EIO recovery preserves guard, explicit clear works, binding change never inherits stale fields\n");
+    printf("  [OK] R46/R53 sidecar field-level merge: EIO recovery preserves guard, explicit clear survives EIO recovery, binding change never inherits stale fields\n");
 }
 
 int main(int argc, char **argv) {

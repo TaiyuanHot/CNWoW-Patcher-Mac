@@ -472,7 +472,8 @@ typedef struct {
     bool same_addr_conflict;    /* R13: duplicate val_addr with differing desc_addr or cur_val */
     bool root_short_read;       /* R44: depth-0 root read had to shrink below node_read_bytes */
     uint64_t child_read_failures;     /* R44: depth >= 1 child nodes completely unreadable */
-    uint64_t child_short_reads;       /* R44: depth >= 1 child nodes shortened below node_read_bytes */
+    uint64_t child_short_reads;       /* R44: depth >= 1 child nodes shortened with unverified/mapped tail lost */
+    uint64_t child_page_end_clamps;   /* R44-1A: depth >= 1 child nodes read completely up to proven unmapped VM page end */
     uint64_t dependent_read_failures; /* R44: structurally valid 3x0x28 descriptor had bucket read fail */
     uint64_t nodes_visited;
     uint64_t bytes_read;
@@ -497,8 +498,9 @@ typedef struct {
     bool conflict;              /* same val_addr seen with differing desc/val (zero writes attempted) */
     bool root_short_read;       /* R44: root node required shortened read */
     bool dependent_read_failed; /* R44: structurally valid 3x0x28 descriptor failed dependent bucket read */
-    uint64_t child_read_failures; /* R44: depth >= 1 child node read failures */
-    uint64_t child_short_reads;   /* R44: depth >= 1 child node short reads */
+    uint64_t child_read_failures;   /* R44: depth >= 1 child node read failures */
+    uint64_t child_short_reads;     /* R44: depth >= 1 child node genuine short reads (mapped tail lost) */
+    uint64_t child_page_end_clamps; /* R44-1A: depth >= 1 child nodes read to exact proven unmapped VM page boundary */
     cnwow_retail_hit_t hits[CNWOW_RETAIL_BFS_MAX_HITS]; /* R44: exact per-hit identities */
     int hit_count;              /* R44: number of valid entries populated in hits[] */
     uint64_t nodes_visited;

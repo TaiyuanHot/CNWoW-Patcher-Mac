@@ -317,8 +317,8 @@ struct ToggleFeedbackSession: Equatable {
                     if st.gameRunning {
                         phase = .confirmed(value: inFlight, confirmEpoch: st.serverEpoch, seq: seq)
                         bannerText = inFlight
-                            ? "已开启：将作用于后续新启动的游戏窗口（已运行窗口保持现状）"
-                            : "已暂停：后续新启动的游戏将保持原版（已运行窗口不受影响）"
+                            ? "已开启：将作用于后台此后新识别的游戏窗口（已接管窗口保持现状）"
+                            : "已暂停：仅影响后台此后新识别的游戏窗口（已接管窗口保持现状）"
                         return ToggleStateApplyPlan(bannerText: bannerText, scheduleAutoDismissSeq: seq)
                     } else {
                         phase = .idle
@@ -551,6 +551,8 @@ struct DaemonLifecycleSession {
     }
 
     /// True while connected and negotiating v2 before timeout (maintenance actions locked until first snapshot or timeout).
+    /// Note: `.handshaking` (pre-READY) does NOT lock explicit manual `beginInstall` (required by R4 Case 7p-open & R6 #3),
+    /// while `battleNetLaunchRecoveryPlan` and `canExecuteDisconnectedReconnect` still guard `.handshaking` cleanly (R54).
     var isNegotiationSyncBusy: Bool {
         latestState.isConnected &&
         latestState.negotiationState == .negotiatingV2 &&
@@ -680,7 +682,7 @@ struct DaemonLifecycleSession {
         requestedBattleNetForInstall = false
         armedBattleNetVerifyGen = nil
         daemonHandshakeTimedOut = true
-        currentConnectionVerifyTimedOut = latestState.isConnected
+        currentConnectionVerifyTimedOut = (latestState.isConnected || latestState.phase == .handshaking)
         // R33 & R33-P3: Tailor timeout guidance to the actual last completed stage and only suggest actions currently available.
         if isInitialScanPendingAfterConnect {
             if isProtectedNonReplaceableConnected {
@@ -903,9 +905,9 @@ struct DaemonLifecycleSession {
         canExecuteTrayReconnect
     }
 
-    /// M01/M03: Zero-password reconnect available whenever daemon is installed on disk, not busy, and currently disconnected.
+    /// M01/M03/R54: Zero-password reconnect available whenever daemon is installed on disk, not busy, and currently disconnected.
     func canExecuteDisconnectedReconnect(installed: Bool) -> Bool {
-        !isMaintenanceBusy && !latestState.isConnected && installed
+        !isMaintenanceBusy && latestState.phase == .disconnected && installed
     }
 
     /// Unified manual reconnect authorization across both sync-timeout/initial-scan-pending and installed-disconnected states.
@@ -941,7 +943,7 @@ struct DaemonLifecycleSession {
             return BottomHint(text: "请先按说明在恢复模式放行系统调试权限，完成后即可安装后台服务", tone: .orange)
         }
         if registrationStatus == .requiresApproval {
-            return BottomHint(text: "请在「系统设置 → 通用 → 登录项」中允许 CN-WoW Patcher 后台运行", tone: .orange)
+            return BottomHint(text: "在系统设置允许后台运行后返回本界面即可自动连接，无需重装", tone: .orange)
         }
         switch controls.primaryAction {
         case .reinstall:
@@ -1112,7 +1114,7 @@ struct DaemonLifecycleSession {
                 } else if pendingDaemonVerify {
                     statusText = "正在连接并校验后台服务，请稍候…"
                 } else if registrationStatus == .requiresApproval {
-                    statusText = "后台服务等待系统批准，请在「系统设置 → 通用 → 登录项」中允许运行"
+                    statusText = "后台服务等待系统批准，请在系统设置中允许运行"
                 } else if installed && hasSeenReadyDaemon && lastSeenVersionRelation == .newer && !lastSeenHelperVersion.isEmpty {
                     let tmoNote = daemonHandshakeTimedOut ? "；上次安装校验超时" : ""
                     statusText = "后台服务已断开（上次识别为较新版 \(formattedLastSeenVersion)\(tmoNote)），若确认替换可点击「重装后台服务」"
@@ -1181,6 +1183,119 @@ struct DaemonLifecycleSession {
             menuInfoTitle: menuInfoTitle
         )
     }
+
+    /// R54: Unified single-source-of-truth recovery decision when clicking「打开战网 / 切换到战网」.
+    /// Routes handshaking, macOS Login Items approval, and approved-disconnected states to their
+    /// non-destructive next step instead of defaulting to reinstall.
+    func battleNetLaunchRecoveryPlan(
+        installed: Bool,
+        isSocketOpen: Bool,
+        registrationStatus: LegacyDaemonRegistrationStatus
+    ) -> BattleNetLaunchRecoveryPlan {
+        if isMaintenanceBusy {
+            return BattleNetLaunchRecoveryPlan(
+                kind: .waitDeploying,
+                alertTitle: "后台服务正在部署中",
+                alertBody: "后台服务维护与首扫校验尚未完成，请等待片刻亮绿灯后再进游戏；也可以先手动打开战网。",
+                primaryButtonTitle: "好，稍候再开",
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: false
+            )
+        }
+        if (((latestState.phase == .handshaking || (!latestState.isConnected && isSocketOpen)) &&
+             !currentConnectionVerifyTimedOut) || isNegotiationSyncBusy) {
+            return BattleNetLaunchRecoveryPlan(
+                kind: .waitHandshaking,
+                alertTitle: "正在连接后台服务",
+                alertBody: "后台连接已建立，正在完成握手校验。建议等待连接完成后再进游戏，也可以先打开战网进行更新。",
+                primaryButtonTitle: "等待连接",
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: false
+            )
+        }
+        if !latestState.isConnected && installed && registrationStatus == .requiresApproval {
+            return BattleNetLaunchRecoveryPlan(
+                kind: .openLoginItemsApproval,
+                alertTitle: "后台服务正在等待系统批准",
+                alertBody: "请在系统设置中允许后台运行，返回后会自动连接，无需重装。也可以先打开战网进行更新。",
+                primaryButtonTitle: "打开登录项设置",
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: true
+            )
+        }
+        if !latestState.isConnected && installed && registrationStatus == .enabled {
+            return BattleNetLaunchRecoveryPlan(
+                kind: .reconnectApprovedDaemon,
+                alertTitle: "后台服务已获批准，当前未连接",
+                alertBody: "可先尝试重新连接，连接成功后再打开战网。若多次失败，可在菜单栏手动重装。",
+                primaryButtonTitle: "重新连接后台",
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: true
+            )
+        }
+        if latestState.isConnected && isInitialScanPendingAfterConnect {
+            return BattleNetLaunchRecoveryPlan(
+                kind: .waitInitialScan,
+                alertTitle: "后台服务正在完成首次扫描",
+                alertBody: "后台服务已连接，但尚未完成首次进程扫描。建议稍候片刻后再进游戏，或先手动打开战网；如持续等待可在菜单栏点击「重新连接后台」。",
+                primaryButtonTitle: "好，稍候再开",
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: false
+            )
+        }
+        let ctlAction = controlsState(installed: installed).primaryAction
+        if latestState.isConnected && isNegotiationSyncTimedOut && ctlAction != .newerDaemon {
+            let actionTitle = installed ? "重装后台服务" : "安装后台服务"
+            return BattleNetLaunchRecoveryPlan(
+                kind: .syncTimedOutRepair(installed: installed),
+                alertTitle: "后台服务同步超时",
+                alertBody: "当前已连接后台但尚未收到首份有效状态，直接进入游戏可能无法及时生效。建议点击「\(actionTitle)」或在菜单栏尝试重新连接，也可以先打开战网。",
+                primaryButtonTitle: actionTitle,
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: true
+            )
+        }
+        if !latestState.isConnected {
+            let actionTitle = installed ? "重装后台服务" : "安装后台服务"
+            return BattleNetLaunchRecoveryPlan(
+                kind: .installOrReinstallDaemon(installed: installed),
+                alertTitle: "后台服务尚未运行",
+                alertBody: "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。",
+                primaryButtonTitle: actionTitle,
+                secondaryButtonTitle: "仍打开战网",
+                hasCancelButton: true
+            )
+        }
+        return BattleNetLaunchRecoveryPlan(
+            kind: .proceedDirect,
+            alertTitle: "",
+            alertBody: "",
+            primaryButtonTitle: "",
+            secondaryButtonTitle: nil,
+            hasCancelButton: false
+        )
+    }
+}
+
+/// R54: Unified recovery decision enum shared by Battle.net CTA alert and post-modal re-validation.
+enum BattleNetLaunchRecoveryKind: Equatable {
+    case proceedDirect
+    case waitDeploying
+    case waitHandshaking
+    case openLoginItemsApproval
+    case reconnectApprovedDaemon
+    case waitInitialScan
+    case syncTimedOutRepair(installed: Bool)
+    case installOrReinstallDaemon(installed: Bool)
+}
+
+struct BattleNetLaunchRecoveryPlan: Equatable {
+    let kind: BattleNetLaunchRecoveryKind
+    let alertTitle: String
+    let alertBody: String
+    let primaryButtonTitle: String
+    let secondaryButtonTitle: String?
+    let hasCancelButton: Bool
 }
 
 enum DaemonManager {

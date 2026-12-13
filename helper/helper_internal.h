@@ -75,7 +75,8 @@ typedef struct {
     uint64_t bound_cvar_ptr_rva;
     uint64_t cxa_guard_rva;
     uint64_t locale_db_rva;
-    bool dirty_in_mem; /* R22: accepted in memory during degraded EIO load; wins over stale disk on recovery merge */
+    bool dirty_in_mem;         /* R22: accepted in memory during degraded EIO load; wins over stale disk on recovery merge */
+    uint32_t dirty_clear_mask; /* R53: explicit field-clear intent pending disk recovery */
 } sidecar_offset_entry_t;
 
 typedef enum {

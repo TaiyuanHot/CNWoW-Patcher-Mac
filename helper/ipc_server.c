@@ -584,8 +584,8 @@ void handle_client_cmd(int fd, const char *line) {
         }
         pthread_mutex_unlock(&g_lock);
         if (changed) {
-            emit_log(next ? "反和谐已启用（后续新启动的游戏将自动生效）"
-                          : "反和谐已暂停（仅影响后续新启动的游戏，已运行窗口不受影响）");
+            emit_log(next ? "反和谐已启用（后台此后新识别的游戏窗口将自动生效）"
+                          : "反和谐已暂停（仅影响后台此后新识别的游戏窗口，已接管窗口保持现状）");
             broadcast_state();
         }
     } else if (strcmp(line, "WAKE") == 0) {
