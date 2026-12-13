@@ -61,6 +61,8 @@ enum DiagnosticsBuilder {
         registrationStatus: LegacyDaemonRegistrationStatus = .unknown,
         isMaintenanceOperating: Bool = false,
         isMaintenanceVerifying: Bool = false,
+        isNegotiationSyncTimedOut: Bool = false,
+        repairActionTitle: String? = nil,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -120,6 +122,7 @@ enum DiagnosticsBuilder {
         let statusFactsLine: String
         let freshnessLine: String
         let summaryText: String
+        let effectiveSyncTimedOut = state.initialSyncTimedOut || isNegotiationSyncTimedOut
         if state.isConnected && !awaitingFirstBusinessSnapshot {
             let buildSuffix = " \(state.helperBuildDiagnosticLabel)"
             helperVerLine = "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))"
@@ -131,15 +134,22 @@ enum DiagnosticsBuilder {
                 bnetFact = "Battle.net (local, awaiting initial scan): \(localBnetStr)"
             }
             statusFactsLine = "SIP Debug: \(sipDesc) (helper) | Enabled: \(state.enabled ? "on" : "off") | \(bnetFact)"
-            let syncTag = state.initialSyncTimedOut ? " | initial_sync_timed_out=yes" : ""
+            let syncTag = effectiveSyncTimedOut ? " | initial_sync_timed_out=yes" : ""
             freshnessLine = "Freshness: stale=\(state.isStateStale ? "yes" : "no")\(state.staleReason.isEmpty ? "" : " (\(state.staleReason))")\(syncTag) | wseq=\(state.workerTickSeq) | wage_ms=\(state.workerAgeMs)"
-            summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+            if isMaintenanceOperating {
+                // R61 connected maintenance guard: never point to disabled/hidden controls while deploy/uninstall runs.
+                summaryText = "后台服务正在执行部署或卸载维护，请稍候完成后再操作"
+            } else if isMaintenanceVerifying {
+                summaryText = "后台服务已部署，正在等待连接与握手校验，请稍候"
+            } else {
+                summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+            }
         } else if state.isConnected {
             let buildSuffix = " \(state.helperBuildDiagnosticLabel)"
             helperVerLine = "Helper Version: \(state.helperVersion.isEmpty ? "none" : state.helperVersion)\(buildSuffix) (relation=\(state.daemonVersionRelation))"
             statusFactsLine = "SIP Debug: \(sipDesc) (helper_ready) | Enabled: \(state.enabled ? "on" : "off") (ready) | Battle.net (local, awaiting first snapshot): \(localBnetStr)"
             let reasonTag: String
-            if state.initialSyncTimedOut {
+            if effectiveSyncTimedOut {
                 reasonTag = " (sync_timeout)"
             } else if !state.staleReason.isEmpty {
                 reasonTag = " (\(state.staleReason))"
@@ -148,8 +158,36 @@ enum DiagnosticsBuilder {
             } else {
                 reasonTag = ""
             }
-            freshnessLine = "Freshness: awaiting_first_snapshot\(reasonTag) | initial_sync_timed_out=\(state.initialSyncTimedOut ? "yes" : "no") | wseq=none"
-            summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+            freshnessLine = "Freshness: awaiting_first_snapshot\(reasonTag) | initial_sync_timed_out=\(effectiveSyncTimedOut ? "yes" : "no") | wseq=none"
+            if isMaintenanceOperating {
+                // R61 connected maintenance guard: preserve sync-timeout fact while suppressing disabled/hidden actions.
+                summaryText = effectiveSyncTimedOut
+                    ? "上次同步超时，后台服务正在执行部署或卸载维护，请稍候完成后再操作"
+                    : "后台服务正在执行部署或卸载维护，请稍候完成后再操作"
+            } else if isMaintenanceVerifying {
+                summaryText = effectiveSyncTimedOut
+                    ? "上次同步超时，后台服务已部署，正在等待连接与握手校验，请稍候"
+                    : "后台服务已部署，正在等待连接与握手校验，请稍候"
+            } else if state.negotiationState == .negotiatingV2 && effectiveSyncTimedOut {
+                // R66: Match the exact visible primary repair button name and respect read-only protection + local 5s verify timeout.
+                if state.protocolIncompatible || state.isDaemonNewer || state.isDaemonVersionUnknown {
+                    summaryText = "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
+                } else {
+                    let actionName: String
+                    if let explicit = repairActionTitle, !explicit.isEmpty {
+                        actionName = explicit
+                    } else if !daemonInstalled {
+                        actionName = "安装后台服务"
+                    } else if state.isDaemonOutdated {
+                        actionName = "更新后台服务"
+                    } else {
+                        actionName = "重装后台服务"
+                    }
+                    summaryText = "后台同步超时，未收到首份有效状态（可在菜单栏重连或点击右下角「\(actionName)」）"
+                }
+            } else {
+                summaryText = StatusFormatter.format(state, timeZone: timeZone).text
+            }
         } else {
             let lastSeenTag: String
             let hasExplicitLastSeen = !lastSeenHelperVersion.isEmpty ||

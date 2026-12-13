@@ -955,6 +955,55 @@ struct DaemonLifecycleSession {
         return "后台服务已连接，正在等待首次扫描（可继续等待或在菜单栏点击「重新连接后台」/卸载）"
     }
 
+    /// R61: Status guidance when deploy/uninstall/verify maintenance is active while the socket is still open.
+    /// Preserves the sync-timeout fact while stopping any recommendation of disabled/hidden actions.
+    func connectedMaintenanceStatusText() -> String? {
+        if daemonOpInProgress {
+            return isNegotiationSyncTimedOut
+                ? "上次同步超时，后台服务正在执行部署或卸载维护，请稍候完成后再操作"
+                : "后台服务正在执行部署或卸载维护，请稍候完成后再操作"
+        }
+        if pendingDaemonVerify {
+            return isNegotiationSyncTimedOut
+                ? "上次同步超时，后台服务已部署，正在等待连接与握手校验，请稍候"
+                : "后台服务已部署，正在等待连接与握手校验，请稍候"
+        }
+        return nil
+    }
+
+    /// R61 / R66: Single-source-of-truth status guidance when v2 negotiation sync times out,
+    /// matching the actual visible & enabled primary button (`controls.buttonTitle`) and maintenance state.
+    func syncTimedOutStatusText(controls: DaemonControlsState) -> String {
+        if let maint = connectedMaintenanceStatusText() {
+            return maint
+        }
+        if controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
+            return "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
+        }
+        switch controls.primaryAction {
+        case .install, .update, .reinstall:
+            return "后台同步超时，未收到首份有效状态（可在菜单栏重连或点击右下角「\(controls.buttonTitle)」）"
+        default:
+            return "后台同步超时，未收到首份有效状态（可在菜单栏「重新连接后台」或稍候重试）"
+        }
+    }
+
+    /// R61 / R66: Bottom hint synchronized with sync-timeout recovery button or ongoing maintenance.
+    func syncTimedOutBottomHint(controls: DaemonControlsState) -> BottomHint {
+        if isMaintenanceBusy {
+            return BottomHint(text: "后台服务正在部署与校验，请稍候片刻…", tone: .muted)
+        }
+        if controls.primaryAction == .newerDaemon || isProtectedNonReplaceableConnected {
+            return BottomHint(text: "后台同步超时且版本需核对（已只读保护），请核对并使用配套版本", tone: .orange)
+        }
+        switch controls.primaryAction {
+        case .install, .update, .reinstall:
+            return BottomHint(text: "首份状态同步已超时，可在菜单栏「重新连接后台」或点击右下角「\(controls.buttonTitle)」", tone: .orange)
+        default:
+            return BottomHint(text: "首份状态同步已超时，可在菜单栏尝试重新连接或稍候重试", tone: .orange)
+        }
+    }
+
     /// Offline bottom hint derived strictly from current state & available action (fixes R36/R43 adjacent static install hint).
     func disconnectedHint(
         controls: DaemonControlsState,
@@ -1269,9 +1318,9 @@ struct DaemonLifecycleSession {
                 hasCancelButton: false
             )
         }
-        let ctlAction = controlsState(installed: installed).primaryAction
-        if latestState.isConnected && isNegotiationSyncTimedOut && ctlAction != .newerDaemon {
-            let actionTitle = installed ? "重装后台服务" : "安装后台服务"
+        let ctl = controlsState(installed: installed)
+        if latestState.isConnected && isNegotiationSyncTimedOut && ctl.primaryAction != .newerDaemon {
+            let actionTitle = ctl.buttonTitle
             return BattleNetLaunchRecoveryPlan(
                 kind: .syncTimedOutRepair(installed: installed),
                 alertTitle: "后台服务同步超时",

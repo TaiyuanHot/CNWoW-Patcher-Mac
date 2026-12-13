@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3022)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3023)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6608,6 +6608,200 @@ func testR44R47R50AndMacNativeM01ToM06() {
                           !dVer.contains("重新连接后台") && !dVer.contains("重装后台服务") && !dVer.contains("卸载"),
                           "R61 verifying (\(reg.diagnosticLabel)) advises waiting, no hidden controls: \(dVer)")
                 }
+            }
+
+            // 20. R61 connected-maintenance guard: sync-timeout while still connected -> beginInstall / beginUninstall -> failure restore -> snapshot recovery
+            do {
+                for opKind in ["deploy", "uninstall"] {
+                    var ps = HelperProtocolSession(); ps.resetForHandshake()
+                    _ = ps.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=701\tcaps=inst_v1", now: t0, monoNow: 100.0)
+                    _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=701\tcaps=inst_v1", now: t0, monoNow: 100.1)
+                    // Tick at +7s triggers initialSyncTimedOut
+                    if let stTmo = ps.onPingTick(now: t0.addingTimeInterval(7), monoNow: 107.0) {
+                        var dm = DaemonLifecycleSession()
+                        _ = dm.applyReadyState(stTmo)
+                        check(dm.isNegotiationSyncTimedOut, "R61 connected(\(opKind)): sync timeout active at 7s")
+                        let ctlBefore = dm.controlsState(installed: true)
+                        check(ctlBefore.primaryAction == .reinstall && ctlBefore.buttonTitle == "重装后台服务",
+                              "R61 connected(\(opKind)): reinstall available before op")
+
+                        let started = (opKind == "deploy") ? dm.beginInstall(openBattleNetOnReady: false) : dm.beginUninstall()
+                        check(started && dm.daemonOpInProgress, "R61 connected(\(opKind)): maintenance started while still connected")
+                        let ctlOp = dm.controlsState(installed: true)
+                        check(ctlOp.primaryAction == .busy && !ctlOp.buttonEnabled && ctlOp.buttonTitle == "处理中…" &&
+                              !dm.canExecuteManualReconnect(installed: true) && ctlOp.menuUninstallHidden,
+                              "R61 connected(\(opKind)): controls locked during op")
+                        let maintStatus = dm.connectedMaintenanceStatusText() ?? ""
+                        check(maintStatus.contains("上次同步超时") && maintStatus.contains("请稍候") &&
+                              !maintStatus.contains("重连") && !maintStatus.contains("重装"),
+                              "R61 connected(\(opKind)): connectedMaintenanceStatusText preserves timeout & drops disabled actions: \(maintStatus)")
+                        let maintHint = dm.syncTimedOutBottomHint(controls: ctlOp)
+                        check(maintHint.text.contains("请稍候") && !maintHint.text.contains("重装") && !maintHint.text.contains("重连"),
+                              "R61 connected(\(opKind)): hint advises waiting: \(maintHint.text)")
+                        let diagOp = DiagnosticsBuilder.buildReport(
+                            state: dm.latestState, cachedLocalSIP: .allowed, daemonInstalled: true,
+                            macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                            localBattleNetRunning: false, registrationStatus: .enabled,
+                            isMaintenanceOperating: dm.daemonOpInProgress, isMaintenanceVerifying: dm.pendingDaemonVerify,
+                            isNegotiationSyncTimedOut: dm.isNegotiationSyncTimedOut, now: t0.addingTimeInterval(8), timeZone: utc
+                        )
+                        check(diagOp.contains("Summary: 上次同步超时，后台服务正在执行部署或卸载维护，请稍候完成后再操作") &&
+                              !diagOp.contains("可点击「重装") && !diagOp.contains("重新连接"),
+                              "R61 connected(\(opKind)): diagnostics summary suppresses disabled controls while connected: \(diagOp)")
+
+                        // Simulate maintenance failure while still connected -> controls & sync-timeout recovery restore cleanly
+                        if opKind == "deploy" {
+                            _ = dm.applyInstallCompletion(ok: false, stderr: "User canceled")
+                        } else {
+                            _ = dm.applyUninstallCompletion(ok: false, stderr: "User canceled")
+                        }
+                        check(!dm.daemonOpInProgress && dm.connectedMaintenanceStatusText() == nil,
+                              "R61 connected(\(opKind)): failure clears maintenance busy")
+                        let ctlAfterFail = dm.controlsState(installed: true)
+                        let textAfterFail = dm.syncTimedOutStatusText(controls: ctlAfterFail)
+                        check(ctlAfterFail.primaryAction == .reinstall && ctlAfterFail.buttonEnabled &&
+                              dm.canExecuteManualReconnect(installed: true) && textAfterFail.contains("重装后台服务"),
+                              "R61 connected(\(opKind)): failure restores reinstall & reconnect guidance: \(textAfterFail)")
+
+                        // First fresh snapshot arrives -> clears sync timeout cleanly
+                        _ = ps.ingestLine("SNAP_BEGIN\tepoch=701\tseq=1\tcount=0\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=0\tgame=0\tforever=0\tretail=0\tprocs=0\tuncensor=idle\tfstate=idle\trstate=idle\tenabled=1\tgear=idle\trpatch=0\tperm=0", now: t0.addingTimeInterval(10), monoNow: 110.0)
+                        if case .state(let stOk) = ps.ingestLine("SNAP_END\tepoch=701\tseq=1\tcount=0", now: t0.addingTimeInterval(10), monoNow: 110.0).event {
+                            _ = dm.applyReadyState(stOk)
+                            check(!dm.isNegotiationSyncTimedOut && dm.controlsState(installed: true).primaryAction == .uninstall,
+                                  "R61 connected(\(opKind)): fresh snapshot clears sync timeout")
+                        }
+                    } else {
+                        check(false, "R61 connected(\(opKind)): expected timeout state at 7s")
+                    }
+                }
+            }
+
+            // 21. R66: Sync-timeout action label parity across all 4 version relations x 2 installed states + at5-hello local 5s timeout
+            do {
+                let versionCases: [(String, String, Int, Bool, String, Bool)] = [
+                    // (label, ver, build, installed, expectedButtonOrProtected, isProtected)
+                    ("exact-present",   kExpectedHelperVer, kExpectedHelperBuild,     true,  "重装后台服务", false),
+                    ("exact-absent",    kExpectedHelperVer, kExpectedHelperBuild,     false, "安装后台服务", false),
+                    ("old-present",     kExpectedHelperVer, kExpectedHelperBuild - 1, true,  "更新后台服务", false),
+                    ("old-absent",      kExpectedHelperVer, kExpectedHelperBuild - 1, false, "安装后台服务", false),
+                    ("newer-present",   kExpectedHelperVer, kExpectedHelperBuild + 1, true,  "已只读保护",   true),
+                    ("newer-absent",    kExpectedHelperVer, kExpectedHelperBuild + 1, false, "已只读保护",   true),
+                    ("unknown-present", "badver",           0,                        true,  "已只读保护",   true),
+                    ("unknown-absent",  "badver",           0,                        false, "已只读保护",   true),
+                ]
+                for (lbl, ver, bld, inst, expectSub, isProt) in versionCases {
+                    var ps = HelperProtocolSession(); ps.resetForHandshake()
+                    let bldPart = bld > 0 ? "\tbuild=\(bld)" : ""
+                    _ = ps.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(ver)\(bldPart)\tenabled=1\tproto=2\tepoch=710\tcaps=inst_v1", now: t0, monoNow: 200.0)
+                    _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=710\tcaps=inst_v1", now: t0, monoNow: 200.1)
+                    if let stTmo = ps.onPingTick(now: t0.addingTimeInterval(7), monoNow: 207.0) {
+                        var dm = DaemonLifecycleSession(); _ = dm.applyReadyState(stTmo)
+                        let ctl = dm.controlsState(installed: inst)
+                        let syncText = dm.syncTimedOutStatusText(controls: ctl)
+                        let syncHint = dm.syncTimedOutBottomHint(controls: ctl)
+                        let bnetPlan = dm.battleNetLaunchRecoveryPlan(installed: inst, isSocketOpen: true, registrationStatus: .enabled)
+                        let repairArg: String? = (ctl.primaryAction == .install || ctl.primaryAction == .update || ctl.primaryAction == .reinstall) ? ctl.buttonTitle : nil
+                        let diag = DiagnosticsBuilder.buildReport(
+                            state: dm.latestState, cachedLocalSIP: .allowed, daemonInstalled: inst,
+                            macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                            localBattleNetRunning: false, registrationStatus: .enabled,
+                            isMaintenanceOperating: false, isMaintenanceVerifying: false,
+                            isNegotiationSyncTimedOut: dm.isNegotiationSyncTimedOut,
+                            repairActionTitle: repairArg, now: t0.addingTimeInterval(7), timeZone: utc
+                        )
+                        check(syncText.contains(expectSub) && syncHint.text.contains(expectSub) && diag.contains(expectSub),
+                              "R66 (\(lbl)): title/hint/diag must match '\(expectSub)' | title=\(syncText) | hint=\(syncHint.text)")
+                        if isProt {
+                            check(ctl.primaryAction == .newerDaemon && bnetPlan.kind == .proceedDirect,
+                                  "R66 (\(lbl)): read-only protected daemon never prompts overwrite")
+                        } else {
+                            check(ctl.buttonTitle == expectSub && bnetPlan.primaryButtonTitle == expectSub &&
+                                  bnetPlan.alertBody.contains("「\(expectSub)」"),
+                                  "R66 (\(lbl)): button & Battle.net prompt match '\(expectSub)' (got \(ctl.buttonTitle) / \(bnetPlan.primaryButtonTitle))")
+                        }
+                        // StatusFormatter.format(st) without install context must NOT hardcode "重装后台服务"
+                        let fmtNoCtx = StatusFormatter.format(stTmo, timeZone: utc)
+                        check(!fmtNoCtx.text.contains("重装后台服务"),
+                              "R66 (\(lbl)): context-free StatusFormatter must not hardcode 重装后台服务: \(fmtNoCtx.text)")
+                    } else {
+                        check(false, "R66 (\(lbl)): expected sync timeout state at 7s")
+                    }
+                }
+
+                // at5-hello: Local 5s verify timeout on exact build fires BEFORE HelperState.initialSyncTimedOut flips -> diagnostics MUST agree with panel!
+                var ps5 = HelperProtocolSession(); ps5.resetForHandshake()
+                _ = ps5.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=715\tcaps=inst_v1", now: t0, monoNow: 300.0)
+                _ = ps5.ingestLine("HELLO_OK\tproto=2\tepoch=715\tcaps=inst_v1", now: t0, monoNow: 300.1)
+                let stPreTmo = ps5.state
+                var dm5 = DaemonLifecycleSession()
+                _ = dm5.beginInstall(openBattleNetOnReady: false)
+                let instPlan = dm5.applyInstallCompletion(ok: true, stderr: "")
+                _ = dm5.applyReadyState(stPreTmo)
+                _ = dm5.handleVerifyTimeout(expectedGen: instPlan.verifyGen)
+                check(!stPreTmo.initialSyncTimedOut && dm5.isNegotiationSyncTimedOut,
+                      "R66 at5-hello: local verify timeout sets isNegotiationSyncTimedOut before client 6s timer")
+                let ctl5 = dm5.controlsState(installed: true)
+                let diag5 = DiagnosticsBuilder.buildReport(
+                    state: dm5.latestState, cachedLocalSIP: .allowed, daemonInstalled: true,
+                    macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                    localBattleNetRunning: false, registrationStatus: .enabled,
+                    isMaintenanceOperating: false, isMaintenanceVerifying: false,
+                    isNegotiationSyncTimedOut: dm5.isNegotiationSyncTimedOut,
+                    repairActionTitle: ctl5.buttonTitle, now: t0.addingTimeInterval(5), timeZone: utc
+                )
+                check(diag5.contains("Freshness: awaiting_first_snapshot (sync_timeout) | initial_sync_timed_out=yes") &&
+                      diag5.contains("Summary: 后台同步超时，未收到首份有效状态（可在菜单栏重连或点击右下角「重装后台服务」）") &&
+                      !diag5.contains("正在同步后台状态"),
+                      "R66 at5-hello: diagnostics reflects local 5s sync timeout + exact button title: \(diag5)")
+            }
+
+            // 22. R67: Legacy v1 (or v2->v1 fallback) before first valid STATE must NOT prematurely report "等待游戏启动…"
+            do {
+                // (a) legacy-on: 2.4.7 READY enabled=1 (no STATE yet)
+                var psOn = HelperProtocolSession(); psOn.resetForHandshake()
+                _ = psOn.ingestLine("READY\tpid=80\tsip=1\tdaemon=1\tver=2.4.7\tenabled=1", now: t0, monoNow: 400.0)
+                let dOn = StatusFormatter.format(psOn.state, timeZone: utc)
+                let hOn = StatusFormatter.bottomHint(psOn.state)
+                let diagOn = DiagnosticsBuilder.buildReport(state: psOn.state, cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [], localBattleNetRunning: false, now: t0, timeZone: utc)
+                check(dOn.text == "已连接，正在等待后台状态…" && dOn.tone == .orange &&
+                      dOn.menuTitle == "CN-WoW Patcher · 已连接，正在等待后台状态…" &&
+                      hOn.text.contains("正在等待首份业务状态") &&
+                      diagOn.contains("Summary: 已连接，正在等待后台状态…") &&
+                      !diagOn.contains("等待游戏启动"),
+                      "R67 legacy-on waits for first STATE across title/menu/diag: \(dOn.text)")
+
+                // (b) legacy-off: 2.4.7 READY enabled=0 preserves known paused fact
+                var psOff = HelperProtocolSession(); psOff.resetForHandshake()
+                _ = psOff.ingestLine("READY\tpid=81\tsip=1\tdaemon=1\tver=2.4.7\tenabled=0", now: t0, monoNow: 400.0)
+                let dOff = StatusFormatter.format(psOff.state, timeZone: utc)
+                check(dOff.text.contains("反和谐已暂停") && dOff.tone == .orange,
+                      "R67 legacy-off preserves known paused fact: \(dOff.text)")
+
+                // (c) legacy-fallback: V2 daemon falls back to v1 without STATE yet
+                var psFb = HelperProtocolSession(); psFb.resetForHandshake()
+                _ = psFb.ingestLine("READY\tpid=82\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=1\tproto=2\tepoch=720\tcaps=inst_v1", now: t0, monoNow: 400.0)
+                _ = psFb.ingestLine("HELLO_ERR\tmin_proto=1\tmax_proto=1", now: t0, monoNow: 400.1)
+                _ = psFb.ingestLine("HELLO_OK\tproto=1\tepoch=720", now: t0, monoNow: 400.2)
+                let dFb = StatusFormatter.format(psFb.state, timeZone: utc)
+                check(psFb.state.negotiationState == .v1Settled && !psFb.state.hasReceivedLegacyState &&
+                      dFb.text == "已连接，正在等待后台状态…" && StatusFormatter.daemonLabel(psFb.state) == "后台服务：同步中…",
+                      "R67 legacy-fallback waits for STATE & labels syncing: \(dFb.text)")
+
+                // (d) legacy-invalid: malformed STATE rejected -> still waits
+                _ = psOn.ingestLine("STATE\tmalformed_without_required_fields=1", now: t0.addingTimeInterval(1), monoNow: 401.0)
+                check(!psOn.state.hasReceivedLegacyState && StatusFormatter.format(psOn.state, timeZone: utc).text == "已连接，正在等待后台状态…",
+                      "R67 legacy-invalid keeps waiting")
+
+                // (e) legacy-wait: stale timeout before first STATE -> preserves initial_scan_pending text
+                _ = psOn.onPingTick(now: t0.addingTimeInterval(7), monoNow: 407.0)
+                check(psOn.state.isStateStale && StatusFormatter.format(psOn.state, timeZone: utc).text.contains("首次扫描"),
+                      "R67 legacy-wait preserves timeout text: \(StatusFormatter.format(psOn.state, timeZone: utc).text)")
+
+                // (f) legacy-complete: valid STATE arrives -> transitions to active / idle cleanly
+                _ = psOn.ingestLine("STATE\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=1\tgear=fast\trpatch=0\tperm=0", now: t0.addingTimeInterval(8), monoNow: 408.0)
+                let dDone = StatusFormatter.format(psOn.state, timeZone: utc)
+                check(psOn.state.hasReceivedLegacyState && dDone.text.contains("已生效"),
+                      "R67 legacy-complete recovers to active summary: \(dDone.text)")
             }
         }
 

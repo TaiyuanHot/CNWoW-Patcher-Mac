@@ -3,7 +3,7 @@ import Foundation
 // MARK: - Shared App & Helper Constants
 let kAppVersion           = "v3.0.0-beta.3"
 let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3022
+let kExpectedHelperBuild  = 3023
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall
@@ -774,7 +774,7 @@ enum StatusFormatter {
                 if st.isDaemonNewer || st.isDaemonVersionUnknown {
                     text = "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
                 } else {
-                    text = "后台同步超时，未收到首份有效状态（可点击「重装后台服务」或在菜单栏重新连接）"
+                    text = "后台同步超时，未收到首份有效状态（可在菜单栏重新连接，或使用界面右下角维修入口）"
                 }
             } else if st.isStateStale && st.staleReason == "wake" {
                 text = "系统唤醒，正在等待后台首份状态…"
@@ -808,6 +808,16 @@ enum StatusFormatter {
             return DisplayStatus(text: text, tone: .orange, trayMode: .paused, menuTitle: "CN-WoW Patcher · \(text)")
         case .allowed:
             break
+        }
+        // R67: On legacy v1 (or v2->v1 fallback) before the first valid STATE frame arrives,
+        // never prematurely report "等待游戏启动…" while game/window state is still unknown;
+        // preserve the known paused fact from READY (enabled=0).
+        if st.negotiationState == .v1Settled && !st.hasReceivedLegacyState {
+            let text = st.enabled
+                ? "已连接，正在等待后台状态…"
+                : "反和谐已暂停（此后后台新识别的窗口将保持原版）"
+            let tray: TrayMode = st.enabled ? .ready : .paused
+            return DisplayStatus(text: text, tone: .orange, trayMode: tray, menuTitle: "CN-WoW Patcher · \(text)")
         }
         if !st.gameRunning {
             let text = st.enabled ? "等待游戏启动…" : "反和谐已暂停（此后后台新识别的窗口将保持原版）"
@@ -960,6 +970,9 @@ enum StatusFormatter {
         if st.negotiationState == .negotiatingV2 {
             return "后台服务：同步中…"
         }
+        if st.negotiationState == .v1Settled && !st.hasReceivedLegacyState {
+            return "后台服务：同步中…"
+        }
         if st.isDaemonNewer {
             return "后台版本较新 (\(st.helperVersion))"
         }
@@ -1002,6 +1015,18 @@ enum StatusFormatter {
             )
         }
         if st.negotiationState == .negotiatingV2 {
+            if st.initialSyncTimedOut {
+                if st.isDaemonNewer || st.isDaemonVersionUnknown {
+                    return BottomHint(
+                        text: "后台同步超时且版本需核对（已只读保护），请核对并使用配套版本",
+                        tone: .orange
+                    )
+                }
+                return BottomHint(
+                    text: "首份状态同步已超时，可在菜单栏尝试重新连接，或使用界面右下角维修入口",
+                    tone: .orange
+                )
+            }
             return BottomHint(
                 text: "正在与后台协商协议并同步首份状态，请稍候…",
                 tone: .muted

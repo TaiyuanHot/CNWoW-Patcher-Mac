@@ -794,42 +794,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case .unknown:    sipText = "SIP 状态：检测失败"; sipTone = .orange
         }
 
-        let helperWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.isDaemonVersionUnknown ||
-                         st.protocolIncompatible || st.isStateStale || st.negotiationState == .negotiatingV2
-        let helperText: String
-        if !st.isConnected {
-            helperText = "后台服务：未连接"
-        } else if st.protocolIncompatible {
-            helperText = "后台协议不兼容（只读）"
-        } else if st.negotiationState == .negotiatingV2 {
-            helperText = daemonSession.isNegotiationSyncTimedOut ? "后台服务：同步超时" : "后台服务：同步中…"
-        } else if st.isDaemonNewer {
-            helperText = "后台版本较新 (\(st.helperVersion))"
-        } else if st.isDaemonVersionUnknown {
-            let v = st.helperVersion.isEmpty ? "未知" : st.helperVersion
-            helperText = "后台版本未知 (\(v))"
-        } else if st.isDaemonOutdated {
-            let v = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
-            helperText = st.daemonMode ? "后台服务待更新 (\(v))" : "检测到旧按需服务，请安装常驻"
-        } else {
-            helperText = StatusFormatter.daemonLabel(st)
-        }
-
+        let helperDisp = connectedHelperDisplay(for: st)
         let disp = StatusFormatter.format(st)
         let hint = StatusFormatter.bottomHint(st)
         let cards = PatcherViewModel.buildInstanceCards(from: st)
-        let shouldPulse = st.negotiationState == .negotiatingV2 ||
-                          st.isStateStale ||
-                          st.uncensorState == "pinning" ||
-                          st.uncensorState == "calibrating" ||
-                          st.instances.contains(where: { $0.state == "pinning" || $0.state == "calibrating" || $0.retailPatch == 6 })
+        let shouldPulse = connectedShouldPulse(for: st)
 
         viewModel.isSocketOpen = true
         viewModel.state = st
         viewModel.sipText = sipText
         viewModel.sipTone = sipTone
-        viewModel.helperText = helperText
-        viewModel.helperTone = helperWarn ? .orange : .green
+        viewModel.helperText = helperDisp.text
+        viewModel.helperTone = helperDisp.tone
         viewModel.bnetRunning = effectiveBnetRunning
         viewModel.statusText = disp.text
         viewModel.statusTone = disp.tone
@@ -848,6 +824,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         resizeMainWindowToFit()
     }
 
+    private func connectedHelperDisplay(for st: HelperState) -> (text: String, tone: StatusTone) {
+        let helperWarn = !st.isConnected || st.isDaemonOutdated || st.isDaemonNewer || st.isDaemonVersionUnknown ||
+                         st.protocolIncompatible || st.isStateStale || st.negotiationState == .negotiatingV2 ||
+                         (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState)
+        let helperText: String
+        if !st.isConnected {
+            helperText = "后台服务：未连接"
+        } else if st.protocolIncompatible {
+            helperText = "后台协议不兼容（只读）"
+        } else if st.negotiationState == .negotiatingV2 {
+            helperText = daemonSession.isNegotiationSyncTimedOut ? "后台服务：同步超时" : "后台服务：同步中…"
+        } else if st.isDaemonNewer {
+            helperText = "后台版本较新 (\(st.helperVersion))"
+        } else if st.isDaemonVersionUnknown {
+            let v = st.helperVersion.isEmpty ? "未知" : st.helperVersion
+            helperText = "后台版本未知 (\(v))"
+        } else if st.isDaemonOutdated {
+            let v = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
+            helperText = st.daemonMode ? "后台服务待更新 (\(v))" : "检测到旧按需服务，请安装常驻"
+        } else {
+            helperText = StatusFormatter.daemonLabel(st)
+        }
+        return (helperText, helperWarn ? .orange : .green)
+    }
+
+    private func connectedShouldPulse(for st: HelperState) -> Bool {
+        st.negotiationState == .negotiatingV2 ||
+        (st.negotiationState == .v1Settled && !st.hasReceivedLegacyState && st.enabled) ||
+        st.isStateStale ||
+        st.uncensorState == "pinning" ||
+        st.uncensorState == "calibrating" ||
+        st.instances.contains(where: { $0.state == "pinning" || $0.state == "calibrating" || $0.retailPatch == 6 })
+    }
+
     // MARK: - LaunchDaemon Lifecycle Actions
     func applyDaemonControls(_ ctl: DaemonControlsState) {
         let installed = isDaemonInstalled()
@@ -861,28 +871,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuReconnectItem?.isEnabled = canReconnect
 
         let syncTimedOut = daemonSession.isNegotiationSyncTimedOut
-        if ctl.primaryAction == .busy {
-            if daemonSession.isInitialScanPendingTimedOutOrStale {
-                viewModel.helperText = "后台服务：等待首扫…"
-                viewModel.helperTone = .orange
-                viewModel.statusText = daemonSession.initialScanPendingStatusText(controls: ctl)
-                viewModel.statusTone = .orange
-                viewModel.statusPulse = true
-            }
-        } else if syncTimedOut {
-            viewModel.helperText = "后台服务：同步超时"
+        if daemonSession.latestState.isConnected, let maintText = daemonSession.connectedMaintenanceStatusText() {
+            // R61: Connected maintenance (deploy/uninstall/verify) overrides stale sync-timeout or normal text
+            // so panel title, hint, and tray menu never recommend disabled/hidden recovery controls.
+            viewModel.helperText = daemonSession.daemonOpInProgress ? "后台服务：维护中…" : "后台校验中…"
             viewModel.helperTone = .orange
-            viewModel.statusText = (ctl.primaryAction == .newerDaemon)
-                ? "后台同步超时，且版本需核对（已只读保护，请使用配套版本）"
-                : "后台同步超时，未收到首份有效状态（可在菜单栏重连或点击右下角重装）"
-            viewModel.statusTone = .orange
-            viewModel.statusPulse = false
-        } else if daemonSession.isInitialScanPendingTimedOutOrStale {
-            viewModel.helperText = "后台服务：等待首扫…"
-            viewModel.helperTone = .orange
-            viewModel.statusText = daemonSession.initialScanPendingStatusText(controls: ctl)
+            viewModel.statusText = maintText
             viewModel.statusTone = .orange
             viewModel.statusPulse = true
+            viewModel.hintText = "后台服务正在部署与校验，请稍候片刻…"
+            viewModel.hintTone = .muted
+            statusMenuInfoItem.title = "CN-WoW Patcher · \(maintText)"
+        } else if ctl.primaryAction == .busy {
+            if daemonSession.isInitialScanPendingTimedOutOrStale {
+                let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
+                viewModel.helperText = "后台服务：等待首扫…"
+                viewModel.helperTone = .orange
+                viewModel.statusText = initText
+                viewModel.statusTone = .orange
+                viewModel.statusPulse = true
+                statusMenuInfoItem.title = "CN-WoW Patcher · \(initText)"
+            }
+        } else if syncTimedOut {
+            let syncText = daemonSession.syncTimedOutStatusText(controls: ctl)
+            let syncHint = daemonSession.syncTimedOutBottomHint(controls: ctl)
+            viewModel.helperText = "后台服务：同步超时"
+            viewModel.helperTone = .orange
+            viewModel.statusText = syncText
+            viewModel.statusTone = .orange
+            viewModel.statusPulse = false
+            viewModel.hintText = syncHint.text
+            viewModel.hintTone = syncHint.tone
+            statusMenuInfoItem.title = "CN-WoW Patcher · \(syncText)"
+        } else if daemonSession.isInitialScanPendingTimedOutOrStale {
+            let initText = daemonSession.initialScanPendingStatusText(controls: ctl)
+            viewModel.helperText = "后台服务：等待首扫…"
+            viewModel.helperTone = .orange
+            viewModel.statusText = initText
+            viewModel.statusTone = .orange
+            viewModel.statusPulse = true
+            statusMenuInfoItem.title = "CN-WoW Patcher · \(initText)"
+        } else if isHelperSocketOpen && daemonSession.latestState.isConnected {
+            let st = daemonSession.latestState
+            let helperDisp = connectedHelperDisplay(for: st)
+            let disp = StatusFormatter.format(st)
+            let hint = StatusFormatter.bottomHint(st)
+            viewModel.helperText = helperDisp.text
+            viewModel.helperTone = helperDisp.tone
+            viewModel.statusText = disp.text
+            viewModel.statusTone = disp.tone
+            viewModel.statusPulse = connectedShouldPulse(for: st)
+            viewModel.hintText = hint.text
+            viewModel.hintTone = hint.tone
+            statusMenuInfoItem.title = disp.menuTitle
         }
     }
 
@@ -1267,10 +1308,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func buildSanitizedDiagnosticsReport() -> String {
         let osVer = ProcessInfo.processInfo.operatingSystemVersion
         let osStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+        let installed = isDaemonInstalled()
+        let ctl = daemonSession.controlsState(installed: installed)
+        let repairTitle: String?
+        switch ctl.primaryAction {
+        case .install, .update, .reinstall:
+            repairTitle = ctl.buttonTitle
+        default:
+            repairTitle = nil
+        }
         return DiagnosticsBuilder.buildReport(
             state: latestState,
             cachedLocalSIP: cachedLocalSIP,
-            daemonInstalled: isDaemonInstalled(),
+            daemonInstalled: installed,
             macOSVersion: osStr,
             externalWoWDetected: !viewModel.externalWoWVolumes.isEmpty,
             recentLogs: logLines,
@@ -1280,7 +1330,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lastSeenVersionRelation: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenVersionRelation : nil,
             registrationStatus: DaemonManager.queryLegacyDaemonRegistrationStatus(),
             isMaintenanceOperating: daemonSession.daemonOpInProgress,
-            isMaintenanceVerifying: daemonSession.pendingDaemonVerify
+            isMaintenanceVerifying: daemonSession.pendingDaemonVerify,
+            isNegotiationSyncTimedOut: daemonSession.isNegotiationSyncTimedOut,
+            repairActionTitle: repairTitle
         )
     }
 
