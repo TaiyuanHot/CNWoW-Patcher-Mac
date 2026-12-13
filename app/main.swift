@@ -621,7 +621,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         toggleSession.handleDisconnect()
         viewModel.isSocketOpen = false
         viewModel.registrationStatus = regStatus
-        viewModel.state = daemonSession.latestState
+        var disconnectedState = daemonSession.latestState
+        if let knownEn = daemonSession.lastConfirmedEnabled {
+            disconnectedState.enabled = knownEn
+        }
+        viewModel.state = disconnectedState
+        viewModel.lastKnownToggleEnabled = daemonSession.lastConfirmedEnabled
         viewModel.togglePendingLabel = nil
         viewModel.toggleFeedback = nil
         viewModel.sipText = ind.sipText
@@ -639,7 +644,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         if let lastSt = daemonSession.lastKnownConnectedState {
             viewModel.lastKnownCards = PatcherViewModel.buildHistoricalCards(from: lastSt)
-            viewModel.lastKnownToggleEnabled = lastSt.enabled
+            viewModel.lastKnownCapTruncated = lastSt.capTruncated
             if let ts = daemonSession.lastKnownSnapshotAt {
                 let fmt = DateFormatter()
                 fmt.locale = Locale(identifier: "en_US_POSIX")
@@ -651,11 +656,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         } else {
             viewModel.lastKnownCards = []
             viewModel.lastKnownUpdatedTime = nil
-            viewModel.lastKnownToggleEnabled = nil
+            viewModel.lastKnownCapTruncated = false
         }
 
         statusMenuEnableItem?.isEnabled = false
-        statusMenuEnableItem?.state = (daemonSession.lastKnownConnectedState?.enabled ?? daemonSession.latestState.enabled) ? .on : .off
+        statusMenuEnableItem?.state = (daemonSession.lastConfirmedEnabled ?? daemonSession.latestState.enabled) ? .on : .off
         statusMenuBnetItem?.title = bnet ? "切换到战网" : "打开战网"
         let quitTitle = installed ? "退出界面（后台可能仍在运行）" : "退出界面"
         statusMenuQuitItem?.title = quitTitle
@@ -702,7 +707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let installed = isDaemonInstalled()
         let canControl = st.isControlsEnabled
         statusMenuEnableItem?.isEnabled = canControl
-        let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : (installed ? "退出界面（后台可能仍在运行）" : "退出界面")
+        let quitTitle = st.isConnected ? "退出界面（后台继续运行）" : (installed ? "退出界面（后台可能仍在运行）" : "退出界面")
         statusMenuQuitItem?.title = quitTitle
         appMenuQuitItem?.title = quitTitle
 
@@ -712,7 +717,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let disp = StatusFormatter.format(st)
             let hint = StatusFormatter.bottomHint(st)
             viewModel.isSocketOpen = true
-            viewModel.state = st
+            var hsDisplay = st
+            if let knownEn = daemonSession.lastConfirmedEnabled {
+                hsDisplay.enabled = knownEn
+            }
+            viewModel.state = hsDisplay
+            viewModel.lastKnownToggleEnabled = daemonSession.lastConfirmedEnabled
             viewModel.togglePendingLabel = toggleSession.pendingShortLabel
             viewModel.toggleFeedback = tfPlan.bannerText
             viewModel.helperText = "后台服务：握手中…"
@@ -744,7 +754,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 viewModel.showSIPGuide = true
             }
             let readyPlan = daemonSession.applyReadyState(st)
-            viewModel.lastKnownToggleEnabled = daemonSession.lastKnownConnectedState?.enabled ?? st.enabled
+            viewModel.lastKnownToggleEnabled = daemonSession.lastConfirmedEnabled ?? st.enabled
+            viewModel.lastKnownCapTruncated = daemonSession.lastKnownConnectedState?.capTruncated ?? false
             for msg in readyPlan.logs { appendLog(msg) }
             if readyPlan.shouldOpenBattleNet {
                 client.sendCommand("WAKE")
@@ -1267,7 +1278,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             lastSeenHelperVersion: daemonSession.lastSeenHelperVersion,
             lastSeenHelperBuildState: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenHelperBuildState : nil,
             lastSeenVersionRelation: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenVersionRelation : nil,
-            registrationStatus: DaemonManager.queryLegacyDaemonRegistrationStatus()
+            registrationStatus: DaemonManager.queryLegacyDaemonRegistrationStatus(),
+            isMaintenanceOperating: daemonSession.daemonOpInProgress,
+            isMaintenanceVerifying: daemonSession.pendingDaemonVerify
         )
     }
 

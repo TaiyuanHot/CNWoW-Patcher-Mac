@@ -59,6 +59,8 @@ enum DiagnosticsBuilder {
         lastSeenHelperBuildState: HelperBuildState? = nil,
         lastSeenVersionRelation: DaemonVersionRelation? = nil,
         registrationStatus: LegacyDaemonRegistrationStatus = .unknown,
+        isMaintenanceOperating: Bool = false,
+        isMaintenanceVerifying: Bool = false,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -172,7 +174,13 @@ enum DiagnosticsBuilder {
             statusFactsLine = "SIP Debug: \(sipDesc) (local_cache) | Enabled: unknown (\(phaseDesc)) | Battle.net (local): \(localBnetStr)"
             let lastConfirmedStr = state.lastValidSnapshotAt.map { fmt.string(from: $0) } ?? "none"
             freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_wseq=\(state.workerTickSeq)"
-            if state.phase == .handshaking {
+            if isMaintenanceOperating {
+                // R61 maintenance guard: while deploying/uninstalling, controls are disabled/hidden -> advise waiting.
+                summaryText = "后台服务正在执行部署或卸载维护，请稍候完成后再操作"
+            } else if isMaintenanceVerifying {
+                // R61 maintenance guard: deployed and waiting for handshake verification -> do NOT suggest disabled Reinstall/Reconnect.
+                summaryText = "后台服务已部署，正在等待连接与握手校验，请稍候"
+            } else if state.phase == .handshaking {
                 summaryText = StatusFormatter.format(state, timeZone: timeZone).text
             } else if !daemonInstalled {
                 summaryText = "后台服务未连接（未安装），请点击右下角「安装后台服务」"

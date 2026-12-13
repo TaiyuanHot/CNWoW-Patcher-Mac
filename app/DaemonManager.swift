@@ -531,6 +531,9 @@ struct DaemonLifecycleSession {
     // M01/M05: Retain last confirmed business snapshot across unexpected disconnects so users see timestamped prior windows
     private(set) var lastKnownConnectedState: HelperState? = nil
     private(set) var lastKnownSnapshotAt: Date? = nil
+    /// R64: Most recent daemon-confirmed `enabled` state (independent of whether `wseq` advanced for window history).
+    /// Updated only on protocol-compatible authoritative daemon snapshots/STATE; never mutated by unacknowledged local clicks.
+    private(set) var lastConfirmedEnabled: Bool? = nil
 
     /// Formatted last-seen helper identity including build number when known or malformed for same SemVer (R39).
     var formattedLastSeenVersion: String {
@@ -621,6 +624,7 @@ struct DaemonLifecycleSession {
             hasSeenReadyDaemon = false
             lastKnownConnectedState = nil
             lastKnownSnapshotAt = nil
+            lastConfirmedEnabled = nil
             var logs: [String] = []
             if let w = warning, !w.isEmpty {
                 logs.append("[警告] \(w)")
@@ -725,6 +729,13 @@ struct DaemonLifecycleSession {
             lastKnownConnectedState = st
             lastKnownSnapshotAt = st.lastValidSnapshotAt
         }
+        // R64: Track daemon-confirmed toggle value independently from wseq-gated window history because
+        // ENABLED broadcasts arrive immediately with the same wseq before the next watcher scan completes.
+        if !st.protocolIncompatible && !st.isDaemonVersionUnknown &&
+           ((st.negotiationState == .v2Ready && st.hasInstanceSnapshots) ||
+            (st.negotiationState == .v1Settled && st.hasReceivedLegacyState)) {
+            lastConfirmedEnabled = st.enabled
+        }
         var logs: [String] = []
         var openBnet = false
         if pendingDaemonVerify {
@@ -816,6 +827,7 @@ struct DaemonLifecycleSession {
             hasSeenReadyDaemon = false
             lastKnownConnectedState = nil
             lastKnownSnapshotAt = nil
+            lastConfirmedEnabled = nil
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
                 outcome: outcome,
@@ -834,6 +846,7 @@ struct DaemonLifecycleSession {
             hasSeenReadyDaemon = false
             lastKnownConnectedState = nil
             lastKnownSnapshotAt = nil
+            lastConfirmedEnabled = nil
             latestState = HelperState()
             return DaemonUninstallCompletionPlan(
                 outcome: outcome,
@@ -1176,7 +1189,7 @@ struct DaemonLifecycleSession {
             helperText = "后台服务：维护中…"
             menuInfoTitle = "CN-WoW Patcher · 维护中…"
         } else if pendingDaemonVerify {
-            helperText = "后台服务：等待握手…"
+            helperText = "后台校验中…"
             menuInfoTitle = "CN-WoW Patcher · 等待握手…"
         } else if registrationStatus == .requiresApproval {
             helperText = "后台服务：等待系统批准"

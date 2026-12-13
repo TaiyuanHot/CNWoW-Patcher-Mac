@@ -3248,7 +3248,7 @@ func testHelperClientSecurityAndEofFraming() {
             let planA = hostA.daemonSession.applyInstallCompletion(ok: true, stderr: "")
             hostA.refreshDaemonUI()
             check(hostA.lblStatus.stringValue == "正在连接并校验后台服务，请稍候…" &&
-                  hostA.lblHelper.stringValue == "后台服务：等待握手…" &&
+                  hostA.lblHelper.stringValue == "后台校验中…" &&
                   !hostA.btnDaemon.isEnabled && hostA.btnDaemon.title == "握手校验中…",
                   "Case 7p-closed initial verify-window UI rendered")
 
@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3021)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3022)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -6463,6 +6463,151 @@ func testR44R47R50AndMacNativeM01ToM06() {
                 check(vmA11y.toggleAccessibilityValue == "已暂停", "M04 live paused value")
                 vmA11y.state.enabled = true
                 check(vmA11y.toggleAccessibilityValue == "已启用", "M04 live enabled value")
+            }
+
+            // 17. R64: Disconnected toggle consistency across panel, menu checkmark & VoiceOver a11y when ENABLED
+            //     broadcast arrives with same wseq (before next watcher scan), plus unconfirmed click & uninstall guards
+            do {
+                let baseT = Date(timeIntervalSince1970: 1700001001)
+                func runToggleDisconnect(startEnabled: Bool, withPriorPing: Bool, staleBroadcast: Bool) {
+                    var ps = HelperProtocolSession(); ps.resetForHandshake()
+                    let en0 = startEnabled ? 1 : 0
+                    let en1 = startEnabled ? 0 : 1
+                    _ = ps.ingestLine("READY\tpid=42\tsip=1\tdaemon=1\tver=\(kExpectedHelperVer)\tbuild=\(kExpectedHelperBuild)\tenabled=\(en0)\tproto=2\tepoch=800\tcaps=inst_v1", now: baseT, monoNow: 100.0)
+                    _ = ps.ingestLine("HELLO_OK\tproto=2\tepoch=800\tcaps=inst_v1", now: baseT, monoNow: 100.1)
+                    var dm = DaemonLifecycleSession()
+                    var tg = ToggleFeedbackSession()
+
+                    // Initial fresh window scan (seq=2, wseq=1)
+                    _ = ps.ingestLine("SNAP_BEGIN\tepoch=800\tseq=2\tcount=1\tcap_trunc=0\twseq=1\twage_ms=5\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(en0)\tgear=fast\trpatch=0\tperm=0", now: baseT, monoNow: 101.0)
+                    _ = ps.ingestLine("INST\tepoch=800\tseq=2\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: baseT, monoNow: 101.0)
+                    let rInit = ps.ingestLine("SNAP_END\tepoch=800\tseq=2\tcount=1", now: baseT, monoNow: 101.0)
+                    if case .state(let s0) = rInit.event {
+                        _ = dm.applyReadyState(s0)
+                        _ = tg.applyAuthoritativeState(s0)
+                    }
+                    check(dm.lastConfirmedEnabled == startEnabled && dm.lastKnownConnectedState?.snapshotSeq == 2,
+                          "R64 initial confirmed toggle=\(startEnabled), historySeq=2")
+
+                    // User clicks toggle (panel or menu -> ToggleFeedbackSession)
+                    let req = tg.beginToggle(target: !startEnabled, currentState: ps.state)
+                    check(req != nil && dm.lastConfirmedEnabled == startEnabled,
+                          "R64 unacknowledged local click MUST NOT mutate lastConfirmedEnabled")
+
+                    if withPriorPing {
+                        // In-flight STATUS reply carrying old enabled value (seq=4, wseq=1)
+                        _ = ps.ingestLine("SNAP_BEGIN\tepoch=800\tseq=4\tcount=1\tcap_trunc=0\twseq=1\twage_ms=1\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(en0)\tgear=fast\trpatch=0\tperm=0", now: baseT.addingTimeInterval(0.2), monoNow: 101.2)
+                        _ = ps.ingestLine("INST\tepoch=800\tseq=4\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: baseT.addingTimeInterval(0.2), monoNow: 101.2)
+                        let rPing = ps.ingestLine("SNAP_END\tepoch=800\tseq=4\tcount=1", now: baseT.addingTimeInterval(0.2), monoNow: 101.2)
+                        if case .state(let sp) = rPing.event {
+                            _ = dm.applyReadyState(sp)
+                            _ = tg.applyAuthoritativeState(sp)
+                        }
+                    }
+
+                    // Daemon broadcasts confirmed toggle (seq=5, SAME wseq=1, optional stale wage_ms=7000)
+                    let wage = staleBroadcast ? 7000 : 1
+                    _ = ps.ingestLine("SNAP_BEGIN\tepoch=800\tseq=5\tcount=1\tcap_trunc=0\twseq=1\twage_ms=\(wage)\tsip=1\tbnet=1\tgame=1\tforever=1\tretail=0\tprocs=1\tuncensor=active\tfstate=active\trstate=idle\tenabled=\(en1)\tgear=fast\trpatch=0\tperm=0", now: baseT.addingTimeInterval(0.5), monoNow: 101.5)
+                    _ = ps.ingestLine("INST\tepoch=800\tseq=5\tid=1\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=1\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000105", now: baseT.addingTimeInterval(0.5), monoNow: 101.5)
+                    let rAck = ps.ingestLine("SNAP_END\tepoch=800\tseq=5\tcount=1", now: baseT.addingTimeInterval(0.5), monoNow: 101.5)
+                    if case .state(let sAck) = rAck.event {
+                        _ = dm.applyReadyState(sAck)
+                        let tp = tg.applyAuthoritativeState(sAck)
+                        check(tp.bannerText != nil, "R64 live toggle ack confirmed")
+                    }
+
+                    // Disconnect BEFORE next wseq scan -> window history stays at seq=2 (R62), while panel/menu/a11y ALL reflect !startEnabled (R64)!
+                    dm.handleDisconnect()
+                    tg.handleDisconnect()
+                    let expectEn = !startEnabled
+                    var dispSt = dm.latestState
+                    if let knownEn = dm.lastConfirmedEnabled { dispSt.enabled = knownEn }
+                    let vm64 = PatcherViewModel()
+                    vm64.isSocketOpen = false
+                    vm64.state = dispSt
+                    vm64.lastKnownToggleEnabled = dm.lastConfirmedEnabled
+                    let menuChecked = dm.lastConfirmedEnabled ?? dm.latestState.enabled
+                    let expectA11y = expectEn ? "未连接（上次已启用）" : "未连接（上次已暂停）"
+                    check(dm.lastKnownConnectedState?.snapshotSeq == 2 &&
+                          dm.lastConfirmedEnabled == expectEn &&
+                          vm64.state.enabled == expectEn &&
+                          menuChecked == expectEn &&
+                          vm64.toggleAccessibilityValue == expectA11y,
+                          "R64 disconnect parity (start=\(startEnabled), ping=\(withPriorPing), stale=\(staleBroadcast)): histSeq=\(String(describing: dm.lastKnownConnectedState?.snapshotSeq)) visual=\(vm64.state.enabled) menu=\(menuChecked) a11y=\(vm64.toggleAccessibilityValue)")
+
+                    // Unconfirmed reverse click before disconnect never alters lastConfirmedEnabled, and clean uninstall clears it to nil
+                    check(dm.beginUninstall(), "R64 beginUninstall")
+                    _ = dm.applyUninstallCompletion(ok: true, stderr: "")
+                    check(dm.lastConfirmedEnabled == nil, "R64 clean uninstall clears lastConfirmedEnabled")
+                }
+                for startEn in [true, false] {
+                    for ping in [false, true] {
+                        runToggleDisconnect(startEnabled: startEn, withPriorPing: ping, staleBroadcast: false)
+                    }
+                }
+                runToggleDisconnect(startEnabled: true, withPriorPing: false, staleBroadcast: true)
+            }
+
+            // 18. R65: Tracking-cap warning strictly matches displayed snapshot (live vs disconnected historical)
+            do {
+                let vm65 = PatcherViewModel()
+                let oneCard = [InstanceCardItem(id: 1, ordinal: 1, flavor: "forever", flavorLabel: "无限服",
+                                                launchTime: "06:30", stateBadge: "上次已验证", stateTone: .gray,
+                                                extraBadge: nil, extraTone: .gray, detail: "上次确认于 06:30:01", isStale: true)]
+                // (a) gained: 1 valid card (cap=false) + stale 16-card frame (state.capTruncated=true) -> disconnected MUST NOT show warning!
+                vm65.isSocketOpen = false
+                vm65.state.capTruncated = true
+                vm65.lastKnownCards = oneCard
+                vm65.lastKnownCapTruncated = false
+                check(vm65.displayedCapTruncatedWarning == nil,
+                      "R65 gained: stale capTruncated MUST NOT leak onto 1-card valid history")
+
+                // (b) lost: 16 valid cards (cap=true) + stale 1-card frame (state.capTruncated=false) -> disconnected MUST preserve warning!
+                vm65.state.capTruncated = false
+                vm65.lastKnownCapTruncated = true
+                check(vm65.displayedCapTruncatedWarning == "注意：上次记录已达追踪上限，部分运行窗口可能未完整列出",
+                      "R65 lost: valid history capTruncated preserved on disconnect: \(String(describing: vm65.displayedCapTruncatedWarning))")
+
+                // (c) no-prior: first frame stale cap=true, no history cards -> MUST NOT show orphan warning!
+                vm65.state.capTruncated = true
+                vm65.lastKnownCards = []
+                vm65.lastKnownCapTruncated = false
+                check(vm65.displayedCapTruncatedWarning == nil,
+                      "R65 no-prior: zero orphan cap warning without valid history")
+
+                // (d) live connected cap=true shows live warning; negotiatingV2 suppresses it
+                vm65.isSocketOpen = true
+                vm65.state.negotiationState = .v2Ready
+                vm65.state.capTruncated = true
+                check(vm65.displayedCapTruncatedWarning == "注意：已达追踪上限，部分运行窗口可能未完整列出",
+                      "R65 live connected cap warning preserved")
+                vm65.state.negotiationState = .negotiatingV2
+                check(vm65.displayedCapTruncatedWarning == nil, "R65 negotiatingV2 suppresses unsettled cap warning")
+            }
+
+            // 19. R61 maintenance-phase diagnostics guard: while operating/verifying, NEVER recommend disabled/hidden actions
+            do {
+                for reg in [LegacyDaemonRegistrationStatus.requiresApproval, .enabled, .notRegistered, .notFound, .unknown] {
+                    let dOp = DiagnosticsBuilder.buildReport(
+                        state: HelperState(), cachedLocalSIP: .allowed, daemonInstalled: true,
+                        macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                        localBattleNetRunning: false, registrationStatus: reg,
+                        isMaintenanceOperating: true, isMaintenanceVerifying: false, now: t0, timeZone: utc
+                    )
+                    check(dOp.contains("Summary: 后台服务正在执行部署或卸载维护，请稍候完成后再操作") &&
+                          !dOp.contains("重新连接后台") && !dOp.contains("重装后台服务"),
+                          "R61 operating (\(reg.diagnosticLabel)) advises waiting, no disabled controls: \(dOp)")
+
+                    let dVer = DiagnosticsBuilder.buildReport(
+                        state: HelperState(), cachedLocalSIP: .allowed, daemonInstalled: true,
+                        macOSVersion: "15.2.0", externalWoWDetected: false, recentLogs: [],
+                        localBattleNetRunning: false, registrationStatus: reg,
+                        isMaintenanceOperating: false, isMaintenanceVerifying: true, now: t0, timeZone: utc
+                    )
+                    check(dVer.contains("Summary: 后台服务已部署，正在等待连接与握手校验，请稍候") &&
+                          !dVer.contains("重新连接后台") && !dVer.contains("重装后台服务") && !dVer.contains("卸载"),
+                          "R61 verifying (\(reg.diagnosticLabel)) advises waiting, no hidden controls: \(dVer)")
+                }
             }
         }
 

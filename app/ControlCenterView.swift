@@ -49,6 +49,7 @@ final class PatcherViewModel: ObservableObject {
     @Published var instanceCards: [InstanceCardItem] = []
     @Published var lastKnownCards: [InstanceCardItem] = []
     @Published var lastKnownUpdatedTime: String? = nil
+    @Published var lastKnownCapTruncated = false
     @Published var lastKnownToggleEnabled: Bool? = nil
     @Published var showSIPGuide = false
     @Published var togglePendingLabel: String? = nil
@@ -94,6 +95,17 @@ final class PatcherViewModel: ObservableObject {
             return prev ? "未连接（上次已启用）" : "未连接（上次已暂停）"
         }
         return "尚未连接"
+    }
+
+    /// R65: Strictly bind the tracking-cap warning to the exact snapshot being rendered
+    /// (live snapshot when connected; lastKnownConnectedState when disconnected — never mix stale capTruncated with historical cards).
+    var displayedCapTruncatedWarning: String? {
+        if isSocketOpen || !instanceCards.isEmpty {
+            guard state.capTruncated && state.negotiationState != .negotiatingV2 else { return nil }
+            return "注意：已达追踪上限，部分运行窗口可能未完整列出"
+        }
+        guard !lastKnownCards.isEmpty && lastKnownCapTruncated else { return nil }
+        return "注意：上次记录已达追踪上限，部分运行窗口可能未完整列出"
     }
 
     static func buildInstanceCards(from st: HelperState, timeZone: TimeZone = .current) -> [InstanceCardItem] {
@@ -523,12 +535,12 @@ struct ControlCenterView: View {
                     .cornerRadius(8)
                 }
 
-                if model.state.capTruncated {
+                if let capWarn = model.displayedCapTruncatedWarning {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11))
                             .foregroundColor(.cOrange)
-                        Text("注意：已达追踪上限，部分运行窗口可能未完整列出")
+                        Text(capWarn)
                             .font(.system(size: 11))
                             .foregroundColor(Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0))
                     }
