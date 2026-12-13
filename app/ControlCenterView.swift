@@ -2,7 +2,7 @@ import Cocoa
 import QuartzCore
 import SwiftUI
 
-// MARK: - View Model Bridging AppDelegate State to Native macOS SwiftUI Views
+// MARK: - View Model Bridging AppDelegate State to Adaptive Glass Scheme C SwiftUI Views
 struct InstanceCardItem: Identifiable, Equatable {
     let id: UInt64
     let ordinal: Int
@@ -197,7 +197,7 @@ final class PatcherViewModel: ObservableObject {
 
             switch inst.state {
             case "active":
-                badge = (inst.flavor == "retail") ? "反和谐已验证" : "已验证"
+                badge = "反和谐已验证"
                 tone = .green
                 var retailProblemOrPending = false
                 if inst.flavor == "retail", let rp = inst.retailPatch {
@@ -209,7 +209,7 @@ final class PatcherViewModel: ObservableObject {
                     } else if rd.isFinalConfirmed {
                         extraTone = .green
                     } else {
-                        extraTone = .gray
+                        extraTone = .gray // blue progress badge rendered specially
                     }
                 }
                 if inst.confirmEpoch > 0 {
@@ -217,8 +217,8 @@ final class PatcherViewModel: ObservableObject {
                         Date(timeIntervalSince1970: TimeInterval(inst.confirmEpoch)),
                         timeZone: timeZone
                     )
-                    // R47: Clearly scope timestamp to anti-censorship when Retail loading screen is not final-confirmed.
-                    detailParts.append(retailProblemOrPending ? "反和谐核对于 \(cStr)" : "核对于 \(cStr)")
+                    // R47: Clearly scope confirmation timestamp to anti-censorship when Retail loading screen is unconfirmed/problematic.
+                    detailParts.append(retailProblemOrPending ? "反和谐核对于 \(cStr)" : "确认于 \(cStr)")
                 } else {
                     detailParts.append("overrideArchive = 0")
                 }
@@ -290,31 +290,68 @@ final class PatcherViewModel: ObservableObject {
     }
 }
 
-// MARK: - Semantic Adaptive macOS Color Helpers (Light & Dark Aqua + High Contrast)
-private extension Color {
-    static let cardSurface = Color(nsColor: .controlBackgroundColor)
-    static let cardBorder  = Color(nsColor: .separatorColor).opacity(0.45)
-    static let windowCanvas = Color(nsColor: .windowBackgroundColor)
+// MARK: - Adaptive Frosted-Glass Control Center Palette (Dark Obsidian Glass + Light Control Center Glass)
+private struct GlassPalette {
+    let isDark: Bool
 
-    static func semanticTone(_ t: StatusTone) -> Color {
+    var textPrimary: Color   { isDark ? .white.opacity(0.96) : Color(red: 0x11/255.0, green: 0x18/255.0, blue: 0x27/255.0) }
+    var textTitle: Color     { isDark ? .white.opacity(0.90) : Color(red: 0x11/255.0, green: 0x18/255.0, blue: 0x27/255.0) }
+    var textBody: Color      { isDark ? .white.opacity(0.86) : Color(red: 0x1F/255.0, green: 0x29/255.0, blue: 0x37/255.0) }
+    var textSecondary: Color { isDark ? .white.opacity(0.64) : Color.black.opacity(0.60) }
+    var textMuted: Color     { isDark ? .white.opacity(0.48) : Color.black.opacity(0.48) }
+
+    var heroFill: Color       { isDark ? .white.opacity(0.055) : .white.opacity(0.66) }
+    var stripFill: Color      { isDark ? .white.opacity(0.038) : .white.opacity(0.52) }
+    var stripBorder: Color    { isDark ? .white.opacity(0.085) : .black.opacity(0.09) }
+    var subCardFill: Color    { isDark ? .black.opacity(0.22)  : .white.opacity(0.76) }
+    var subCardBorder: Color  { isDark ? .white.opacity(0.075) : .black.opacity(0.085) }
+    var divider: Color        { isDark ? .white.opacity(0.08)  : .black.opacity(0.09) }
+    var pillBg: Color         { isDark ? .white.opacity(0.08)  : .black.opacity(0.065) }
+    var btnFill: Color        { isDark ? .white.opacity(0.08)  : .white.opacity(0.68) }
+    var btnDisabledFill: Color { isDark ? .white.opacity(0.04) : .white.opacity(0.35) }
+    var btnBorder: Color      { isDark ? .white.opacity(0.12)  : .black.opacity(0.13) }
+    var btnText: Color        { isDark ? .white.opacity(0.88)  : Color(red: 0x17/255.0, green: 0x20/255.0, blue: 0x2C/255.0) }
+    var btnDisabledText: Color { isDark ? .white.opacity(0.40) : Color.black.opacity(0.32) }
+
+    var cGreen: Color  { isDark ? Color(red: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0) : Color(red: 0x14/255.0, green: 0x83/255.0, blue: 0x4A/255.0) }
+    var cOrange: Color { isDark ? Color(red: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0) : Color(red: 0xBF/255.0, green: 0x62/255.0, blue: 0x05/255.0) }
+    var cRed: Color    { isDark ? Color(red: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0) : Color(red: 0xC6/255.0, green: 0x28/255.0, blue: 0x28/255.0) }
+    var cGray: Color   { isDark ? Color(red: 0x7B/255.0, green: 0x84/255.0, blue: 0x94/255.0) : Color(red: 0x5C/255.0, green: 0x66/255.0, blue: 0x76/255.0) }
+    var cBlue: Color   { isDark ? Color(red: 0x38/255.0, green: 0xA3/255.0, blue: 0xFF/255.0) : Color(red: 0x00/255.0, green: 0x66/255.0, blue: 0xCC/255.0) }
+    var cGold: Color   { isDark ? Color(red: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0) : Color(red: 0x00/255.0, green: 0x62/255.0, blue: 0xC8/255.0) }
+    var cWarnText: Color { isDark ? Color(red: 0xF6/255.0, green: 0xB2/255.0, blue: 0x6B/255.0) : Color(red: 0x9A/255.0, green: 0x4E/255.0, blue: 0x04/255.0) }
+
+    var retailTagFg: Color  { isDark ? Color(red: 0x7C/255.0, green: 0xC4/255.0, blue: 0xFF/255.0) : Color(red: 0x00/255.0, green: 0x58/255.0, blue: 0xB8/255.0) }
+    var foreverTagFg: Color { isDark ? Color(red: 0xF5/255.0, green: 0xCB/255.0, blue: 0x74/255.0) : Color(red: 0x9B/255.0, green: 0x56/255.0, blue: 0x06/255.0) }
+
+    func tone(_ t: StatusTone) -> Color {
         switch t {
-        case .green:  return Color(nsColor: .systemGreen)
-        case .orange: return Color(nsColor: .systemOrange)
-        case .red:    return Color(nsColor: .systemRed)
-        case .gray:   return .secondary
+        case .green:  return cGreen
+        case .orange: return cOrange
+        case .red:    return cRed
+        case .gray:   return cGray
         }
     }
 
-    static func semanticHint(_ t: HintTone) -> Color {
+    func hint(_ t: HintTone) -> Color {
         switch t {
-        case .orange: return Color(nsColor: .systemOrange)
-        case .gold:   return Color(nsColor: .controlAccentColor)
-        case .muted:  return .secondary
+        case .orange: return isDark ? Color(red: 0xF5/255.0, green: 0xA7/255.0, blue: 0x56/255.0) : cOrange
+        case .gold:   return cGold
+        case .muted:  return textSecondary
+        }
+    }
+
+    func heroBorder(tone t: StatusTone) -> Color {
+        switch t {
+        case .green:  return cGreen.opacity(isDark ? 0.28 : 0.42)
+        case .orange: return cOrange.opacity(isDark ? 0.28 : 0.44)
+        case .red:    return cRed.opacity(isDark ? 0.30 : 0.44)
+        case .gray:   return isDark ? .white.opacity(0.14) : .black.opacity(0.12)
         }
     }
 }
 
-// MARK: - Reduce-Motion Aware Pulsing Status Dot (M04)
+// MARK: - Reduce-Motion Aware Pulsing Status Dot (Zero-Macro CoreAnimation Layer for Standalone CLT Compatibility, M04)
 private final class PulseDotNSView: NSView {
     private let haloLayer = CAShapeLayer()
     private let coreLayer = CAShapeLayer()
@@ -347,7 +384,7 @@ private final class PulseDotNSView: NSView {
         let effectivePulse = pulse && !reduceMotion && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         let resolved = color.usingColorSpace(.sRGB) ?? color
         coreLayer.fillColor = resolved.cgColor
-        haloLayer.fillColor = resolved.withAlphaComponent(0.38).cgColor
+        haloLayer.fillColor = resolved.withAlphaComponent(0.42).cgColor
         if effectivePulse != currentPulse {
             currentPulse = effectivePulse
             haloLayer.removeAnimation(forKey: "pulse")
@@ -357,7 +394,7 @@ private final class PulseDotNSView: NSView {
                 scale.fromValue = 1.0
                 scale.toValue = 2.0
                 let opacity = CABasicAnimation(keyPath: "opacity")
-                opacity.fromValue = 0.65
+                opacity.fromValue = 0.72
                 opacity.toValue = 0.0
                 let group = CAAnimationGroup()
                 group.animations = [scale, opacity]
@@ -376,70 +413,46 @@ private final class PulseDotNSView: NSView {
 private struct PulsingDotView: NSViewRepresentable {
     let tone: StatusTone
     let pulse: Bool
+    let isDark: Bool
     let reduceMotion: Bool
 
-    private static func nsColor(for tone: StatusTone) -> NSColor {
-        switch tone {
-        case .green:  return .systemGreen
-        case .orange: return .systemOrange
-        case .red:    return .systemRed
-        case .gray:   return .secondaryLabelColor
+    private static func nsColor(for tone: StatusTone, isDark: Bool) -> NSColor {
+        if isDark {
+            switch tone {
+            case .green:  return NSColor(srgbRed: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0, alpha: 1.0)
+            case .orange: return NSColor(srgbRed: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0, alpha: 1.0)
+            case .red:    return NSColor(srgbRed: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0, alpha: 1.0)
+            case .gray:   return NSColor(srgbRed: 0x7B/255.0, green: 0x84/255.0, blue: 0x94/255.0, alpha: 1.0)
+            }
+        } else {
+            switch tone {
+            case .green:  return NSColor(srgbRed: 0x14/255.0, green: 0x83/255.0, blue: 0x4A/255.0, alpha: 1.0)
+            case .orange: return NSColor(srgbRed: 0xBF/255.0, green: 0x62/255.0, blue: 0x05/255.0, alpha: 1.0)
+            case .red:    return NSColor(srgbRed: 0xC6/255.0, green: 0x28/255.0, blue: 0x28/255.0, alpha: 1.0)
+            case .gray:   return NSColor(srgbRed: 0x5C/255.0, green: 0x66/255.0, blue: 0x76/255.0, alpha: 1.0)
+            }
         }
     }
 
     func makeNSView(context: Context) -> PulseDotNSView {
         let v = PulseDotNSView(frame: NSRect(x: 0, y: 0, width: 14, height: 14))
-        v.configure(color: Self.nsColor(for: tone), pulse: pulse, reduceMotion: reduceMotion)
+        v.configure(color: Self.nsColor(for: tone, isDark: isDark), pulse: pulse, reduceMotion: reduceMotion)
         return v
     }
 
     func updateNSView(_ nsView: PulseDotNSView, context: Context) {
-        nsView.configure(color: Self.nsColor(for: tone), pulse: pulse, reduceMotion: reduceMotion)
+        nsView.configure(color: Self.nsColor(for: tone, isDark: isDark), pulse: pulse, reduceMotion: reduceMotion)
     }
 }
 
-// MARK: - Native macOS Grouped Card Container
-private struct NativeCard<Content: View>: View {
-    let content: () -> Content
-    init(@ViewBuilder content: @escaping () -> Content) {
-        self.content = content
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            content()
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.cardSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .stroke(Color.cardBorder, lineWidth: 1)
-        )
-    }
-}
-
-// MARK: - Main Native macOS Control Center View (Light & Dark Aqua, M01-M05, R29 Scroll-Safe)
+// MARK: - Scheme C Adaptive Frosted-Glass Control Center (Dark + Light macOS Vibrancy, R29 Scroll-Safe, M01-M05)
 struct ControlCenterView: View {
     @ObservedObject var model: PatcherViewModel
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var isConnectedLive: Bool {
-        model.isSocketOpen || model.state.isConnected
-    }
-
-    private var isFirstTimeSetupScene: Bool {
-        !isConnectedLive &&
-        !model.daemonInstalled &&
-        model.lastKnownCards.isEmpty &&
-        !model.isDaemonMaintenanceBusy
-    }
-
-    private var isDisconnectedWithContextScene: Bool {
-        !isConnectedLive && !isFirstTimeSetupScene
+    private var pal: GlassPalette {
+        GlassPalette(isDark: colorScheme == .dark)
     }
 
     private var needsMiddleScroll: Bool {
@@ -453,265 +466,31 @@ struct ControlCenterView: View {
         return false
     }
 
-    // MARK: - Scene 01: First-Time Setup (Onboarding)
-    @ViewBuilder
-    private var setupSceneContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("设置后台服务")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.primary)
-                Text("服务会在开机后运行。即使退出界面，它也能检测新启动的游戏。")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+    private var effectiveToggleEnabled: Bool {
+        model.isSocketOpen ? model.state.enabled : (model.lastKnownEnabled ?? model.state.enabled)
+    }
 
-            NativeCard {
-                // Row 1: Hardware & macOS requirement
-                HStack(alignment: .top, spacing: 10) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 16))
-                        .foregroundColor(.semanticTone(.green))
+    @ViewBuilder
+    private var middleContent: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Master Control Hero Card (Status + Master Switch + Dynamic Live / Historical Instance Cards)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .center, spacing: 8) {
+                    PulsingDotView(tone: model.statusTone, pulse: model.statusPulse, isDark: pal.isDark, reduceMotion: reduceMotion)
+                        .frame(width: 14, height: 14)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("机型与系统")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Text("Apple 芯片，macOS 14 或更高版本")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Text("符合要求")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(.primary)
-                }
-                .accessibilityElement(children: .combine)
-
-                Divider()
-
-                // Row 2: SIP Debugging Restriction
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: sipSymbolName)
-                            .font(.system(size: 16))
-                            .foregroundColor(.semanticTone(model.sipTone))
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("系统调试权限")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.primary)
-                            Text(sipRequirementDescription)
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer(minLength: 8)
-                        Text(sipShortStatusLabel)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(model.sipTone == .red ? .semanticTone(.red) : .primary)
-                    }
-                    .accessibilityElement(children: .combine)
-
-                    if model.sipTone != .green {
-                        HStack {
-                            Button(model.showSIPGuide ? "收起说明" : "查看说明…") {
-                                model.showSIPGuide.toggle()
-                                model.onLayoutSizeChanged?()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            Spacer()
-                        }
-                        .padding(.leading, 26)
-                    }
-                }
-            }
-
-            if model.showSIPGuide {
-                sipGuideCard
-            }
-
-            Text("外置盘访问权限只在实际出现读取问题时再检查。")
-                .font(.system(size: 12))
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    // MARK: - Scene 05: Disconnected With Context / Approval / Busy
-    @ViewBuilder
-    private var disconnectedSceneContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            NativeCard {
-                HStack(spacing: 8) {
-                    if model.statusPulse && !reduceMotion {
-                        PulsingDotView(tone: model.statusTone, pulse: true, reduceMotion: reduceMotion)
-                            .frame(width: 14, height: 14)
-                            .accessibilityHidden(true)
-                    } else {
-                        Image(systemName: disconnectedHeaderSymbol)
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.semanticTone(model.statusTone))
-                            .accessibilityHidden(true)
-                    }
-                    Text(disconnectedHeaderTitle)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    if let updated = model.lastKnownUpdatedTime {
-                        Text("上次更新 \(updated)")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    } else {
-                        Text(model.registrationStatus == .requiresApproval ? "待批准" : "未连接")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                    }
-                }
-
-                if model.registrationStatus == .requiresApproval {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("请在「系统设置 → 通用 → 登录项」中允许 CN-WoW Patcher 后台运行，批准后会自动连接。")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Button("打开登录项设置…") {
-                            model.onOpenLoginItems?()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                } else if model.sipTone != .green && model.sipStatus != nil {
-                    Divider()
-                    HStack(spacing: 8) {
-                        Image(systemName: sipSymbolName)
-                            .foregroundColor(.semanticTone(model.sipTone))
-                        Text(model.sipText)
+                    Text("反和谐守护状态")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(pal.textSecondary)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Text(model.togglePendingLabel ?? (effectiveToggleEnabled ? "反和谐" : "已暂停"))
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Button(model.showSIPGuide ? "收起说明" : "查看说明…") {
-                            model.showSIPGuide.toggle()
-                            model.onLayoutSizeChanged?()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                Divider()
-
-                // Frozen last-known toggle
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Toggle(isOn: .constant(model.lastKnownEnabled ?? model.state.enabled)) {
-                            Text("为新启动的游戏启用反和谐")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(.primary)
-                        }
-                        .toggleStyle(.switch)
-                        .controlSize(.small)
-                        .disabled(true)
-                        .accessibilityLabel("为新启动的游戏启用反和谐")
-                        .accessibilityValue((model.lastKnownEnabled ?? model.state.enabled) ? "上次为已启用，当前不可更改" : "上次为已暂停，当前不可更改")
-                        .accessibilityHint("重新连接后台服务后才能更改")
-                    }
-                    Text(model.isDaemonMaintenanceBusy
-                         ? model.statusText
-                         : "开关显示上次收到的值。重新连接后才能更改。")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-
-            if model.showSIPGuide {
-                sipGuideCard
-            }
-
-            // Last-known windows section (Scene 05)
-            if !model.lastKnownCards.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("上次连接时的窗口")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .padding(.leading, 2)
-                    NativeCard {
-                        VStack(spacing: 10) {
-                            ForEach(Array(model.lastKnownCards.enumerated()), id: \.element.id) { idx, card in
-                                if idx > 0 { Divider() }
-                                instanceCardRow(card, historical: true)
-                            }
-                        }
-                    }
-                }
-            } else if !model.isDaemonMaintenanceBusy {
-                Text(model.hintText)
-                    .font(.system(size: 12))
-                    .foregroundColor(.semanticHint(model.hintTone))
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: - Scenes 02 / 03 / 04: Connected Live Control Center
-    @ViewBuilder
-    private var connectedSceneContent: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Card 1: Service Status + Master Switch
-            NativeCard {
-                HStack(spacing: 8) {
-                    if model.statusPulse && !reduceMotion {
-                        PulsingDotView(tone: serviceIndicatorTone, pulse: true, reduceMotion: reduceMotion)
-                            .frame(width: 14, height: 14)
-                            .accessibilityHidden(true)
-                    } else {
-                        Image(systemName: serviceHeaderSymbol)
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(.semanticTone(serviceIndicatorTone))
-                            .accessibilityHidden(true)
-                    }
-                    Text(serviceHeaderTitle)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(serviceRightBadge)
-                        .font(.system(size: 12))
-                        .foregroundColor(model.helperTone == .orange ? .semanticTone(.orange) : .secondary)
-                        .lineLimit(1)
-                }
-                .accessibilityElement(children: .combine)
-
-                if model.sipTone != .green {
-                    Divider()
-                    HStack(spacing: 8) {
-                        Image(systemName: sipSymbolName)
-                            .foregroundColor(.semanticTone(model.sipTone))
-                        Text(model.sipText)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.primary)
-                        Spacer()
-                        Button(model.showSIPGuide ? "收起说明" : "查看说明…") {
-                            model.showSIPGuide.toggle()
-                            model.onLayoutSizeChanged?()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                Divider()
-
-                // Master Toggle Row (M04: real accessible label, value & hint; R38/R50: daemon-confirmed state + instant reverse clear)
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
+                            .foregroundColor(model.togglePendingLabel != nil
+                                             ? pal.cGold
+                                             : (effectiveToggleEnabled ? pal.cGreen : pal.cOrange))
                         Toggle(isOn: Binding(
-                            get: { model.state.enabled },
+                            get: { effectiveToggleEnabled },
                             set: { newVal in
                                 if let onFlip = model.onToggleFlip {
                                     onFlip()
@@ -721,590 +500,556 @@ struct ControlCenterView: View {
                             }
                         )) {
                             Text("为新启动的游戏启用反和谐")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(.primary)
                         }
                         .toggleStyle(.switch)
                         .controlSize(.small)
+                        .labelsHidden()
                         .disabled(!model.canToggleEnable)
                         .accessibilityLabel("为新启动的游戏启用反和谐")
-                        .accessibilityValue(toggleAccessibilityValue)
+                        .accessibilityValue(model.togglePendingLabel ?? (effectiveToggleEnabled ? "已开启" : "已暂停"))
                         .accessibilityHint("只影响后续新启动的国服无限服和正式服窗口，已运行窗口不受影响")
+                        .help("一键暂停或启用新启动游戏的反和谐（已运行窗口不受影响）")
+                    }
+                }
 
-                        if let pending = model.togglePendingLabel {
-                            Text(pending)
+                Text(model.statusText)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(pal.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                // M03: Login Items approval prompt or zero-password reconnect right inside Hero Card when offline
+                if !model.isSocketOpen && !model.isDaemonMaintenanceBusy {
+                    if model.registrationStatus == .requiresApproval {
+                        HStack(spacing: 8) {
+                            Label("等待系统登录项批准", systemImage: "person.badge.key.fill")
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.semanticTone(.orange))
-                                .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundColor(pal.cOrange)
+                            Spacer()
+                            Button(action: { model.onOpenLoginItems?() }) {
+                                Text("打开登录项设置…")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(pal.cWarnText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(pal.cOrange.opacity(0.16))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(pal.cOrange.opacity(0.36), lineWidth: 1))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else if model.canManualReconnect {
+                        HStack(spacing: 8) {
+                            if let updated = model.lastKnownUpdatedTime {
+                                Text("上次连接更新于 \(updated)")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(pal.textSecondary)
+                            } else {
+                                Text("后台文件已存在，可先免密尝试重连")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(pal.textSecondary)
+                            }
+                            Spacer()
+                            Button(action: { model.onReconnectDaemon?() }) {
+                                Label("重新连接", systemImage: "arrow.clockwise")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(pal.cBlue)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 4)
+                                    .background(pal.cBlue.opacity(0.14))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(pal.cBlue.opacity(0.36), lineWidth: 1))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                            .help("免密重新连接后台常驻服务")
                         }
                     }
+                }
 
-                    Text(toggleScopeCaption)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(toggleScopeCaptionColor)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.82)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                // Dynamic Live Per-Instance Cards (Protocol v2)
+                if !model.instanceCards.isEmpty {
+                    Divider().background(pal.divider)
+                    VStack(spacing: 6) {
+                        ForEach(model.instanceCards) { card in
+                            instanceCardRow(card, historical: false)
+                        }
+                    }
+                } else if !model.isSocketOpen && !model.lastKnownCards.isEmpty {
+                    // M01/M05: Timestamped historical cards across unexpected disconnects
+                    Divider().background(pal.divider)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("上次连接时的窗口（离线只读）")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(pal.textSecondary)
+                        ForEach(model.lastKnownCards) { card in
+                            instanceCardRow(card, historical: true)
+                        }
+                    }
+                } else if model.state.isLegacySummaryOnly && model.state.gameRunning {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(pal.cOrange)
+                        Text("当前连接旧版后台，仅有总体状态（更新后台后可查看逐窗口明细）")
+                            .font(.system(size: 11))
+                            .foregroundColor(pal.cWarnText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(pal.cOrange.opacity(0.10))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(pal.cOrange.opacity(0.28), lineWidth: 1))
+                    .cornerRadius(8)
+                }
+
+                if model.state.capTruncated {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 11))
+                            .foregroundColor(pal.cOrange)
+                        Text("注意：已达追踪上限，部分运行窗口可能未完整列出")
+                            .font(.system(size: 11))
+                            .foregroundColor(pal.cWarnText)
+                    }
                 }
             }
+            .padding(14)
+            .background(pal.heroFill)
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(pal.heroBorder(tone: model.statusTone), lineWidth: 1)
+            )
+            .cornerRadius(12)
 
-            if model.showSIPGuide {
-                sipGuideCard
-            }
-
-            // Card 2: Current Game Windows (or Waiting Card)
-            if !model.instanceCards.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text("当前游戏窗口")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.primary)
-                        Spacer()
-                        if model.state.capTruncated {
-                            Label("已达追踪上限", systemImage: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11))
-                                .foregroundColor(.semanticTone(.orange))
-                        }
-                    }
-                    .padding(.horizontal, 2)
-
-                    NativeCard {
-                        VStack(spacing: 10) {
-                            ForEach(Array(model.instanceCards.enumerated()), id: \.element.id) { idx, card in
-                                if idx > 0 { Divider() }
-                                instanceCardRow(card, historical: false)
+            // 2. Quick Telemetry Strip (All 4 Core Environment Facts Preserved)
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Button(action: {
+                        model.showSIPGuide.toggle()
+                        model.onLayoutSizeChanged?()
+                    }) {
+                        HStack(spacing: 6) {
+                            Circle().fill(pal.tone(model.sipTone)).frame(width: 7.5, height: 7.5)
+                            Text(model.sipText)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(pal.textBody)
+                                .lineLimit(1)
+                            if model.sipTone != .green {
+                                Image(systemName: model.showSIPGuide ? "chevron.up" : "chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(pal.textSecondary)
                             }
                         }
                     }
-                }
-            } else if model.state.isLegacySummaryOnly && model.state.gameRunning {
-                NativeCard {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: "info.circle.fill")
-                            .font(.system(size: 16))
-                            .foregroundColor(.semanticTone(.orange))
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(model.statusText)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.primary)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text("当前连接旧版后台，仅有总体状态。请在「设置」中更新后台服务以查看逐窗口明细。")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-            } else {
-                // Waiting / Idle / Syncing / Paused Card (Scene 02)
-                NativeCard {
-                    HStack(alignment: .top, spacing: 10) {
-                        Image(systemName: idleCardSymbol)
-                            .font(.system(size: 17))
-                            .foregroundColor(idleCardIconColor)
-                            .frame(width: 22, alignment: .center)
-                            .accessibilityHidden(true)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(idleCardTitle)
-                                .font(.system(size: 13.5, weight: .semibold))
-                                .foregroundColor(.primary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Text(idleCardSubtitle)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.82)
-                        }
-                        Spacer(minLength: 8)
-                        Text(model.bnetRunning ? "战网已打开" : "战网未运行")
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(model.sipText)
+                    .accessibilityHint("点击展开或收起 Apple Silicon 系统调试权限引导")
+                    .help("点击展开或收起 Apple Silicon SIP 恢复模式引导")
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 6) {
+                        Circle().fill(pal.tone(model.helperTone)).frame(width: 7.5, height: 7.5)
+                        Text(model.helperText)
                             .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(model.bnetRunning ? .primary : .secondary)
+                            .foregroundColor(pal.textBody)
+                            .lineLimit(1)
                     }
                     .accessibilityElement(children: .combine)
                 }
-            }
 
-            // Actual TCC Permission Failure Guidance (M03: prominent ONLY when EPERM actually occurred)
-            if model.showPermActions {
-                NativeCard {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("读取外置盘/受保护目录被 macOS 拦截", systemImage: "lock.shield.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.semanticTone(.orange))
-                        Text("请在「系统设置 → 隐私与安全性 → 完全磁盘访问权限」中勾选 \(kLaunchDaemonLabel)，然后重启游戏。")
-                            .font(.system(size: 12))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 8) {
-                            Button("打开权限设置…") {
-                                model.onOpenFullDiskAccess?()
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            Button("在 Finder 定位后台") {
-                                model.onRevealHelperInFinder?()
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .help("在 Finder 中高亮后台程序，可直接拖入「完全磁盘访问权限」列表")
-                        }
-                    }
-                }
-            } else if !model.externalWoWVolumes.isEmpty {
-                // M03: Discreet collapsed disclosure for precheck (never looks like an active error)
-                DisclosureGroup(
-                    isExpanded: Binding(
-                        get: { model.showExternalDriveHint },
-                        set: { val in
-                            model.showExternalDriveHint = val
-                            model.onLayoutSizeChanged?()
-                        }
-                    )
-                ) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("如游戏位于外置盘并遇到区服读取拦截，可为 \(kLaunchDaemonLabel) 放行完全磁盘访问权限。")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                        HStack(spacing: 8) {
-                            Button("打开权限设置…") { model.onOpenFullDiskAccess?() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            Button("在 Finder 定位后台") { model.onRevealHelperInFinder?() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                    }
-                    .padding(.top, 4)
-                } label: {
-                    Text("检测到外置盘游戏目录（仅遇权限拦截时需设置）")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                }
-                .padding(.horizontal, 2)
-            }
-        }
-    }
-
-    // MARK: - Collapsible Apple Silicon 4-Step SIP Guide
-    private var sipGuideCard: some View {
-        NativeCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Label("系统调试权限（SIP）设置与还原说明", systemImage: "shield.lefthalf.filled")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Button("收起") {
-                        model.showSIPGuide = false
-                        model.onLayoutSizeChanged?()
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11.5))
-                }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(SIPGuide.appleSiliconSteps, id: \.self) { step in
-                        Text(step)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(.primary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-
-                Text(SIPGuide.securityNote)
-                    .font(.system(size: 11))
-                    .foregroundColor(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Divider().background(pal.divider)
 
                 HStack(spacing: 8) {
-                    copyCmdButton(title: "复制放行命令", cmd: SIPGuide.enableDebugCommand, prominent: true)
-                    copyCmdButton(title: "复制还原命令", cmd: SIPGuide.restoreDefaultCommand, prominent: false)
+                    HStack(spacing: 6) {
+                        Circle().fill(model.bnetRunning ? pal.cGreen : pal.cGray).frame(width: 7.5, height: 7.5)
+                        Text(model.bnetRunning ? "战网：运行中" : "战网：未运行")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(pal.textBody)
+                    }
+                    .accessibilityElement(children: .combine)
+                    Spacer()
+                    Text("支持：国服正式服 / 无限服")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(pal.textMuted)
                 }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(pal.stripFill)
+            .overlay(RoundedRectangle(cornerRadius: 11).stroke(pal.stripBorder, lineWidth: 1))
+            .cornerRadius(11)
+
+            // 3. Collapsible Apple Silicon 4-Step SIP Guide (Zero-Friction Onboarding)
+            if model.showSIPGuide {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Label("SIP 调试放行引导（Apple Silicon）", systemImage: "shield.lefthalf.filled")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(pal.textPrimary)
+                        Spacer()
+                        Button("收起") {
+                            model.showSIPGuide = false
+                            model.onLayoutSizeChanged?()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundColor(pal.textSecondary)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(SIPGuide.appleSiliconSteps, id: \.self) { step in
+                            Text(step)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(pal.textBody)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    Text(SIPGuide.securityNote)
+                        .font(.system(size: 11))
+                        .foregroundColor(pal.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 8) {
+                        copyCmdButton(title: "复制放行命令", cmd: SIPGuide.enableDebugCommand, primary: true)
+                        copyCmdButton(title: "复制还原命令", cmd: SIPGuide.restoreDefaultCommand, primary: false)
+                    }
+                }
+                .padding(12)
+                .background(pal.cRed.opacity(pal.isDark ? 0.09 : 0.08))
+                .overlay(RoundedRectangle(cornerRadius: 11).stroke(pal.cRed.opacity(0.30), lineWidth: 1))
+                .cornerRadius(11)
             }
         }
     }
 
-    // MARK: - Main Body
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Top Bar (Shield + Title + Settings button)
-            HStack(spacing: 8) {
-                Image(systemName: "shield.lefthalf.filled")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(.secondary)
-                    .accessibilityHidden(true)
-                Text("CN-WoW Patcher")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundColor(.primary)
-                Spacer()
-                Button(action: { model.onOpenSettings?() }) {
-                    Label("设置…", systemImage: "gearshape")
-                        .font(.system(size: 12.5, weight: .medium))
+        VStack(alignment: .leading, spacing: 12) {
+            // Compact Top Header (below transparent macOS traffic lights, with discreet Settings gear button)
+            ZStack {
+                HStack(spacing: 6) {
+                    Text("CN-WoW Patcher")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(pal.textTitle)
+                    Text(kAppVersion)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(pal.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(pal.pillBg)
+                        .clipShape(Capsule())
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .help("打开设置与后台服务维护 (⌘,)")
+                HStack {
+                    Spacer()
+                    Button(action: { model.onOpenSettings?() }) {
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(pal.textSecondary)
+                            .padding(5)
+                            .background(pal.pillBg)
+                            .clipShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("打开设置")
+                    .help("打开设置（外观、Dock 与启动偏好、后台维护 ⌘,）")
+                }
             }
+            .padding(.top, 2)
             .fixedSize(horizontal: false, vertical: true)
             .layoutPriority(1)
 
-            // Middle content (scroll-safe on compact displays or >=3 windows, zero scrollbar for 0-2 windows on regular screens)
+            // Scroll-safe middle section (compact without scrollbars for 0-2 instances on regular screens;
+            // layout-driven ScrollView for low heights / tall states so bottom controls are NEVER clipped, R29 C32)
             if needsMiddleScroll {
                 ScrollView(.vertical, showsIndicators: true) {
-                    sceneContent
+                    middleContent
                         .padding(.trailing, 4)
                 }
                 .frame(minHeight: 60)
                 .layoutPriority(0)
             } else {
-                sceneContent
+                middleContent
                     .fixedSize(horizontal: false, vertical: true)
                     .layoutPriority(0)
             }
 
-            // Footer Action Row (Always Visible)
-            VStack(spacing: 12) {
-                Divider()
-                HStack(spacing: 10) {
-                    Button("查看日志…") {
-                        model.onOpenLogWindow?()
+            // 4. Primary Action Row (Iconic Battle.net Blue CTA + Glass Log Button — ALWAYS visible)
+            HStack(spacing: 8) {
+                Button(action: { model.onOpenBattleNet?() }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: model.bnetRunning ? "arrow.up.forward.app.fill" : "play.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                        Text(model.bnetRunning ? "切换到战网" : "打开战网")
+                            .font(.system(size: 14, weight: .semibold))
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.regular)
-                    .help("查看运行日志与脱敏诊断报告 (⌘L)")
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(
+                        LinearGradient(
+                            colors: [Color(red: 0x16/255.0, green: 0x86/255.0, blue: 0xEE/255.0),
+                                     Color(red: 0x00/255.0, green: 0x67/255.0, blue: 0xCE/255.0)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.24), lineWidth: 0.75))
+                    .cornerRadius(10)
+                    .shadow(color: Color(red: 0x00/255.0, green: 0x67/255.0, blue: 0xCE/255.0).opacity(pal.isDark ? 0.25 : 0.22), radius: 4, x: 0, y: 2)
+                }
+                .buttonStyle(.plain)
 
-                    Spacer()
+                Button(action: { model.onOpenLogWindow?() }) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "doc.text")
+                            .font(.system(size: 12))
+                        Text("日志")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .foregroundColor(pal.btnText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(pal.btnFill)
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(pal.btnBorder, lineWidth: 1))
+                    .cornerRadius(10)
+                }
+                .buttonStyle(.plain)
+                .help("查看运行日志与脱敏诊断报告 (⌘L)")
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
 
-                    primaryFooterActionButton
+            // 5. Dynamic Bottom Hint (zero-bounce 1-line slot shared with R38/R50 feedback) + Actual-Only TCC Permission Buttons
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.toggleFeedback ?? model.hintText)
+                    .font(.system(size: 11.5, weight: model.toggleFeedback != nil ? .medium : .regular))
+                    .foregroundColor(model.toggleFeedback != nil ? pal.cGold : pal.hint(model.hintTone))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if model.showPermActions {
+                    HStack(spacing: 8) {
+                        Button(action: { model.onOpenFullDiskAccess?() }) {
+                            Label("打开权限设置", systemImage: "lock.open.display")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(pal.cWarnText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(pal.cOrange.opacity(0.16))
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(pal.cOrange.opacity(0.36), lineWidth: 1))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: { model.onRevealHelperInFinder?() }) {
+                            Label("在 Finder 定位后台", systemImage: "folder")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(pal.btnText)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(pal.btnFill)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(pal.btnBorder, lineWidth: 1))
+                                .cornerRadius(6)
+                        }
+                        .buttonStyle(.plain)
+                        .help("在 Finder 中高亮后台程序，可直接拖入「完全磁盘访问权限」列表")
+                    }
+                } else if !model.externalWoWVolumes.isEmpty {
+                    // M03: Discreet collapsed hint for external-drive precheck (never alarmist before an actual EPERM)
+                    DisclosureGroup(
+                        isExpanded: Binding(
+                            get: { model.showExternalDriveHint },
+                            set: { val in
+                                model.showExternalDriveHint = val
+                                model.onLayoutSizeChanged?()
+                            }
+                        )
+                    ) {
+                        HStack(spacing: 8) {
+                            Button(action: { model.onOpenFullDiskAccess?() }) {
+                                Label("打开权限设置", systemImage: "lock.open.display")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(pal.cWarnText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(pal.cOrange.opacity(0.14))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(pal.cOrange.opacity(0.32), lineWidth: 1))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button(action: { model.onRevealHelperInFinder?() }) {
+                                Label("在 Finder 定位后台", systemImage: "folder")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(pal.btnText)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(pal.btnFill)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(pal.btnBorder, lineWidth: 1))
+                                    .cornerRadius(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.top, 4)
+                    } label: {
+                        Text("检测到外置盘游戏目录（仅遇权限拦截时需放行）")
+                            .font(.system(size: 11))
+                            .foregroundColor(pal.textMuted)
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(1)
+
+            // 6. Compact Trust Footer (Trust Anchor + Releases Page + Daemon Maintenance Button — ALWAYS visible)
+            VStack(spacing: 10) {
+                Divider().background(pal.divider)
+                HStack(alignment: .center, spacing: 6) {
+                    Text("纯内存生效 · 不改暴雪文件 · 开机静默待命")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(pal.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Spacer(minLength: 4)
+                    Button(action: { model.onOpenReleasesPage?() }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.square")
+                                .font(.system(size: 10.5))
+                            Text("打开发布页")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundColor(pal.btnText)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(pal.btnFill)
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(pal.btnBorder, lineWidth: 1))
+                        .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .help("在浏览器中打开 GitHub Releases 发布页查看版本更新")
+
+                    Button(action: { model.onToggleDaemon?() }) {
+                        Text(model.controls.buttonTitle)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(model.controls.buttonEnabled ? pal.btnText : pal.btnDisabledText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(model.controls.buttonEnabled ? pal.btnFill : pal.btnDisabledFill)
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(pal.btnBorder, lineWidth: 1))
+                            .cornerRadius(7)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!model.controls.buttonEnabled)
                 }
             }
             .fixedSize(horizontal: false, vertical: true)
             .layoutPriority(1)
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 14)
-        .padding(.bottom, 16)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 14)
         .frame(width: 444)
         .frame(maxHeight: model.maxWindowHeight)
-        .background(Color.windowCanvas)
     }
 
-    @ViewBuilder
-    private var sceneContent: some View {
-        if isFirstTimeSetupScene {
-            setupSceneContent
-        } else if isDisconnectedWithContextScene {
-            disconnectedSceneContent
-        } else {
-            connectedSceneContent
-        }
-    }
-
-    @ViewBuilder
-    private var primaryFooterActionButton: some View {
-        if isConnectedLive {
-            Button(model.bnetRunning ? "切换到战网" : "打开战网") {
-                model.onOpenBattleNet?()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-        } else if model.isDaemonMaintenanceBusy {
-            Button(model.controls.buttonTitle) {}
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .disabled(true)
-        } else if model.canManualReconnect {
-            Button("重新连接") {
-                model.onReconnectDaemon?()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-        } else {
-            let installBlockedBySIP = (model.sipStatus == .restricted)
-            Button("安装后台服务…") {
-                model.onToggleDaemon?()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.regular)
-            .disabled(!model.controls.buttonEnabled || installBlockedBySIP)
-            .help(installBlockedBySIP ? "请先在恢复模式放行系统调试权限后再安装" : "安装常驻后台服务（仅需一次管理员授权）")
-        }
-    }
-
-    // MARK: - Instance Row (Native, Non-Color-Only Glyph + Feature-Scoped Time + VoiceOver Combined)
     private func instanceCardRow(_ card: InstanceCardItem, historical: Bool) -> some View {
-        let iconName = instanceSymbolName(card, historical: historical)
-        let iconColor = instanceSymbolColor(card, historical: historical)
-        let launchAndConfirm = card.detail.isEmpty
-            ? "\(card.launchTime) 启动"
-            : "\(card.launchTime) 启动 · \(card.detail)"
-        let extraText = card.extraBadge.map { formattedRetailSubline($0, historical: historical) }
-
-        return HStack(alignment: .top, spacing: 10) {
-            Image(systemName: iconName)
-                .font(.system(size: 16))
-                .foregroundColor(iconColor)
-                .frame(width: 20, alignment: .center)
-                .padding(.top, 1)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if card.isStale && !historical {
-                        Text("上次")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(.semanticTone(.orange))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.semanticTone(.orange).opacity(0.14))
-                            .cornerRadius(4)
+        let isRetail = (card.flavor == "retail")
+        let flavorBg = isRetail ? pal.cBlue.opacity(pal.isDark ? 0.16 : 0.12) : pal.cOrange.opacity(pal.isDark ? 0.16 : 0.12)
+        let flavorFg = isRetail ? pal.retailTagFg : pal.foreverTagFg
+        let badgeSymbol = instanceBadgeSymbol(card, historical: historical)
+        return VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if card.isStale && !historical {
+                    Text("上次状态")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(pal.cOrange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(pal.cOrange.opacity(0.15))
+                        .cornerRadius(4)
+                }
+                Text("\(card.flavorLabel) #\(card.ordinal)")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(flavorFg)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(flavorBg)
+                    .cornerRadius(5)
+                Text("\(card.launchTime) 启动")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundColor(pal.textMuted)
+                Spacer(minLength: 4)
+                pillBadge(card.stateBadge, symbol: badgeSymbol, color: historical ? pal.cGray : pal.tone(card.stateTone))
+            }
+            if let extra = card.extraBadge {
+                let eColor: Color = historical ? pal.cGray : ((card.extraTone == .gray) ? pal.cBlue : pal.tone(card.extraTone))
+                let eSymbol: String? = historical ? "clock" : ((card.extraTone == .green) ? "checkmark.circle.fill" : (card.extraTone == .gray ? "clock" : "exclamationmark.triangle.fill"))
+                HStack(alignment: .center, spacing: 6) {
+                    pillBadge(extra, symbol: eSymbol, color: eColor)
+                    if !card.detail.isEmpty {
+                        Text(card.detail)
+                            .font(.system(size: 11))
+                            .foregroundColor(pal.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    Text("\(card.flavorLabel) #\(card.ordinal)")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(.primary)
-                    Spacer(minLength: 8)
-                    Text(card.stateBadge)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(historical ? .secondary : (card.stateTone == .red ? .semanticTone(.red) : .primary))
-                        .lineLimit(1)
                 }
-
-                Text(launchAndConfirm)
-                    .font(.system(size: 11.5))
-                    .foregroundColor(.secondary)
+            } else if !card.detail.isEmpty {
+                Text(card.detail)
+                    .font(.system(size: 11))
+                    .foregroundColor(pal.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
-
-                if let line2 = extraText {
-                    Text(line2)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(historical ? .secondary : retailSublineColor(card.extraTone))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
             }
         }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(pal.subCardFill)
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(pal.subCardBorder, lineWidth: 1))
+        .cornerRadius(8)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(instanceAccessibilityLabel(card, launchAndConfirm: launchAndConfirm, extraText: extraText))
+        .accessibilityLabel(instanceAccessibilityLabel(card))
     }
 
-    private func formattedRetailSubline(_ badge: String, historical: Bool) -> String {
-        if historical { return badge }
-        if badge == "12.0 已确认" { return "载入界面 12.0 已确认" }
-        if badge == "12.0 复核中" { return "载入界面 12.0 复核中…" }
-        if badge == "12.0 扫描中" { return "载入界面扫描中…" }
-        if badge == "12.0 写入失败" { return "载入界面写入失败，未能确认。" }
-        if badge == "12.0 未匹配" { return "载入界面未匹配（反和谐不受影响）。" }
-        if badge == "12.0 末轮未复核" { return "载入界面已写入，但末轮复核未验证。" }
-        if badge == "12.0 部分生效" { return "载入界面部分生效。" }
-        if badge == "12.0 复核异常" { return "载入界面复核异常，暂时无法确认。" }
-        return badge
-    }
-
-    private func retailSublineColor(_ tone: StatusTone) -> Color {
-        switch tone {
-        case .red:    return .semanticTone(.red)
-        case .orange: return .semanticTone(.orange)
-        case .green:  return .secondary
-        case .gray:   return .secondary
-        }
-    }
-
-    private func instanceSymbolName(_ card: InstanceCardItem, historical: Bool) -> String {
+    private func instanceBadgeSymbol(_ card: InstanceCardItem, historical: Bool) -> String? {
         if historical { return "clock" }
-        if card.stateTone == .red { return "xmark.circle.fill" }
-        if card.extraBadge != nil && (card.extraTone == .orange || card.extraTone == .red) {
-            return "exclamationmark.triangle.fill"
-        }
         switch card.stateTone {
-        case .green:
-            return (card.extraBadge != nil && card.extraTone == .gray) ? "clock.badge.checkmark" : "checkmark.circle.fill"
-        case .orange:
-            return card.stateBadge.contains("暂停") ? "pause.circle.fill" : "exclamationmark.triangle.fill"
-        case .red:
-            return "xmark.circle.fill"
-        case .gray:
-            return "clock"
-        }
-    }
-
-    private func instanceSymbolColor(_ card: InstanceCardItem, historical: Bool) -> Color {
-        if historical { return .secondary }
-        if card.stateTone == .red { return .semanticTone(.red) }
-        if card.extraBadge != nil && (card.extraTone == .orange || card.extraTone == .red) {
-            return .semanticTone(card.extraTone)
-        }
-        return .semanticTone(card.stateTone)
-    }
-
-    private func instanceAccessibilityLabel(
-        _ card: InstanceCardItem,
-        launchAndConfirm: String,
-        extraText: String?
-    ) -> String {
-        var parts = ["\(card.flavorLabel) 窗口 \(card.ordinal)", card.stateBadge, launchAndConfirm]
-        if let extraText = extraText {
-            parts.append(extraText)
-        }
-        return parts.joined(separator: "，")
-    }
-
-    // MARK: - Computed Semantic Helpers
-    private var sipSymbolName: String {
-        switch model.sipTone {
         case .green:  return "checkmark.circle.fill"
-        case .red:    return "exclamationmark.triangle.fill"
-        case .orange: return "exclamationmark.circle.fill"
+        case .red:    return "xmark.circle.fill"
+        case .orange: return card.stateBadge.contains("暂停") ? "pause.circle.fill" : "exclamationmark.triangle.fill"
         case .gray:   return "clock"
         }
     }
 
-    private var sipShortStatusLabel: String {
-        switch model.sipTone {
-        case .green:  return "已满足"
-        case .red:    return "尚未满足"
-        case .orange: return "检测失败"
-        case .gray:   return "检测中…"
-        }
+    private func instanceAccessibilityLabel(_ card: InstanceCardItem) -> String {
+        var parts = ["\(card.flavorLabel) 窗口 \(card.ordinal)", "\(card.launchTime) 启动", card.stateBadge]
+        if let extra = card.extraBadge { parts.append(extra) }
+        if !card.detail.isEmpty { parts.append(card.detail) }
+        return parts.joined(separator: "，")
     }
 
-    private var sipRequirementDescription: String {
-        switch model.sipTone {
-        case .green:
-            return "调试限制已放行，其余系统完整性保护保持开启。"
-        case .red:
-            return "这项系统设置会影响整台 Mac。请先阅读影响和恢复方法。"
-        case .orange:
-            return "暂时未能读取系统调试限制，可先安装后台服务复检或查看说明。"
-        case .gray:
-            return "正在检查当前系统的调试权限状态…"
+    private func pillBadge(_ title: String, symbol: String?, color: Color) -> some View {
+        HStack(spacing: 3.5) {
+            if let sym = symbol {
+                Image(systemName: sym)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
         }
+        .foregroundColor(color)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2)
+        .background(color.opacity(pal.isDark ? 0.15 : 0.12))
+        .overlay(Capsule().stroke(color.opacity(pal.isDark ? 0.34 : 0.36), lineWidth: 0.75))
+        .clipShape(Capsule())
     }
 
-    private var disconnectedHeaderSymbol: String {
-        if model.isDaemonMaintenanceBusy { return "arrow.triangle.2.circlepath" }
-        if model.registrationStatus == .requiresApproval { return "person.badge.key" }
-        return "exclamationmark.triangle"
-    }
-
-    private var disconnectedHeaderTitle: String {
-        if model.isDaemonMaintenanceBusy { return model.helperText }
-        if model.registrationStatus == .requiresApproval { return "后台服务等待系统批准" }
-        return "后台连接中断"
-    }
-
-    private var serviceIndicatorTone: StatusTone {
-        if model.state.protocolIncompatible || model.state.isDaemonVersionUnknown || model.state.isStateStale {
-            return .orange
-        }
-        if model.state.negotiationState == .negotiatingV2 || (model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan) {
-            return .orange
-        }
-        return model.helperTone == .orange ? .orange : .green
-    }
-
-    private var serviceHeaderSymbol: String {
-        if serviceIndicatorTone == .orange { return "exclamationmark.triangle" }
-        return "checkmark.circle"
-    }
-
-    private var serviceHeaderTitle: String {
-        if model.state.protocolIncompatible { return "后台协议版本不兼容" }
-        if model.state.negotiationState == .negotiatingV2 {
-            return model.state.initialSyncTimedOut ? "后台状态同步超时" : "正在同步后台状态…"
-        }
-        if model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan {
-            return "后台首次扫描中…"
-        }
-        if model.state.isStateStale { return "后台状态暂未更新" }
-        if model.state.isDaemonOutdated { return "后台服务待更新" }
-        if model.state.isDaemonNewer { return "后台版本较新" }
-        if model.state.isDaemonVersionUnknown { return "后台版本无法识别" }
-        return "后台服务运行中"
-    }
-
-    private var serviceRightBadge: String {
-        if model.state.protocolIncompatible || model.state.isDaemonVersionUnknown { return "只读保护" }
-        if model.state.negotiationState == .negotiatingV2 { return "同步中" }
-        if model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan { return "等待首扫" }
-        if model.state.isStateStale { return "已过期" }
-        if model.state.isDaemonOutdated { return "请更新" }
-        if !model.state.gameRunning && !model.state.fastGear { return "已连接 · 省电" }
-        return "已连接"
-    }
-
-    private var toggleAccessibilityValue: String {
-        if let pending = model.togglePendingLabel {
-            return pending
-        }
-        return model.state.enabled ? "已开启" : "已暂停"
-    }
-
-    private var toggleScopeCaption: String {
-        if let fb = model.toggleFeedback {
-            return fb
-        }
-        if model.state.protocolIncompatible || model.state.isDaemonVersionUnknown ||
-           model.state.negotiationState == .negotiatingV2 ||
-           (model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan) ||
-           model.state.isStateStale {
-            return model.hintText
-        }
-        if !model.state.enabled {
-            return "新窗口将保持原版。已经生效的更改会保留到游戏退出。"
-        }
-        return "适用于国服无限服和正式服。"
-    }
-
-    private var toggleScopeCaptionColor: Color {
-        if model.toggleFeedback != nil { return Color(nsColor: .controlAccentColor) }
-        if model.state.protocolIncompatible || model.state.isDaemonVersionUnknown || model.state.isStateStale {
-            return .semanticTone(.orange)
-        }
-        return .secondary
-    }
-
-    private var idleCardSymbol: String {
-        if model.state.negotiationState == .negotiatingV2 ||
-           (model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan) ||
-           model.state.isStateStale {
-            return "clock"
-        }
-        if !model.state.enabled { return "pause.circle" }
-        return "gamecontroller"
-    }
-
-    private var idleCardIconColor: Color {
-        if !model.state.enabled || model.state.isStateStale { return .semanticTone(.orange) }
-        return .secondary
-    }
-
-    private var idleCardTitle: String {
-        if model.state.negotiationState == .negotiatingV2 ||
-           (model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan) ||
-           model.state.isStateStale || model.state.protocolIncompatible {
-            return model.statusText
-        }
-        return model.state.enabled ? "等待游戏启动" : "已暂停新窗口反和谐"
-    }
-
-    private var idleCardSubtitle: String {
-        if model.state.negotiationState == .negotiatingV2 ||
-           (model.state.negotiationState == .v2Ready && !model.state.hasCompletedInitialScan) ||
-           model.state.isStateStale || model.state.protocolIncompatible {
-            return model.hintText
-        }
-        if !model.state.enabled {
-            return "重新开启上方开关后，新启动的游戏窗口会自动生效。"
-        }
-        return "从战网启动游戏后，窗口状态会显示在这里。"
-    }
-
-    private func copyCmdButton(title: String, cmd: String, prominent: Bool) -> some View {
+    private func copyCmdButton(title: String, cmd: String, primary: Bool) -> some View {
         let isCopied = (model.copiedCmd == cmd)
-        let action: () -> Void = {
+        return Button(action: {
             let vm = model
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(cmd, forType: .string)
@@ -1312,22 +1057,17 @@ struct ControlCenterView: View {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak vm] in
                 if vm?.copiedCmd == cmd { vm?.copiedCmd = nil }
             }
+        }) {
+            Label(isCopied ? "已复制" : title, systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(primary ? (pal.isDark ? .white : pal.cBlue) : pal.btnText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(primary ? pal.cBlue.opacity(pal.isDark ? 0.32 : 0.14) : pal.btnFill)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(primary ? pal.cBlue.opacity(0.48) : pal.btnBorder, lineWidth: 1))
+                .cornerRadius(7)
         }
-        return Group {
-            if prominent {
-                Button(action: action) {
-                    Label(isCopied ? "已复制" : title, systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            } else {
-                Button(action: action) {
-                    Label(isCopied ? "已复制" : title, systemImage: isCopied ? "checkmark" : "doc.on.doc")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
+        .buttonStyle(.plain)
     }
 }
 
@@ -1378,7 +1118,7 @@ struct SettingsWindowView: View {
                     .foregroundColor(.primary)
                     .padding(.leading, 2)
 
-                NativeCard {
+                VStack(alignment: .leading, spacing: 10) {
                     Toggle("在 Dock 中显示图标", isOn: Binding(
                         get: { model.showDockIcon },
                         set: { model.onSetShowDockIcon?($0) }
@@ -1418,16 +1158,20 @@ struct SettingsWindowView: View {
                         .foregroundColor(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
             }
 
             // Section 2: Maintenance & Lifecycle (M01/M03)
             VStack(alignment: .leading, spacing: 6) {
-                Text("维护")
+                Text("后台服务维护")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(.primary)
                     .padding(.leading, 2)
 
-                NativeCard {
+                VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text("后台服务")
                             .font(.system(size: 13))
@@ -1439,7 +1183,7 @@ struct SettingsWindowView: View {
                         if model.registrationStatus != .unknown {
                             Text(model.registrationStatus.displayText)
                                 .font(.system(size: 11.5))
-                                .foregroundColor(model.registrationStatus == .requiresApproval ? .semanticTone(.orange) : .secondary)
+                                .foregroundColor(model.registrationStatus == .requiresApproval ? Color(nsColor: .systemOrange) : .secondary)
                         }
                     }
 
@@ -1483,6 +1227,10 @@ struct SettingsWindowView: View {
                         settingsPrimaryMaintenanceButton
                     }
                 }
+                .padding(14)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
             }
 
             if model.showPermActions || !model.externalWoWVolumes.isEmpty {
@@ -1499,7 +1247,7 @@ struct SettingsWindowView: View {
         }
         .padding(18)
         .frame(width: 448)
-        .background(Color.windowCanvas)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     @ViewBuilder
@@ -1588,8 +1336,8 @@ struct LogWindowView: View {
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
-                .background(Color.cardSurface)
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.cardBorder, lineWidth: 1))
+                .background(Color(nsColor: .controlBackgroundColor))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
                 .cornerRadius(7)
 
                 Button("预览诊断…") {
@@ -1627,7 +1375,7 @@ struct LogWindowView: View {
                 .controlSize(.regular)
             }
             .padding(10)
-            .background(Color.windowCanvas)
+            .background(Color(nsColor: .windowBackgroundColor))
 
             Divider()
 
@@ -1705,7 +1453,7 @@ struct LogWindowView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(Color.windowCanvas)
+            .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 600, minHeight: 360)
         .onReceive(NotificationCenter.default.publisher(for: .cnwowFocusLogSearch)) { _ in
@@ -1729,7 +1477,7 @@ struct LogWindowView: View {
                         .padding(10)
                 }
                 .background(Color(nsColor: .textBackgroundColor))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.cardBorder, lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1))
                 .cornerRadius(8)
 
                 HStack {

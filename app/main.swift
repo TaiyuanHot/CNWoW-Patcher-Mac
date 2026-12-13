@@ -327,29 +327,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private func buildMainWindow() {
         mainWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 444, height: 356),
-            styleMask: [.titled, .closable, .miniaturizable],
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
-        mainWindow.title = "CN-WoW Patcher"
+        mainWindow.title = "CN-WoW Patcher  \(kAppVersion)  (macOS)"
         mainWindow.titleVisibility = .hidden
         mainWindow.titlebarAppearsTransparent = true
-        mainWindow.backgroundColor = .windowBackgroundColor
+        mainWindow.isOpaque = false
+        mainWindow.backgroundColor = .clear
         mainWindow.isMovableByWindowBackground = true
         mainWindow.isReleasedWhenClosed = false
         mainWindow.delegate = self
 
+        let visualEffect = NSVisualEffectView(frame: mainWindow.contentView!.bounds)
+        visualEffect.autoresizingMask = [.width, .height]
+        visualEffect.material = .hudWindow
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
+
         hostingView = NSHostingView(rootView: ControlCenterView(model: viewModel))
         hostingView.translatesAutoresizingMaskIntoConstraints = false
-        let content = mainWindow.contentView!
-        content.addSubview(hostingView)
+        visualEffect.addSubview(hostingView)
         NSLayoutConstraint.activate([
-            hostingView.topAnchor.constraint(equalTo: content.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-            hostingView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: content.trailingAnchor)
+            hostingView.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
+            hostingView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor)
         ])
 
+        mainWindow.contentView = visualEffect
         updateDaemonButtonTitle()
         resizeMainWindowToFit(centerWindow: true)
 
@@ -477,69 +484,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateDaemonButtonTitle()
     }
 
-    /// M01/M04: Native macOS template vector shield with distinct non-color contours per state:
-    /// - active: filled shield + clear-cutout W (solid guardian)
-    /// - ready:  crisp outlined shield + W
-    /// - paused: outlined shield + diagonal slash (immediately distinguishable without color)
+    /// T1 refined vector linear shield + W glyph with transparent-cutout corner status dot,
+    /// dynamically adapting to Dark & Light Retina menu bars with distinct non-color contours (M01/M04).
     private func makeTrayImage(mode: TrayMode) -> NSImage {
         let sz = NSSize(width: 18, height: 18)
         let img = NSImage(size: sz, flipped: false) { _ in
+            let inkAlpha: CGFloat = (mode == .paused) ? 0.56 : 0.94
+            let ink = NSColor.labelColor.withAlphaComponent(inkAlpha)
+
+            // Crisp heraldic shield outline
             let shield = NSBezierPath()
-            shield.move(to: NSPoint(x: 9.0, y: 16.4))
-            shield.line(to: NSPoint(x: 15.0, y: 14.0))
-            shield.line(to: NSPoint(x: 15.0, y: 9.0))
-            shield.curve(to: NSPoint(x: 9.0, y: 1.8), controlPoint1: NSPoint(x: 15.0, y: 5.2), controlPoint2: NSPoint(x: 12.1, y: 3.0))
-            shield.curve(to: NSPoint(x: 3.0, y: 9.0), controlPoint1: NSPoint(x: 5.9, y: 3.0), controlPoint2: NSPoint(x: 3.0, y: 5.2))
-            shield.line(to: NSPoint(x: 3.0, y: 14.0))
+            shield.move(to: NSPoint(x: 9.0, y: 16.6))
+            shield.line(to: NSPoint(x: 15.1, y: 14.1))
+            shield.line(to: NSPoint(x: 15.1, y: 9.0))
+            shield.curve(to: NSPoint(x: 9.0, y: 1.7), controlPoint1: NSPoint(x: 15.1, y: 5.1), controlPoint2: NSPoint(x: 12.1, y: 2.9))
+            shield.curve(to: NSPoint(x: 2.9, y: 9.0), controlPoint1: NSPoint(x: 5.9, y: 2.9), controlPoint2: NSPoint(x: 2.9, y: 5.1))
+            shield.line(to: NSPoint(x: 2.9, y: 14.1))
             shield.close()
 
+            NSColor.labelColor.withAlphaComponent(mode == .active ? 0.20 : (mode == .paused ? 0.06 : 0.11)).setFill()
+            shield.fill()
+            ink.setStroke()
+            shield.lineWidth = (mode == .active) ? 1.5 : 1.35
+            shield.lineJoinStyle = .round
+            shield.stroke()
+
+            // Crisp vector W inside shield
             let wPath = NSBezierPath()
-            wPath.move(to: NSPoint(x: 5.7, y: 11.6))
-            wPath.line(to: NSPoint(x: 7.0, y: 6.8))
-            wPath.line(to: NSPoint(x: 9.0, y: 10.1))
-            wPath.line(to: NSPoint(x: 11.0, y: 6.8))
-            wPath.line(to: NSPoint(x: 12.3, y: 11.6))
-            wPath.lineWidth = 1.5
+            wPath.move(to: NSPoint(x: 5.6, y: 11.7))
+            wPath.line(to: NSPoint(x: 6.95, y: 6.7))
+            wPath.line(to: NSPoint(x: 9.0, y: 10.2))
+            wPath.line(to: NSPoint(x: 11.05, y: 6.7))
+            wPath.line(to: NSPoint(x: 12.4, y: 11.7))
+            wPath.lineWidth = 1.45
             wPath.lineCapStyle = .round
             wPath.lineJoinStyle = .round
+            ink.setStroke()
+            wPath.stroke()
 
-            switch mode {
-            case .active:
-                NSColor.black.setFill()
-                shield.fill()
-                if let ctx = NSGraphicsContext.current {
-                    ctx.saveGraphicsState()
-                    ctx.compositingOperation = .destinationOut
-                    NSColor.black.setStroke()
-                    wPath.lineWidth = 1.65
-                    wPath.stroke()
-                    ctx.restoreGraphicsState()
-                }
-            case .ready:
-                NSColor.black.setStroke()
-                shield.lineWidth = 1.4
-                shield.lineJoinStyle = .round
-                shield.stroke()
-                wPath.stroke()
-            case .paused:
-                NSColor.black.withAlphaComponent(0.75).setStroke()
-                shield.lineWidth = 1.35
-                shield.lineJoinStyle = .round
-                shield.stroke()
-                wPath.lineWidth = 1.25
-                wPath.stroke()
-                // Crisp diagonal slash so paused/offline is distinct even without color
+            // Subtle non-color diagonal indicator when paused/disconnected (M04 color-independent cue)
+            if mode == .paused {
                 let slash = NSBezierPath()
-                slash.move(to: NSPoint(x: 3.4, y: 3.4))
-                slash.line(to: NSPoint(x: 14.6, y: 14.6))
-                slash.lineWidth = 1.6
+                slash.move(to: NSPoint(x: 3.4, y: 4.0))
+                slash.line(to: NSPoint(x: 14.4, y: 15.0))
+                slash.lineWidth = 1.35
                 slash.lineCapStyle = .round
-                NSColor.black.setStroke()
+                NSColor.labelColor.withAlphaComponent(0.72).setStroke()
                 slash.stroke()
             }
+
+            // Clean transparent cutout ring around corner status dot (adapts cleanly to Dark & Light macOS menu bars)
+            let dotRect = NSRect(x: 12.0, y: 1.3, width: 5.0, height: 5.0)
+            if let ctx = NSGraphicsContext.current {
+                ctx.saveGraphicsState()
+                ctx.compositingOperation = .copy
+                NSColor.clear.setFill()
+                NSBezierPath(ovalIn: dotRect.insetBy(dx: -1.0, dy: -1.0)).fill()
+                ctx.restoreGraphicsState()
+            }
+
+            let dotColor: NSColor
+            switch mode {
+            case .active: dotColor = NSColor(srgbRed: 0x35/255.0, green: 0xD4/255.0, blue: 0x7E/255.0, alpha: 1.0)
+            case .ready:  dotColor = NSColor(srgbRed: 0x38/255.0, green: 0xA3/255.0, blue: 0xFF/255.0, alpha: 1.0)
+            case .paused: dotColor = NSColor(srgbRed: 0x8E/255.0, green: 0x95/255.0, blue: 0xA2/255.0, alpha: 0.85)
+            }
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
             return true
         }
-        img.isTemplate = true
+        img.isTemplate = false
         switch mode {
         case .active: img.accessibilityDescription = "CN-WoW Patcher 反和谐已生效"
         case .ready:  img.accessibilityDescription = "CN-WoW Patcher 等待游戏启动"
