@@ -1,9 +1,9 @@
 import Foundation
 
 // MARK: - Shared App & Helper Constants
-let kAppVersion           = "v3.0.0-beta.3"
-let kExpectedHelperVer    = "3.0.0-beta.3"
-let kExpectedHelperBuild  = 3026
+let kAppVersion           = "v3.0.0"
+let kExpectedHelperVer    = "3.0.0"
+let kExpectedHelperBuild  = 3100
 let kClientProtocolMajor  = 2
 let kSockPath             = "/var/run/cnwow-patcher.sock"
 // Note: helper's flock lockfile (/var/run/cnwow-patcher.pid) is intentionally NOT unlinked on exit or uninstall

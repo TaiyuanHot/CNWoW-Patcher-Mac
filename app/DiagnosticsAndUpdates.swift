@@ -68,6 +68,7 @@ enum DiagnosticsBuilder {
         isNegotiationSyncTimedOut: Bool = false,
         repairActionTitle: String? = nil,
         lastConfirmedWorkerSeq: UInt64? = nil,
+        lastConfirmedAt: Date? = nil,
         now: Date = Date(),
         timeZone: TimeZone = .current
     ) -> String {
@@ -215,8 +216,9 @@ enum DiagnosticsBuilder {
             }
             helperVerLine = "Helper Version: none (\(phaseDesc))\(lastSeenTag)"
             statusFactsLine = "SIP Debug: \(sipDesc) (local_cache) | Enabled: unknown (\(phaseDesc)) | Battle.net (local): \(localBnetStr)"
-            let lastConfirmedStr = state.lastValidSnapshotAt.map { fmt.string(from: $0) } ?? "none"
-            let confirmedWseqStr = lastConfirmedWorkerSeq.map(String.init) ?? (state.lastValidSnapshotAt != nil ? String(state.workerTickSeq) : "none")
+            let effectiveConfirmedAt = lastConfirmedAt ?? state.lastValidSnapshotAt
+            let lastConfirmedStr = effectiveConfirmedAt.map { fmt.string(from: $0) } ?? "none"
+            let confirmedWseqStr = lastConfirmedWorkerSeq.map(String.init) ?? (effectiveConfirmedAt != nil ? String(state.workerTickSeq) : "none")
             freshnessLine = "Freshness: \(phaseDesc) (not live) | last_confirmed=\(lastConfirmedStr) | last_confirmed_wseq=\(confirmedWseqStr) | last_received_wseq=\(state.workerTickSeq)"
             if isMaintenanceOperating {
                 // R61 maintenance guard: while deploying/uninstalling, controls are disabled/hidden -> advise waiting.

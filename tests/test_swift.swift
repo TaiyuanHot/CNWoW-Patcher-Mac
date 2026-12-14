@@ -34,7 +34,7 @@ func testReadyAndUpgradeDetection() {
     check(SemVer.parse("3.0.0")! < SemVer.parse("3.1.0")!, "3.0.0 < 3.1.0")
     check(SemVer.parse("bad-ver") == nil && SemVer.parse("") == nil, "invalid SemVer returns nil")
 
-    for newerVer in ["3.0.0-beta.4", "3.0.0-rc.1", "3.0.0", "3.1.0"] {
+    for newerVer in ["3.0.1-alpha.1", "3.0.1", "3.1.0", "4.0.0"] {
         var stNewer = HelperState()
         _ = HelperClient.parseProtocolLine("READY\tpid=1234\tsip=1\tdaemon=1\tver=\(newerVer)\tenabled=1", into: &stNewer)
         check(stNewer.daemonVersionRelation == .newer && stNewer.isDaemonNewer && !stNewer.isDaemonOutdated,
@@ -4448,7 +4448,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
         }
     }
 
-    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2) vs current beta.3 (3.0.0-beta.3 / build 3026)
+    // R27 (C38): Distinguish older prereleases (alpha.1 / alpha.1.1 / beta.1 / beta.2 / beta.3 / rc.1) vs final release (3.0.0 / build 3100)
     do {
         check(SemVer.parse("2.4.7")! < SemVer.parse("3.0.0-alpha.1")! &&
               SemVer.parse("3.0.0-alpha.1")! < SemVer.parse("3.0.0-alpha.1.1")! &&
@@ -4460,7 +4460,7 @@ func testR25R26R27LifecycleAndBuildIdentity() {
               SemVer.parse("3.0.0-rc.1")! < SemVer.parse("3.0.0")!,
               "R27 SemVer multi-token prerelease precedence")
 
-        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2"] {
+        for oldPreVer in ["3.0.0-alpha.1", "3.0.0-alpha.1.1", "3.0.0-beta.1", "3.0.0-beta.2", "3.0.0-beta.3", "3.0.0-rc.1"] {
             var stOldAlpha = HelperState()
             _ = HelperClient.parseProtocolLine("READY\tpid=1\tsip=1\tdaemon=1\tver=\(oldPreVer)\tenabled=1\tproto=2\tepoch=50\tcaps=inst_v1", into: &stOldAlpha)
             check(stOldAlpha.daemonVersionRelation == .older && stOldAlpha.isDaemonOutdated,
@@ -7211,17 +7211,17 @@ func testR44R47R50AndMacNativeM01ToM06() {
                       cleanBenign.contains("0x3d68668") && cleanBenign.contains("48763 毫秒") && cleanBenign.contains("3026"),
                       "R73 preserves benign counts, versions, timestamps, RVAs & non-PID numbers: \(cleanBenign)")
 
-                // Disconnected Freshness separates last_confirmed_wseq from last_received_wseq when stale frame arrived after valid frame
+                // R75: Disconnected Freshness separates last_confirmed_wseq from last_received_wseq AND preserves cross-reconnect lastConfirmedAt
                 var stDisc = HelperState()
                 stDisc.phase = .disconnected
-                stDisc.lastValidSnapshotAt = t0
+                stDisc.lastValidSnapshotAt = nil // simulates reconnect + stale-only frame + disconnect
                 stDisc.workerTickSeq = 9
                 let repWseq = DiagnosticsBuilder.buildReport(
                     state: stDisc, cachedLocalSIP: .allowed, daemonInstalled: true, macOSVersion: "15.5.0",
-                    externalWoWDetected: false, recentLogs: [], lastConfirmedWorkerSeq: 5, now: t0, timeZone: utc
+                    externalWoWDetected: false, recentLogs: [], lastConfirmedWorkerSeq: 5, lastConfirmedAt: t0, now: t0, timeZone: utc
                 )
-                check(repWseq.contains("last_confirmed_wseq=5 | last_received_wseq=9"),
-                      "Diagnostics separates last_confirmed_wseq from last_received_wseq on disconnect")
+                check(repWseq.contains("last_confirmed=2023-11-21 20:53:20 +0000 | last_confirmed_wseq=5 | last_received_wseq=9"),
+                      "R75 Diagnostics preserves cross-reconnect last_confirmed timestamp alongside last_confirmed_wseq & last_received_wseq: \(repWseq)")
             }
         }
 

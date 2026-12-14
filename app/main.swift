@@ -1266,7 +1266,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             isMaintenanceVerifying: daemonSession.pendingDaemonVerify,
             isNegotiationSyncTimedOut: daemonSession.isNegotiationSyncTimedOut,
             repairActionTitle: repairTitle,
-            lastConfirmedWorkerSeq: daemonSession.lastKnownConnectedState?.workerTickSeq
+            lastConfirmedWorkerSeq: daemonSession.lastKnownConnectedState?.workerTickSeq,
+            lastConfirmedAt: daemonSession.lastKnownSnapshotAt
         )
     }
 
