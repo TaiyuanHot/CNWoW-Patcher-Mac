@@ -519,6 +519,7 @@ static bool parse_macho_load_commands(
     uint64_t text_sect_vmaddr = 0;
     uint64_t data_vmaddr = 0, data_vmsize = 0;
     uint64_t dconst_vmaddr = 0, dconst_vmsize = 0;
+    uint64_t dconst_sect_vmaddr = 0, dconst_sect_size = 0;
 
     size_t pos = 0;
     for (uint32_t i = 0; i < mh->ncmds; i++) {
@@ -567,6 +568,16 @@ static bool parse_macho_load_commands(
             } else if (strncmp(seg->segname, "__DATA_CONST", 16) == 0) {
                 dconst_vmaddr = seg->vmaddr;
                 dconst_vmsize = seg->vmsize;
+                const struct section_64 *sects = (const struct section_64 *)(seg + 1);
+                uint32_t max_sects = (uint32_t)((lc->cmdsize - sizeof(*seg)) / sizeof(*sects));
+                uint32_t nsects = seg->nsects < max_sects ? seg->nsects : max_sects;
+                for (uint32_t s = 0; s < nsects; s++) {
+                    if (strncmp(sects[s].sectname, "__const", 16) == 0) {
+                        dconst_sect_vmaddr = sects[s].addr;
+                        dconst_sect_size = sects[s].size;
+                        break;
+                    }
+                }
             }
         }
         pos += lc->cmdsize;
@@ -591,6 +602,12 @@ static bool parse_macho_load_commands(
         dconst_vmsize <= UINT64_MAX - (dconst_vmaddr - out->text_vmaddr)) {
         out->data_const_start = dconst_vmaddr - out->text_vmaddr;
         out->data_const_end   = out->data_const_start + dconst_vmsize;
+        if (dconst_sect_size > 0 && dconst_sect_vmaddr >= dconst_vmaddr &&
+            dconst_sect_vmaddr - dconst_vmaddr <= dconst_vmsize &&
+            dconst_sect_size <= dconst_vmsize - (dconst_sect_vmaddr - dconst_vmaddr)) {
+            out->data_const_sect_rva  = dconst_sect_vmaddr - out->text_vmaddr;
+            out->data_const_sect_size = dconst_sect_size;
+        }
     }
     return true;
 }
@@ -608,6 +625,20 @@ static void find_override_archive_in_cstring(
         find_bytes(cbuf, cstring_size, (const uint8_t *)short_sig, sizeof(short_sig), &match_off)) {
         out->override_str_rva = cstring_rva + match_off;
         out->has_override_str = true;
+    }
+
+    /* Exact NUL-delimited "Locale" string anchor for Retail DB2Meta_Locale lookup */
+    static const char kLocale[] = "Locale";
+    const size_t kLocaleLen = 6;
+    for (size_t i = 0; i + kLocaleLen < cstring_size; i++) {
+        if (cbuf[i] == 'L' &&
+            (i == 0 || cbuf[i - 1] == '\0') &&
+            memcmp(cbuf + i, kLocale, kLocaleLen) == 0 &&
+            cbuf[i + kLocaleLen] == '\0') {
+            out->locale_str_rva = cstring_rva + (uint64_t)i;
+            out->has_locale_str = true;
+            break;
+        }
     }
 }
 
@@ -893,6 +924,51 @@ bool cnwow_vm_write_byte(mach_port_t task, uint64_t addr, uint8_t val, kern_retu
     );
     if (out_kr) *out_kr = kr;
     return (kr == KERN_SUCCESS);
+}
+
+cnwow_vm_boundary_t cnwow_vm_query_page_boundary(mach_port_t task, uint64_t next_page_addr) {
+    if (task == MACH_PORT_NULL || next_page_addr == 0ULL) {
+        return CNWOW_VM_BOUNDARY_UNKNOWN;
+    }
+    natural_t depth = 0;
+    for (int iter = 0; iter < 16; iter++) {
+        mach_vm_address_t qaddr = (mach_vm_address_t)next_page_addr;
+        mach_vm_size_t qsize = 0;
+        vm_region_submap_short_info_data_64_t info;
+        mach_msg_type_number_t info_cnt = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
+        memset(&info, 0, sizeof(info));
+        kern_return_t kr = mach_vm_region_recurse(
+            task, &qaddr, &qsize, &depth,
+            (vm_region_recurse_info_t)&info, &info_cnt
+        );
+        if (kr == KERN_INVALID_ADDRESS) {
+            /* No VM region exists at or above next_page_addr. */
+            return CNWOW_VM_BOUNDARY_UNMAPPED;
+        }
+        if (kr != KERN_SUCCESS) {
+            /* Kernel/task/transient query failure -> fail closed as UNKNOWN. */
+            return CNWOW_VM_BOUNDARY_UNKNOWN;
+        }
+        if ((uint64_t)qaddr > next_page_addr) {
+            /* [next_page_addr, qaddr) is an unmapped hole in the kernel VM map. */
+            return CNWOW_VM_BOUNDARY_UNMAPPED;
+        }
+        if (qsize == 0 || (next_page_addr - (uint64_t)qaddr) >= (uint64_t)qsize) {
+            /* Defensive: returned region does not cover next_page_addr -> fail closed. */
+            return CNWOW_VM_BOUNDARY_UNKNOWN;
+        }
+        if (info.is_submap) {
+            depth++;
+            continue;
+        }
+        if ((info.protection & VM_PROT_READ) == 0) {
+            /* Mapped guard page / PROT_NONE / non-readable region. */
+            return CNWOW_VM_BOUNDARY_UNMAPPED;
+        }
+        /* Mapped and readable: any read failure across this page boundary was short/transient. */
+        return CNWOW_VM_BOUNDARY_READABLE;
+    }
+    return CNWOW_VM_BOUNDARY_UNKNOWN;
 }
 
 static bool is_arm64_main_exec_header(mach_port_t task, uint64_t addr) {

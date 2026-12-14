@@ -12,26 +12,36 @@ CORE_SRCS=(
     "$ROOT/core/retail_locale.c"
 )
 
-echo "=== [1/5] Core C tests (Release + ASan/UBSan) ==="
-clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror \
+HELPER_SRCS=(
+    "$ROOT/helper/instance_lock.c"
+    "$ROOT/helper/cnwow_helper.c"
+    "$ROOT/helper/ipc_server.c"
+    "$ROOT/helper/offset_cache.c"
+    "$ROOT/helper/result_verifier.c"
+    "$ROOT/helper/session_runner.c"
+    "$ROOT/helper/proc_watcher.c"
+)
+
+echo "=== [1/5] Core C tests (Release + ASan/UBSan + TSan) ==="
+clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -pthread \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core"
 "$TMP/test_core"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror \
+    -Wall -Wextra -Werror -pthread \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
     -o "$TMP/test_core_asan"
 "$TMP/test_core_asan"
 
-echo ""
-echo "=== [2/5] Retail write_failed & probe pin_tracker unit tests (ASan/UBSan) ==="
-clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
-    -Wall -Wextra -Werror -Wno-unused-function \
-    "$ROOT/core/proc_macho.c" "$ROOT/tests/test_retail_wfail.c" \
-    -o "$TMP/test_retail_wfail"
-"$TMP/test_retail_wfail"
+clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
+    -Wall -Wextra -Werror -pthread \
+    "${CORE_SRCS[@]}" "$ROOT/tests/test_core.c" \
+    -o "$TMP/test_core_tsan"
+"$TMP/test_core_tsan"
 
+echo ""
+echo "=== [2/5] Probe pin_tracker unit tests (ASan/UBSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function \
     "${CORE_SRCS[@]}" "$ROOT/tests/test_probe.c" \
@@ -41,7 +51,8 @@ clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined 
 echo ""
 echo "=== [3/5] Helper & instance_lock tests (Release + ASan/UBSan + TSan) ==="
 clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    -DCNWOW_HELPER_TEST=1 \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_rel"
 cp "$TMP/test_helper_rel" "$TMP/cnwow-helper"
 chmod +x "$TMP/cnwow-helper"
@@ -49,23 +60,27 @@ chmod +x "$TMP/cnwow-helper"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    -DCNWOW_HELPER_TEST=1 \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_asan"
 "$TMP/test_helper_asan" "$TMP" "$TMP/cnwow-helper"
 
 clang -arch arm64 -mmacosx-version-min=14.0 -O1 -g -fsanitize=thread -fno-omit-frame-pointer \
     -Wall -Wextra -Werror -Wno-unused-function -pthread \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/tests/test_helper.c" \
+    -DCNWOW_HELPER_TEST=1 \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" "$ROOT/tests/test_helper.c" \
     -o "$TMP/test_helper_tsan"
 "$TMP/test_helper_tsan" "$TMP" "$TMP/cnwow-helper"
 
 echo ""
-echo "=== [4/5] Swift unit tests (StatusFormatter, HelperClient, BattleNetLauncher, DaemonManager) ==="
-swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -framework Cocoa \
+echo "=== [4/5] Swift unit tests (StatusFormatter, HelperClient, BattleNetLauncher, DaemonManager, DiagnosticsAndUpdates, ControlCenterView) ==="
+swiftc -O -swift-version 5 -target arm64-apple-macosx14.0 -framework Cocoa -framework SwiftUI -framework ServiceManagement \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \
     "$ROOT/app/BattleNetLauncher.swift" \
     "$ROOT/app/DaemonManager.swift" \
+    "$ROOT/app/DiagnosticsAndUpdates.swift" \
+    "$ROOT/app/ControlCenterView.swift" \
     "$ROOT/tests/test_swift.swift" \
     -o "$TMP/test_swift"
 "$TMP/test_swift"
@@ -193,14 +208,105 @@ if [ -n "$BAD_PIN" ]; then
     exit 1
 fi
 
-# 4. Layer 1c (retail_locale.c): zero dependency on arm64_calibrate.c or uncensor_pin.c, and no mach_vm_remap
-BAD_RET="$(LC_ALL=C comm -12 "$MOD_OBJ/retail_locale.undef" "$MOD_OBJ/cal_pin.def")"
-BAD_RET_RM="$(grep -E '^_(mach_vm_remap|vm_remap)$' "$MOD_OBJ/retail_locale.undef" || true)"
-if [ -n "$BAD_RET" ] || [ -n "$BAD_RET_RM" ]; then
-    echo "FAIL: core/retail_locale.c violated isolation contract: $BAD_RET $BAD_RET_RM" >&2
+# 4. Layer 1c (retail_locale.c): pure g_LocaleDB direct engine — zero dependency on arm64_calibrate.c or
+#    uncensor_pin.c, zero NEON/pthread includes, and ZERO mach_vm_remap / mach_vm_region heap-scan symbols!
+if grep -qE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<(arm_neon|pthread|sys/mman)\.h>' "$ROOT/core/retail_locale.c"; then
+    echo "FAIL: core/retail_locale.c must not include <arm_neon.h>, <pthread.h>, or <sys/mman.h>!" >&2
     exit 1
 fi
-echo "  [OK] core 4-module boundary gate: -Wshadow, 0 exported globals, read-only arm64_calibrate, strict DAG"
+BAD_RET="$(LC_ALL=C comm -12 "$MOD_OBJ/retail_locale.undef" "$MOD_OBJ/cal_pin.def")"
+BAD_RET_RM="$(grep -E '^_(mach_vm_remap|vm_remap|mach_vm_region|vm_region|mach_vm_region_recurse|vm_region_64)$' "$MOD_OBJ/retail_locale.undef" || true)"
+if [ -n "$BAD_RET" ] || [ -n "$BAD_RET_RM" ]; then
+    echo "FAIL: core/retail_locale.c violated pure g_LocaleDB isolation contract: $BAD_RET $BAD_RET_RM" >&2
+    exit 1
+fi
+echo "  [OK] core 4-module boundary gate: -Wshadow, 0 exported globals, read-only arm64_calibrate, pure g_LocaleDB retail_locale (0 heap-scan/NEON/remap), strict DAG"
+
+# Helper 6-module boundary & result_verifier purity gate
+HMOD_OBJ="$TMP/hmod_obj"
+mkdir -p "$HMOD_OBJ"
+for hm in cnwow_helper ipc_server offset_cache result_verifier session_runner proc_watcher; do
+    clang -arch arm64 -mmacosx-version-min=14.0 -O2 -Wall -Wextra -Werror -Wshadow -pthread \
+        -c "$ROOT/helper/${hm}.c" -o "$HMOD_OBJ/${hm}.o"
+    nm -u "$HMOD_OBJ/${hm}.o" | awk '{print $NF}' | LC_ALL=C sort -u > "$HMOD_OBJ/${hm}.undef"
+done
+BAD_RV_GLOBS="$(nm -g -U "$HMOD_OBJ/result_verifier.o" | awk '$2 != "T" { print }')"
+BAD_RV_IO="$(grep -E '^_(mach_vm_|vm_|task_for_pid|open|openat|read|write|send|recv|socket|pthread_|cnwow_)' "$HMOD_OBJ/result_verifier.undef" || true)"
+if [ -n "$BAD_RV_GLOBS" ] || [ -n "$BAD_RV_IO" ]; then
+    echo "FAIL: helper/result_verifier.c violated purity contract: $BAD_RV_GLOBS $BAD_RV_IO" >&2
+    exit 1
+fi
+echo "  [OK] helper 6-module boundary gate: -Wshadow, pure result_verifier (0 Mach/IO/pthread/core deps)"
+
+# R30 (C40): Atomic DMG failure-injection check (create fail & verify fail MUST preserve existing DMG byte-for-byte!)
+DMG_TEST_DIR="$TMP/dmg_r30"
+mkdir -p "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS"
+cat > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/Info.plist" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>stub</string>
+  <key>CFBundleIdentifier</key><string>com.cnwow.test.dmg</string>
+  <key>CFBundleShortVersionString</key><string>3.0.0</string>
+  <key>CFBundleVersion</key><string>3100</string>
+</dict></plist>
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
+chmod +x "$DMG_TEST_DIR/CN-WoW Patcher.app/Contents/MacOS/stub"
+codesign --force --sign - "$DMG_TEST_DIR/CN-WoW Patcher.app" >/dev/null 2>&1
+
+OUT_R30="$DMG_TEST_DIR/existing.dmg"
+printf 'PREVIOUS_GOOD_DMG_PAYLOAD' > "$OUT_R30"
+ORIG_SHA="$(shasum -a 256 "$OUT_R30" | awk '{print $1}')"
+
+MOCK_HDI="$DMG_TEST_DIR/mock_hdiutil.sh"
+cat > "$MOCK_HDI" << 'EOF'
+#!/usr/bin/env bash
+cmd="$1"; shift
+out="${@: -1}"
+if [ "$cmd" = "create" ]; then
+    if [ "${MOCK_FAIL_CREATE:-0}" = "1" ]; then exit 42; fi
+    printf 'NEW_GOOD_DMG_PAYLOAD' > "$out"
+    exit 0
+fi
+if [ "$cmd" = "verify" ]; then
+    if [ "${MOCK_FAIL_VERIFY:-0}" = "1" ]; then exit 43; fi
+    exit 0
+fi
+exit 0
+EOF
+chmod +x "$MOCK_HDI"
+
+# 1. Create failure MUST preserve existing DMG and leave zero temp artifacts
+set +e
+CNWOW_DMG_APP="$DMG_TEST_DIR/CN-WoW Patcher.app" CNWOW_HDIUTIL="$MOCK_HDI" MOCK_FAIL_CREATE=1 \
+    "$ROOT/scripts/build_dmg.sh" "$OUT_R30" >/dev/null 2>&1
+RC_DMG_C=$?
+set -e
+if [ "$RC_DMG_C" -eq 0 ] || [ "$(shasum -a 256 "$OUT_R30" | awk '{print $1}')" != "$ORIG_SHA" ]; then
+    echo "FAIL: R30 build_dmg create failure clobbered existing DMG!" >&2
+    exit 1
+fi
+
+# 2. Verify failure MUST preserve existing DMG and clean temp file
+set +e
+CNWOW_DMG_APP="$DMG_TEST_DIR/CN-WoW Patcher.app" CNWOW_HDIUTIL="$MOCK_HDI" MOCK_FAIL_VERIFY=1 \
+    "$ROOT/scripts/build_dmg.sh" "$OUT_R30" >/dev/null 2>&1
+RC_DMG_V=$?
+set -e
+if [ "$RC_DMG_V" -eq 0 ] || [ "$(shasum -a 256 "$OUT_R30" | awk '{print $1}')" != "$ORIG_SHA" ] || ls "$DMG_TEST_DIR"/.*.tmp.*.dmg >/dev/null 2>&1; then
+    echo "FAIL: R30 build_dmg verify failure clobbered existing DMG or leaked temp!" >&2
+    exit 1
+fi
+
+# 3. Clean success atomically replaces existing DMG
+CNWOW_DMG_APP="$DMG_TEST_DIR/CN-WoW Patcher.app" CNWOW_HDIUTIL="$MOCK_HDI" \
+    "$ROOT/scripts/build_dmg.sh" "$OUT_R30" >/dev/null 2>&1
+if [ "$(cat "$OUT_R30")" != "NEW_GOOD_DMG_PAYLOAD" ] || ls "$DMG_TEST_DIR"/.*.tmp.*.dmg >/dev/null 2>&1; then
+    echo "FAIL: R30 build_dmg atomic replace did not commit cleanly!" >&2
+    exit 1
+fi
+echo "  [OK] R30 (C40) atomic build_dmg: create-fail & verify-fail preserve prior DMG, success atomically replaces"
 
 echo ""
 echo "ALL AUTOMATED TESTS PASSED!"

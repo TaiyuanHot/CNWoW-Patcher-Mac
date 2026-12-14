@@ -1,4 +1,4 @@
-.PHONY: all app probe test zip clean
+.PHONY: all app probe test zip dmg clean
 
 CORE_SRCS := core/proc_macho.c core/arm64_calibrate.c core/uncensor_pin.c core/retail_locale.c
 
@@ -19,6 +19,10 @@ test:
 
 zip: app
 	ditto -c -k --sequesterRsrc --keepParent "build/CN-WoW Patcher.app" "build/CN-WoW-Patcher-Mac-arm64.zip"
+
+dmg: app
+	chmod +x scripts/build_dmg.sh
+	./scripts/build_dmg.sh
 
 clean:
 	rm -rf build

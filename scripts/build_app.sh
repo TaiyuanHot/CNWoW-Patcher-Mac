@@ -4,8 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD="$ROOT/build"
 APP="$BUILD/CN-WoW Patcher.app"
-APP_VER="${APP_VER:-2.4.7}"
-APP_BUILD="${APP_BUILD:-2407}"
+APP_VER="${APP_VER:-3.0.0}"
+APP_BUILD="${APP_BUILD:-3100}"
 MIN_MACOS="14.0"
 
 CORE_SRCS=(
@@ -13,6 +13,16 @@ CORE_SRCS=(
     "$ROOT/core/arm64_calibrate.c"
     "$ROOT/core/uncensor_pin.c"
     "$ROOT/core/retail_locale.c"
+)
+
+HELPER_SRCS=(
+    "$ROOT/helper/instance_lock.c"
+    "$ROOT/helper/cnwow_helper.c"
+    "$ROOT/helper/ipc_server.c"
+    "$ROOT/helper/offset_cache.c"
+    "$ROOT/helper/result_verifier.c"
+    "$ROOT/helper/session_runner.c"
+    "$ROOT/helper/proc_watcher.c"
 )
 
 mkdir -p "$BUILD"
@@ -42,7 +52,7 @@ EOF
 
 clang -arch arm64 -mmacosx-version-min="${MIN_MACOS}" -O2 -Wall -Wextra -Werror -pthread \
     -sectcreate __TEXT __info_plist "$BUILD/helper-Info.plist" \
-    "${CORE_SRCS[@]}" "$ROOT/helper/instance_lock.c" "$ROOT/helper/cnwow_helper.c" \
+    "${CORE_SRCS[@]}" "${HELPER_SRCS[@]}" \
     -o "$BUILD/cnwow-helper"
 
 # Sign cnwow-helper once with stable identifier and embed its SHA-256 digest into the GUI binary
@@ -54,14 +64,16 @@ cat > "$BUILD/HelperDigest.swift" << EOF
 let kExpectedHelperSHA256 = "${HELPER_SHA256}"
 EOF
 
-echo "[2/5] Compiling CN-WoW Patcher GUI (arm64 Swift/AppKit, min macOS ${MIN_MACOS})..."
+echo "[2/5] Compiling CN-WoW Patcher GUI (arm64 Swift/AppKit+SwiftUI, min macOS ${MIN_MACOS})..."
 swiftc -O -swift-version 5 -target "arm64-apple-macosx${MIN_MACOS}" \
-    -framework Cocoa \
+    -framework Cocoa -framework SwiftUI -framework ServiceManagement \
     "$BUILD/HelperDigest.swift" \
     "$ROOT/app/StatusFormatter.swift" \
     "$ROOT/app/HelperClient.swift" \
     "$ROOT/app/BattleNetLauncher.swift" \
     "$ROOT/app/DaemonManager.swift" \
+    "$ROOT/app/DiagnosticsAndUpdates.swift" \
+    "$ROOT/app/ControlCenterView.swift" \
     "$ROOT/app/main.swift" \
     -o "$BUILD/cnwow-gui"
 
@@ -149,12 +161,15 @@ APP_PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Con
 HLP_PLIST_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$BUILD/helper-Info.plist")"
 GUI_APP_VER="$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
 GUI_HLP_VER="$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/app/StatusFormatter.swift")"
+GUI_HLP_BUILD="$(sed -n 's/^let kExpectedHelperBuild[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/app/StatusFormatter.swift")"
 C_HLP_VER="$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/helper/cnwow_helper.c")"
+C_HLP_BUILD="$(sed -n 's/^#define HELPER_BUILD[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$ROOT/helper/cnwow_helper.c")"
 if [ -z "$APP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$HLP_PLIST_VER" ] || \
    [ "$APP_PLIST_VER" != "$GUI_APP_VER" ] || [ "$APP_PLIST_VER" != "$GUI_HLP_VER" ] || \
    [ "$APP_PLIST_VER" != "$C_HLP_VER" ] || \
-   [ -z "$APP_PLIST_BUILD" ] || [ "$APP_PLIST_BUILD" != "$HLP_PLIST_BUILD" ]; then
-    echo "ERROR: version/build mismatch: app_plist=${APP_PLIST_VER}(${APP_PLIST_BUILD}) helper_plist=${HLP_PLIST_VER}(${HLP_PLIST_BUILD}) gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER} c_helper=${C_HLP_VER}" >&2
+   [ -z "$APP_PLIST_BUILD" ] || [ "$APP_PLIST_BUILD" != "$HLP_PLIST_BUILD" ] || \
+   [ "$APP_PLIST_BUILD" != "$GUI_HLP_BUILD" ] || [ "$APP_PLIST_BUILD" != "$C_HLP_BUILD" ]; then
+    echo "ERROR: version/build mismatch: app_plist=${APP_PLIST_VER}(${APP_PLIST_BUILD}) helper_plist=${HLP_PLIST_VER}(${HLP_PLIST_BUILD}) gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER}(${GUI_HLP_BUILD}) c_helper=${C_HLP_VER}(${C_HLP_BUILD})" >&2
     exit 1
 fi
 echo "  [OK] versions aligned=${APP_PLIST_VER} (build=${APP_PLIST_BUILD})"

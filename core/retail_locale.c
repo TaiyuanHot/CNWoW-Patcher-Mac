@@ -2,200 +2,94 @@
 
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <pthread.h>
-#include <stdatomic.h>
-#include <sys/mman.h>
+#include <time.h>
 #include <mach/mach_vm.h>
-#if defined(__aarch64__)
-#include <arm_neon.h>
-#endif
 
-/* ---- Retail (_retail_) Loading Screen Fix: ClientDisplayExpansion (6 -> target) ---- */
-#define RETAIL_MAX_EXPANSION    11u
-#define RETAIL_WIDE_RADIUS      0x4000u  /* +/-16KB (~200 0x50-byte slab slots) */
-#define RETAIL_MAX_PARSED_HITS  16
+/*
+ * core/retail_locale.c — Pure macOS-Native Retail (_retail_) 12.0 Loading Screen Engine
+ *
+ * Strictly zero full-heap scanning, zero NEON, zero mach_vm_region, zero mach_vm_remap:
+ *   1. Starts from the statically anchored __DATA global singleton `g_LocaleDB` (base + locale_db_rva).
+ *   2. Performs an R13-hardened bounded offset-agnostic pointer walk (depth=1, budget=64, ~18 KB / ~18 us).
+ *   3. Verifies the exact 3x0x28 Locale.db2 common_data open-addressed hash-table descriptor array
+ *      (load_factor 0.75f, bucket capacities, empty-slot counts, key-6 ClientDisplayExpansion in 0..11,
+ *      plus sibling columns B2=(16,1)+(9,1) and B3=(8,4)+(6,5)).
+ *   4. Surgically writes 4-byte target expansion (11 = 12.0 Midnight) only when cur_val != target.
+ */
 
-static const uint8_t RAW_CDE[24] = {
-    0x06,0,0,0, 0x06,0,0,0, 0x09,0,0,0, 0x01,0,0,0,
-    0x10,0,0,0, 0x01,0,0,0
-};
+#define RETAIL_MAX_EXPANSION 11u
+
 static const uint8_t PAIR_65[8]  = { 0x06,0,0,0, 0x05,0,0,0 };
 static const uint8_t PAIR_84[8]  = { 0x08,0,0,0, 0x04,0,0,0 };
 static const uint8_t PAIR_91[8]  = { 0x09,0,0,0, 0x01,0,0,0 };
 static const uint8_t PAIR_161[8] = { 0x10,0,0,0, 0x01,0,0,0 };
-static const uint8_t SENTINEL[4] = { 0xFE,0xFF,0xFF,0xFF };
 static const uint8_t EMPTY8[8]   = { 0xFE,0xFF,0xFF,0xFF, 0x00,0x00,0x00,0x00 };
 
-typedef struct {
-    uint64_t addr;
-    bool patched;
-    bool write_failed;
-} retail_parsed_hit_t;
-
-static bool contains_bytes(const uint8_t *hay, size_t haylen, const uint8_t *needle, size_t nlen) {
-    if (nlen == 0 || haylen < nlen) return false;
-    for (size_t i = 0; i + nlen <= haylen; i++) {
-        if (hay[i] == needle[0] && memcmp(hay + i, needle, nlen) == 0) return true;
-    }
-    return false;
+static uint64_t retail_monotonic_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0ULL;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
 }
 
-static bool is_empty_bucket8(const uint8_t *p) {
+static uint64_t retail_elapsed_us(uint64_t t0) {
+    uint64_t t1 = retail_monotonic_us();
+    return (t1 >= t0) ? (t1 - t0) : 0ULL;
+}
+
+static bool retail_task_read_adapter(void *ctx, uint64_t addr, void *buf, size_t len) {
+    if (!ctx) return false;
+    return cnwow_vm_read(*(const mach_port_t *)ctx, addr, buf, len);
+}
+
+static cnwow_vm_boundary_t retail_task_boundary_adapter(void *ctx, uint64_t next_page_addr) {
+    if (!ctx) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    return cnwow_vm_query_page_boundary(*(const mach_port_t *)ctx, next_page_addr);
+}
+
+static inline bool is_empty_bucket8(const uint8_t *p) {
     return memcmp(p, EMPTY8, 8) == 0;
 }
 
-/* Verify buf[i..i+8) is the sole populated (6, 0..11) entry in a 64-byte 8-slot open-addressed
- * common_data hash table (the other 7 slots are EMPTY8 = FE FF FF FF 00 00 00 00). */
-static bool is_exact_b1_table_at(const uint8_t *buf, size_t size, size_t i) {
-    bool next_empty = (i + 16u <= size && is_empty_bucket8(buf + i + 8u));
-    bool prev_empty = (i >= 8u && is_empty_bucket8(buf + i - 8u));
-    if (!next_empty && !prev_empty) return false;
-    for (int slot = 0; slot < 8; slot++) {
-        size_t lead = (size_t)slot * 8u;
-        if (i < lead) continue;
-        size_t base = i - lead;
-        if (base + 64u > size) continue;
-        bool ok = true;
-        for (int s = 0; s < 8; s++) {
-            if (s == slot) continue;
-            if (!is_empty_bucket8(buf + base + (size_t)s * 8u)) {
-                ok = false;
-                break;
-            }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
-/* Search [lo..hi) for a sibling 64-byte hash-table cluster containing pair_a, pair_b, and EMPTY8. */
-static bool has_hash_pair_cluster(
-    const uint8_t *buf,
-    size_t lo,
-    size_t hi,
-    const uint8_t pair_a[8],
-    const uint8_t pair_b[8]
-) {
-    if (hi < lo + 8u) return false;
-    for (size_t p = lo; p + 8u <= hi; p++) {
-        if (buf[p] != pair_a[0] || memcmp(buf + p, pair_a, 8) != 0) continue;
-        size_t wlo = (p > lo + 56u) ? (p - 56u) : lo;
-        size_t whi = (p + 64u < hi) ? (p + 64u) : hi;
-        if (contains_bytes(buf + wlo, whi - wlo, pair_b, 8) &&
-            contains_bytes(buf + wlo, whi - wlo, EMPTY8, 8)) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static void record_raw_addr(uint64_t *addrs, int *count, uint64_t addr) {
-    if (!addrs || !count || addr == 0) return;
-    for (int i = 0; i < *count; i++) {
-        if (addrs[i] == addr) return;
-    }
-    if (*count < CNWOW_RETAIL_MAX_RAW_ADDRS) {
-        addrs[(*count)++] = addr;
-    }
-}
-
-static void record_parsed_hit(
-    retail_parsed_hit_t *hits,
-    int *count,
-    uint64_t addr,
-    bool patched,
-    bool write_failed
-) {
-    if (!hits || !count || addr == 0) return;
-    for (int i = 0; i < *count; i++) {
-        if (hits[i].addr == addr) {
-            if (patched) hits[i].patched = true;
-            if (write_failed && !hits[i].patched) hits[i].write_failed = true;
-            if (hits[i].patched) hits[i].write_failed = false;
-            return;
-        }
-    }
-    if (*count < RETAIL_MAX_PARSED_HITS) {
-        hits[*count].addr = addr;
-        hits[*count].patched = patched;
-        hits[*count].write_failed = patched ? false : write_failed;
-        (*count)++;
-    }
-}
-
-static void apply_parsed_match(
-    mach_port_t task,
-    uint64_t val_addr,
-    uint32_t cur,
-    uint32_t want,
-    retail_parsed_hit_t *hits,
-    int *hit_count
-) {
-    if (hits && hit_count) {
-        for (int i = 0; i < *hit_count; i++) {
-            if (hits[i].addr == val_addr && (hits[i].patched || cur == want)) {
-                return;
-            }
-        }
-    }
-    bool patched = false;
-    bool wf = false;
-    if (cur != want) {
-        if (mach_vm_write(task, (mach_vm_address_t)val_addr, (vm_offset_t)(uintptr_t)&want, 4) == KERN_SUCCESS) {
-            patched = true;
-        } else {
-            wf = true;
-        }
-    }
-    record_parsed_hit(hits, hit_count, val_addr, patched, wf);
-}
-
-static bool is_valid_map_cap(uint64_t cap) {
-    return (cap >= 4ULL && cap <= 64ULL && (cap & (cap - 1ULL)) == 0ULL);
+static inline bool is_valid_map_cap(uint64_t cap) {
+    return (cap == 8ULL || cap == 16ULL || cap == 32ULL || cap == 64ULL);
 }
 
 static size_t map_count_empty(const uint8_t *buckets, size_t cap) {
-    size_t n = 0;
-    for (size_t s = 0; s < cap; s++) {
-        if (is_empty_bucket8(buckets + s * 8u)) n++;
+    size_t empty = 0;
+    for (size_t i = 0; i < cap; i++) {
+        if (is_empty_bucket8(buckets + i * 8u)) empty++;
     }
-    return n;
+    return empty;
 }
 
 static bool map_has_slot_pair(const uint8_t *buckets, size_t cap, const uint8_t pair[8]) {
-    for (size_t s = 0; s < cap; s++) {
-        if (memcmp(buckets + s * 8u, pair, 8) == 0) return true;
+    for (size_t i = 0; i < cap; i++) {
+        if (memcmp(buckets + i * 8u, pair, 8) == 0) return true;
     }
     return false;
 }
 
-/*
- * Heap-distance-independent Locale.db2 CommonData descriptor array matcher (12.1.7+):
- * WoW stores 3 contiguous 40-byte (0x28) open-addressed map descriptors for Locale.db2:
- *   Map 0: ClientDisplayExpansion (load_factor=0.75f, cap, ptr->B1, count=1)
- *   Map 1: Locale sibling col B   (load_factor=0.75f, cap, ptr->B2 [(16,1),(9,1)], count>=2)
- *   Map 2: Locale Cfg col C       (load_factor=0.75f, cap, ptr->B3 [(8,4),(6,5)],  count>=2)
- * Even when WoW's slab freelist places B1, B2, and B3 megabytes apart, their 3 descriptors
- * remain adjacent at fixed stride 0x28. We verify all 3 target bucket tables before writing B1.
- */
-static inline void check_retail_desc_at(
-    mach_port_t task,
+static bool verify_retail_desc_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
     const uint8_t *buf,
     size_t size,
-    int target,
+    uint64_t buf_va,
     size_t p,
-    retail_parsed_hit_t *parsed_hits,
-    int *parsed_hit_count
+    uint64_t *out_val_addr,
+    uint64_t *out_desc_addr,
+    uint32_t *out_cur_val,
+    cnwow_retail_bfs_result_t *stats
 ) {
-    if (task == MACH_PORT_NULL || p + 0x70u > size) return;
+    if (!read_fn || p + 0x70u > size) return false;
+
     uint32_t lf0 = 0, lf1 = 0, lf2 = 0;
     memcpy(&lf0, buf + p + 0x00u, 4);
-    if (lf0 != 0x3f400000u) return;
+    if (lf0 != 0x3f400000u) return false;
     memcpy(&lf1, buf + p + 0x28u, 4);
-    if (lf1 != 0x3f400000u) return;
+    if (lf1 != 0x3f400000u) return false;
     memcpy(&lf2, buf + p + 0x50u, 4);
-    if (lf2 != 0x3f400000u) return;
+    if (lf2 != 0x3f400000u) return false;
 
     uint64_t cap0 = 0, ptr0 = 0, cnt0 = 0;
     uint64_t cap1 = 0, ptr1 = 0, cnt1 = 0;
@@ -210,14 +104,22 @@ static inline void check_retail_desc_at(
     memcpy(&ptr2, buf + p + 0x60u, 8);
     memcpy(&cnt2, buf + p + 0x68u, 8);
 
-    if (!is_valid_map_cap(cap0) || !is_valid_map_cap(cap1) || !is_valid_map_cap(cap2)) return;
-    if (cnt0 < 1ULL || cnt0 > cap0 || cnt1 < 2ULL || cnt1 > cap1 || cnt2 < 2ULL || cnt2 > cap2) return;
-    if (!cnwow_int_is_valid_user_ptr(ptr0) || !cnwow_int_is_valid_user_ptr(ptr1) || !cnwow_int_is_valid_user_ptr(ptr2)) return;
-    if (ptr0 == ptr1 || ptr0 == ptr2 || ptr1 == ptr2) return;
+    if (!is_valid_map_cap(cap0) || !is_valid_map_cap(cap1) || !is_valid_map_cap(cap2)) return false;
+    if (cnt0 < 1ULL || cnt0 > cap0 || cnt1 < 2ULL || cnt1 > cap1 || cnt2 < 2ULL || cnt2 > cap2) return false;
+    if (!cnwow_int_is_valid_user_ptr(ptr0) || !cnwow_int_is_valid_user_ptr(ptr1) || !cnwow_int_is_valid_user_ptr(ptr2)) return false;
+    if (ptr0 == ptr1 || ptr0 == ptr2 || ptr1 == ptr2) return false;
 
     uint8_t b0[64 * 8], b1[64 * 8], b2[64 * 8];
-    if (!cnwow_vm_read(task, ptr0, b0, (size_t)cap0 * 8u)) return;
-    if (map_count_empty(b0, (size_t)cap0) != (size_t)(cap0 - cnt0)) return;
+    if (stats) stats->vm_read_calls++;
+    if (!read_fn(read_ctx, ptr0, b0, (size_t)cap0 * 8u)) {
+        if (stats) {
+            stats->vm_read_failures++;
+            stats->dependent_read_failures++;
+        }
+        return false;
+    }
+    if (stats) stats->bytes_read += cap0 * 8ULL;
+    if (map_count_empty(b0, (size_t)cap0) != (size_t)(cap0 - cnt0)) return false;
 
     int hit_slot = -1;
     uint32_t cur = 0;
@@ -227,532 +129,377 @@ static inline void check_retail_desc_at(
         memcpy(&k, b0 + s * 8u, 4);
         memcpy(&v, b0 + s * 8u + 4u, 4);
         if (k == 6u && v <= RETAIL_MAX_EXPANSION) {
-            if (hit_slot >= 0) return; /* ambiguous duplicate key 6 */
+            if (hit_slot >= 0) return false; /* ambiguous duplicate key 6 */
             hit_slot = (int)s;
             cur = v;
         }
     }
-    if (hit_slot < 0) return;
+    if (hit_slot < 0) return false;
 
-    if (!cnwow_vm_read(task, ptr1, b1, (size_t)cap1 * 8u)) return;
-    if (map_count_empty(b1, (size_t)cap1) != (size_t)(cap1 - cnt1)) return;
+    if (stats) stats->vm_read_calls++;
+    if (!read_fn(read_ctx, ptr1, b1, (size_t)cap1 * 8u)) {
+        if (stats) {
+            stats->vm_read_failures++;
+            stats->dependent_read_failures++;
+        }
+        return false;
+    }
+    if (stats) stats->bytes_read += cap1 * 8ULL;
+    if (map_count_empty(b1, (size_t)cap1) != (size_t)(cap1 - cnt1)) return false;
     if (!map_has_slot_pair(b1, (size_t)cap1, PAIR_161) ||
-        !map_has_slot_pair(b1, (size_t)cap1, PAIR_91)) return;
+        !map_has_slot_pair(b1, (size_t)cap1, PAIR_91)) return false;
 
-    if (!cnwow_vm_read(task, ptr2, b2, (size_t)cap2 * 8u)) return;
-    if (map_count_empty(b2, (size_t)cap2) != (size_t)(cap2 - cnt2)) return;
+    if (stats) stats->vm_read_calls++;
+    if (!read_fn(read_ctx, ptr2, b2, (size_t)cap2 * 8u)) {
+        if (stats) {
+            stats->vm_read_failures++;
+            stats->dependent_read_failures++;
+        }
+        return false;
+    }
+    if (stats) stats->bytes_read += cap2 * 8ULL;
+    if (map_count_empty(b2, (size_t)cap2) != (size_t)(cap2 - cnt2)) return false;
     if (!map_has_slot_pair(b2, (size_t)cap2, PAIR_84) ||
-        !map_has_slot_pair(b2, (size_t)cap2, PAIR_65)) return;
+        !map_has_slot_pair(b2, (size_t)cap2, PAIR_65)) return false;
 
-    apply_parsed_match(task, ptr0 + (uint64_t)hit_slot * 8ULL + 4ULL, cur, (uint32_t)target,
-                       parsed_hits, parsed_hit_count);
-}
-
-static inline void check_retail_at(
-    mach_port_t task,
-    const uint8_t *buf,
-    size_t size,
-    uint64_t base_addr,
-    int target,
-    size_t i,
-    int *raw_matched,
-    uint64_t *raw_addrs,
-    int *raw_addr_count,
-    retail_parsed_hit_t *parsed_hits,
-    int *parsed_hit_count
-) {
-    if (target < 0 || (uint32_t)target > RETAIL_MAX_EXPANSION) return;
-    if (buf[i] != 0x06 || i + 8u > size ||
-        buf[i+1] != 0 || buf[i+2] != 0 || buf[i+3] != 0) {
-        return;
-    }
-
-    uint32_t cur = 0;
-    memcpy(&cur, buf + i + 4, 4);
-    /* ClientDisplayExpansion is an enum in 0..11; reject random pointers/metadata */
-    if (cur > RETAIL_MAX_EXPANSION) return;
-
-    uint32_t want = (uint32_t)target;
-
-    /* 12.1.7+: raw common_data copy — READ-ONLY beacon!
-     * Never mutate the raw CASC/DB2 decompression buffer before WoW finishes validating/parsing it;
-     * only record its address to trigger the focused +/-16MB near-t2 burst scan for parsed B1 tables. */
-    if (i + 24u <= size && memcmp(buf + i + 8, RAW_CDE + 8, 16) == 0) {
-        (*raw_matched)++;
-        record_raw_addr(raw_addrs, raw_addr_count, base_addr + i + 4);
-    }
-
-    /* 12.1.7+: parsed runtime map entry for record 6 (directly read by UI)
-     *  - Tier 1: strict +/-0x100 neighbor check (PAIR_65 + PAIR_84)
-     *  - Tier 2: exact 64-byte 8-slot B1 hash table + +/-16KB sibling cluster (B2 or B3),
-     *            catching fragmented 0x50-byte freelist allocations where B3 drifts >256B away. */
-    bool parsed_ok = false;
-    if (i + 12u <= size && memcmp(buf + i + 8, SENTINEL, 4) == 0) {
-        size_t lo = i > 0x100u ? i - 0x100u : 0;
-        size_t hi = i + 0x100u;
-        if (hi > size) hi = size;
-        /* Exclude [i..i+8) so B3's own PAIR_65=(6,5) can never self-match if its next slot is empty */
-        bool has_other_65 = contains_bytes(buf + lo, i - lo, PAIR_65, 8) ||
-                            (i + 8u < hi && contains_bytes(buf + i + 8u, hi - (i + 8u), PAIR_65, 8));
-        if (has_other_65 && contains_bytes(buf + lo, hi - lo, PAIR_84, 8)) {
-            parsed_ok = true;
-        }
-    }
-    if (!parsed_ok && is_exact_b1_table_at(buf, size, i)) {
-        size_t lo = i > RETAIL_WIDE_RADIUS ? i - RETAIL_WIDE_RADIUS : 0;
-        size_t hi = i + RETAIL_WIDE_RADIUS;
-        if (hi > size) hi = size;
-        if (has_hash_pair_cluster(buf, lo, hi, PAIR_161, PAIR_91) ||
-            has_hash_pair_cluster(buf, lo, hi, PAIR_84, PAIR_65)) {
-            parsed_ok = true;
-        }
-    }
-    if (parsed_ok) {
-        apply_parsed_match(task, base_addr + i + 4, cur, want, parsed_hits, parsed_hit_count);
-    }
-}
-
-static int scan_retail_chunk(
-    mach_port_t task,
-    const uint8_t *buf,
-    size_t size,
-    uint64_t base_addr,
-    int target,
-    size_t scan_start,
-    size_t scan_end,
-    int *out_raw_matched,
-    int *out_parsed_matched,
-    int *out_write_failed,
-    int *out_parsed_write_failed,
-    uint64_t *out_raw_addrs,
-    int *out_raw_addr_count,
-    retail_parsed_hit_t *out_parsed_hits,
-    int *out_parsed_hit_count
-) {
-    int raw_matched = 0;
-    retail_parsed_hit_t local_hits[RETAIL_MAX_PARSED_HITS];
-    int local_hit_count = 0;
-    retail_parsed_hit_t *hits = out_parsed_hits ? out_parsed_hits : local_hits;
-    int *hit_count = out_parsed_hits ? out_parsed_hit_count : &local_hit_count;
-
-    if (target < 0 || (uint32_t)target > RETAIL_MAX_EXPANSION) return 0;
-    if (scan_end > size) scan_end = size;
-    size_t i = scan_start;
-
-#if defined(__aarch64__)
-    /* ARM64 NEON 16-byte SIMD fast filter: skips 99.95% of heap in 4 compares per 16 bytes.
-     * Matches either (0x06, 0x00) for record ID 6 or (0x40, 0x3f) for float 0.75f load_factor. */
-    const uint8x16_t v06 = vdupq_n_u8(0x06);
-    const uint8x16_t v00 = vdupq_n_u8(0x00);
-    const uint8x16_t v40 = vdupq_n_u8(0x40);
-    const uint8x16_t v3f = vdupq_n_u8(0x3f);
-    while (i + 16u <= scan_end && i + 17u <= size) {
-        uint8x16_t a = vld1q_u8(buf + i);
-        uint8x16_t b = vld1q_u8(buf + i + 1);
-        uint8x16_t m1 = vandq_u8(vceqq_u8(a, v06), vceqq_u8(b, v00));
-        uint8x16_t m2 = vandq_u8(vceqq_u8(a, v40), vceqq_u8(b, v3f));
-        if (vmaxvq_u8(vorrq_u8(m1, m2)) != 0) {
-            if (vmaxvq_u8(m1) != 0) {
-                for (size_t k = i; k < i + 16u; k++) {
-                    check_retail_at(task, buf, size, base_addr, target, k,
-                                    &raw_matched,
-                                    out_raw_addrs, out_raw_addr_count, hits, hit_count);
-                }
-            }
-            if (vmaxvq_u8(m2) != 0) {
-                for (size_t k = i; k < i + 16u; k++) {
-                    if (k >= scan_start + 2u && buf[k] == 0x40 && buf[k + 1] == 0x3f) {
-                        check_retail_desc_at(task, buf, size, target, k - 2u, hits, hit_count);
-                    }
-                }
-            }
-        }
-        i += 16u;
-    }
-#endif
-
-    for (size_t j = i; j < scan_end && j + 8u <= size; j++) {
-        check_retail_at(task, buf, size, base_addr, target, j,
-                        &raw_matched,
-                        out_raw_addrs, out_raw_addr_count, hits, hit_count);
-    }
-    size_t desc_start = (i > scan_start + 2u) ? i : (scan_start + 2u);
-    size_t desc_end = scan_end + 2u;
-    if (desc_end + 1u > size) desc_end = (size > 0) ? (size - 1u) : 0;
-    for (size_t j = desc_start; j < desc_end; j++) {
-        if (buf[j] == 0x40 && buf[j + 1] == 0x3f) {
-            check_retail_desc_at(task, buf, size, target, j - 2u, hits, hit_count);
-        }
-    }
-
-    if (out_raw_matched) *out_raw_matched += raw_matched;
-
-    if (!out_parsed_hits) {
-        int parsed_patched = 0, parsed_wf = 0;
-        for (int k = 0; k < local_hit_count; k++) {
-            if (local_hits[k].patched) parsed_patched++;
-            if (local_hits[k].write_failed) parsed_wf++;
-        }
-        if (out_parsed_matched) *out_parsed_matched += local_hit_count;
-        if (out_write_failed) *out_write_failed += parsed_wf;
-        if (out_parsed_write_failed) *out_parsed_write_failed += parsed_wf;
-        return parsed_patched;
-    }
-    return 0;
-}
-
-#define RETAIL_CHUNK_BYTES (4u * 1024u * 1024u)
-#define RETAIL_BACK_OVL    RETAIL_WIDE_RADIUS
-#define RETAIL_FWD_OVL     (RETAIL_WIDE_RADIUS + 0x100u)
-
-typedef struct {
-    uint64_t read_addr;
-    size_t want;
-    size_t scan_start;
-    size_t scan_end;
-} retail_slice_t;
-
-typedef struct {
-    mach_port_t task;
-    const retail_slice_t *slices;
-    int nslices;
-    int target;
-    _Atomic int next_idx;
-} retail_pool_t;
-
-typedef struct {
-    retail_pool_t *pool;
-    int raw_patched;
-    int raw_matched;
-    int raw_write_failed;
-    int raw_addr_count;
-    uint64_t raw_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS];
-    int parsed_hit_count;
-    retail_parsed_hit_t parsed_hits[RETAIL_MAX_PARSED_HITS];
-} retail_worker_ctx_t;
-
-static void *retail_pool_worker(void *arg) {
-    retail_worker_ctx_t *ctx = (retail_worker_ctx_t *)arg;
-    retail_pool_t *pool = ctx->pool;
-    ctx->raw_patched = 0;
-    ctx->raw_matched = 0;
-    ctx->raw_write_failed = 0;
-    ctx->raw_addr_count = 0;
-    ctx->parsed_hit_count = 0;
-
-    /* One mmap buffer per worker thread (returned immediately to macOS via munmap when scan finishes). */
-    size_t buf_cap = RETAIL_BACK_OVL + RETAIL_CHUNK_BYTES + RETAIL_FWD_OVL;
-    void *raw = mmap(NULL, buf_cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (raw == MAP_FAILED) return NULL;
-    uint8_t *buf = (uint8_t *)raw;
-
-    while (true) {
-        int idx = atomic_fetch_add_explicit(&pool->next_idx, 1, memory_order_relaxed);
-        if (idx >= pool->nslices) break;
-        const retail_slice_t *sl = &pool->slices[idx];
-        mach_vm_size_t got = 0;
-        if (mach_vm_read_overwrite(pool->task, (mach_vm_address_t)sl->read_addr,
-                                   (mach_vm_size_t)sl->want,
-                                   (mach_vm_address_t)(uintptr_t)buf, &got) == KERN_SUCCESS &&
-            got > sl->scan_start) {
-            ctx->raw_patched += scan_retail_chunk(
-                pool->task, buf, (size_t)got, sl->read_addr,
-                pool->target, sl->scan_start, sl->scan_end,
-                &ctx->raw_matched, NULL,
-                &ctx->raw_write_failed, NULL,
-                ctx->raw_addrs, &ctx->raw_addr_count,
-                ctx->parsed_hits, &ctx->parsed_hit_count
-            );
-        }
-    }
-
-    munmap(raw, buf_cap);
-    return NULL;
-}
-
-static bool append_retail_region_slices(
-    retail_slice_t **slices_io,
-    int *ns_io,
-    int *cap_io,
-    uint64_t reg_start,
-    uint64_t reg_end,
-    uint64_t scan_lo,
-    uint64_t scan_hi
-) {
-    if (scan_lo < reg_start) scan_lo = reg_start;
-    if (scan_hi > reg_end) scan_hi = reg_end;
-    if (scan_lo >= scan_hi) return true;
-
-    for (uint64_t cur = scan_lo; cur < scan_hi; ) {
-        if (*ns_io == *cap_io) {
-            int ncap = (*cap_io) * 2;
-            retail_slice_t *nsl = (retail_slice_t *)realloc(*slices_io, sizeof(retail_slice_t) * (size_t)ncap);
-            if (!nsl) return false;
-            *slices_io = nsl;
-            *cap_io = ncap;
-        }
-        size_t chunk_len = (scan_hi - cur < RETAIL_CHUNK_BYTES)
-                               ? (size_t)(scan_hi - cur)
-                               : RETAIL_CHUNK_BYTES;
-        uint64_t avail_back = cur - reg_start;
-        size_t back = (avail_back >= RETAIL_BACK_OVL) ? RETAIL_BACK_OVL : (size_t)avail_back;
-        uint64_t avail_fwd = reg_end - (cur + chunk_len);
-        size_t fwd = (avail_fwd >= RETAIL_FWD_OVL) ? RETAIL_FWD_OVL : (size_t)avail_fwd;
-
-        retail_slice_t *sl = &(*slices_io)[(*ns_io)++];
-        sl->read_addr  = cur - back;
-        sl->want       = back + chunk_len + fwd;
-        sl->scan_start = back;
-        sl->scan_end   = back + chunk_len;
-        cur += (uint64_t)chunk_len;
-    }
+    if (out_val_addr) *out_val_addr = ptr0 + (uint64_t)hit_slot * 8ULL + 4ULL;
+    if (out_desc_addr) *out_desc_addr = buf_va + (uint64_t)p;
+    if (out_cur_val) *out_cur_val = cur;
     return true;
 }
 
-static int run_retail_slices(
-    mach_port_t task,
-    const retail_slice_t *slices,
-    int ns,
-    int target_expansion,
-    cnwow_retail_scan_t *out_stats
-) {
-    if (ns <= 0) return 0;
-
-    retail_pool_t pool;
-    pool.task = task;
-    pool.slices = slices;
-    pool.nslices = ns;
-    pool.target = target_expansion;
-    atomic_init(&pool.next_idx, 0);
-
-    enum { NT = 4 };
-    int nworkers = (ns < NT) ? ns : NT;
-    pthread_t th[NT];
-    retail_worker_ctx_t wctx[NT];
-    bool spawned[NT] = {0};
-
-    if (nworkers == 1) {
-        wctx[0].pool = &pool;
-        retail_pool_worker(&wctx[0]);
-    } else {
-        for (int t = 0; t < nworkers; t++) {
-            wctx[t].pool = &pool;
-            if (pthread_create(&th[t], NULL, retail_pool_worker, &wctx[t]) == 0) {
-                spawned[t] = true;
-            } else {
-                retail_pool_worker(&wctx[t]);
+static void record_bfs_hit(cnwow_retail_bfs_result_t *out, const cnwow_retail_bfs_hit_t *h) {
+    if (!out || !h || h->val_addr == 0) return;
+    for (int i = 0; i < out->count; i++) {
+        if (out->items[i].val_addr == h->val_addr) {
+            if ((h->desc_addr != 0 && out->items[i].desc_addr != 0 && out->items[i].desc_addr != h->desc_addr) ||
+                out->items[i].cur_val != h->cur_val) {
+                out->same_addr_conflict = true;
             }
+            return;
         }
     }
-
-    int total_raw_patched = 0, total_raw = 0, total_raw_wfail = 0;
-    int merged_raw_addrs_n = 0;
-    uint64_t merged_raw_addrs[CNWOW_RETAIL_MAX_RAW_ADDRS] = {0};
-    int merged_parsed_n = 0;
-    retail_parsed_hit_t merged_parsed[RETAIL_MAX_PARSED_HITS];
-
-    for (int t = 0; t < nworkers; t++) {
-        if (spawned[t]) pthread_join(th[t], NULL);
-        total_raw_patched += wctx[t].raw_patched;
-        total_raw += wctx[t].raw_matched;
-        total_raw_wfail += wctx[t].raw_write_failed;
-        for (int k = 0; k < wctx[t].raw_addr_count; k++) {
-            record_raw_addr(merged_raw_addrs, &merged_raw_addrs_n, wctx[t].raw_addrs[k]);
-        }
-        for (int k = 0; k < wctx[t].parsed_hit_count; k++) {
-            record_parsed_hit(merged_parsed, &merged_parsed_n,
-                              wctx[t].parsed_hits[k].addr,
-                              wctx[t].parsed_hits[k].patched,
-                              wctx[t].parsed_hits[k].write_failed);
-        }
+    if (out->count >= CNWOW_RETAIL_BFS_MAX_HITS) {
+        out->capacity_overflow = true;
+        return;
     }
-
-    int total_parsed_patched = 0, total_pwfail = 0;
-    for (int k = 0; k < merged_parsed_n; k++) {
-        if (merged_parsed[k].patched) total_parsed_patched++;
-        if (merged_parsed[k].write_failed) total_pwfail++;
-    }
-    int total = total_raw_patched + total_parsed_patched;
-    int total_wfail = total_raw_wfail + total_pwfail;
-
-    if (out_stats) {
-        out_stats->patched = total;
-        out_stats->raw_patched = total_raw_patched;
-        out_stats->parsed_patched = total_parsed_patched;
-        out_stats->raw_matched = total_raw;
-        out_stats->parsed_matched = merged_parsed_n;
-        out_stats->write_failed = total_wfail;
-        out_stats->parsed_write_failed = total_pwfail;
-        out_stats->raw_addr_count = merged_raw_addrs_n;
-        for (int k = 0; k < merged_raw_addrs_n; k++) {
-            out_stats->raw_addrs[k] = merged_raw_addrs[k];
-        }
-    }
-    return total;
-}
-
-int cnwow_patch_retail_locale_ex(
-    pid_t pid,
-    uint64_t expected_start_us,
-    int target_expansion,
-    cnwow_retail_scan_t *out_stats
-) {
-    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-    if (target_expansion < 0 || (uint32_t)target_expansion > RETAIL_MAX_EXPANSION) return 0;
-    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) return 0;
-    mach_port_t task = MACH_PORT_NULL;
-    if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return 0;
-    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
-        mach_port_deallocate(mach_task_self(), task);
-        return 0;
-    }
-
-    int cap = 512, ns = 0;
-    retail_slice_t *slices = (retail_slice_t *)malloc(sizeof(retail_slice_t) * (size_t)cap);
-    if (!slices) {
-        mach_port_deallocate(mach_task_self(), task);
-        return 0;
-    }
-
-    mach_vm_address_t addr = 0;
-    mach_vm_size_t size = 0;
-    while (true) {
-        vm_region_basic_info_data_64_t info;
-        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-        mach_port_t obj = MACH_PORT_NULL;
-        kern_return_t kr = mach_vm_region(task, &addr, &size, VM_REGION_BASIC_INFO_64,
-                                          (vm_region_info_t)&info, &cnt, &obj);
-        if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-        if (kr != KERN_SUCCESS) break;
-
-        bool rw = ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
-        bool exec = ((info.protection & VM_PROT_EXECUTE) != 0);
-        if (rw && !exec && !info.shared && size > 0 && size <= 0x80000000ULL) {
-            uint64_t reg_start = (uint64_t)addr;
-            uint64_t reg_end = (UINT64_MAX - reg_start < (uint64_t)size) ? UINT64_MAX : (reg_start + (uint64_t)size);
-            if (!append_retail_region_slices(&slices, &ns, &cap, reg_start, reg_end, reg_start, reg_end)) {
-                break;
-            }
-        }
-        if (addr + size <= addr) break;
-        addr += size;
-    }
-
-    int total = run_retail_slices(task, slices, ns, target_expansion, out_stats);
-    free(slices);
-    mach_port_deallocate(mach_task_self(), task);
-    return total;
-}
-
-int cnwow_patch_retail_locale(pid_t pid, int target_expansion, cnwow_retail_scan_t *out_stats) {
-    return cnwow_patch_retail_locale_ex(pid, 0, target_expansion, out_stats);
+    out->items[out->count++] = *h;
 }
 
 typedef struct {
-    uint64_t lo;
-    uint64_t hi;
-} retail_window_t;
+    uint64_t addr;
+    int depth;
+    uint64_t hops[4];
+    uint32_t hop_offs[4];
+} retail_bfs_node_t;
 
-int cnwow_patch_retail_locale_near_ex(
+void cnwow_retail_bfs_walk_with_boundary(
+    cnwow_vm_read_fn_t read_fn,
+    cnwow_vm_boundary_fn_t boundary_fn,
+    void *read_ctx,
+    uint64_t root_addr,
+    int max_depth,
+    int max_nodes,
+    size_t node_read_bytes,
+    cnwow_retail_bfs_result_t *out
+) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    uint64_t t0 = retail_monotonic_us();
+
+    if (!read_fn || !cnwow_int_is_valid_user_ptr(root_addr) || max_depth < 0 || max_nodes <= 0) {
+        out->capture_gap = true;
+        uint64_t t1 = retail_monotonic_us();
+        out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        return;
+    }
+    if (max_nodes > 4096) max_nodes = 4096;
+    if (node_read_bytes < 0x100u) node_read_bytes = 0x100u;
+    if (node_read_bytes > 4096u) node_read_bytes = 4096u;
+
+    retail_bfs_node_t *q = (retail_bfs_node_t *)calloc((size_t)(max_nodes + 16), sizeof(*q));
+    uint64_t *visited = (uint64_t *)calloc((size_t)(max_nodes + 16), sizeof(*visited));
+    uint8_t *buf = (uint8_t *)malloc(node_read_bytes);
+    if (!q || !visited || !buf) {
+        free(q);
+        free(visited);
+        free(buf);
+        out->capture_gap = true;
+        uint64_t t1 = retail_monotonic_us();
+        out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        return;
+    }
+
+    int qhead = 0, qtail = 0, nvis = 0;
+    visited[nvis++] = root_addr;
+    q[qtail].addr = root_addr;
+    q[qtail].depth = 0;
+    q[qtail].hops[0] = root_addr;
+    qtail++;
+
+    while (qhead < qtail) {
+        retail_bfs_node_t cur = q[qhead++];
+        size_t rlen = node_read_bytes;
+        bool read_ok = false;
+        bool verified_page_end_clamp = false;
+        out->vm_read_calls++;
+        if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+            read_ok = true;
+        } else {
+            out->vm_read_failures++;
+            /* First clamp to exact remaining bytes in the current vm_page_size page so heap objects
+             * allocated 8..1023B before an unmapped guard page are read completely up to the exact
+             * VM page boundary without over-truncating 264..511B objects to 256B (0x100). */
+            uint64_t page_sz = (uint64_t)vm_page_size;
+            if (page_sz == 0) page_sz = 16384ULL;
+            uint64_t page_rem = page_sz - (cur.addr & (page_sz - 1ULL));
+            if (page_rem >= 8ULL && page_rem < (uint64_t)node_read_bytes) {
+                rlen = (size_t)page_rem;
+                out->vm_read_calls++;
+                if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+                    read_ok = true;
+                    /* R57: Independently query the kernel VM map for cur.addr + page_rem rather
+                     * than re-probing with boolean read_fn (whose `false` conflates transient read
+                     * failures on a mapped page with a genuine unmapped/PROT_NONE page boundary).
+                     * Without an independent UNMAPPED proof (including boundary_fn == NULL), fail
+                     * closed so child_short_reads++ blocks premature completeness confirmation. */
+                    if (cur.depth > 0 && boundary_fn != NULL && UINT64_MAX - cur.addr >= page_rem) {
+                        if (boundary_fn(read_ctx, cur.addr + page_rem) == CNWOW_VM_BOUNDARY_UNMAPPED) {
+                            verified_page_end_clamp = true;
+                        }
+                    }
+                } else {
+                    out->vm_read_failures++;
+                }
+            }
+            if (!read_ok) {
+                rlen = node_read_bytes / 2u;
+                while (rlen >= 0x70u) {
+                    out->vm_read_calls++;
+                    if (read_fn(read_ctx, cur.addr, buf, rlen)) {
+                        read_ok = true;
+                        break;
+                    }
+                    out->vm_read_failures++;
+                    rlen /= 2u;
+                }
+            }
+        }
+        if (!read_ok) {
+            if (cur.depth == 0) out->capture_gap = true;
+            else out->child_read_failures++;
+            continue;
+        }
+        if (rlen < node_read_bytes) {
+            if (cur.depth == 0) {
+                out->root_short_read = true;
+            } else if (verified_page_end_clamp) {
+                out->child_page_end_clamps++;
+            } else {
+                out->child_short_reads++;
+            }
+        }
+        out->nodes_visited++;
+        out->bytes_read += (uint64_t)rlen;
+
+        for (size_t off = 0; off + 0x70u <= rlen; off += 4u) {
+            uint64_t vaddr = 0, daddr = 0;
+            uint32_t cval = 0;
+            if (verify_retail_desc_with_reader(read_fn, read_ctx, buf, rlen, cur.addr, off,
+                                               &vaddr, &daddr, &cval, out)) {
+                cnwow_retail_bfs_hit_t hit;
+                memset(&hit, 0, sizeof(hit));
+                hit.val_addr = vaddr;
+                hit.desc_addr = daddr;
+                hit.cur_val = cval;
+                hit.depth = cur.depth;
+                memcpy(hit.hops, cur.hops, sizeof(hit.hops));
+                memcpy(hit.hop_offs, cur.hop_offs, sizeof(hit.hop_offs));
+                hit.hop_offs[cur.depth < 4 ? cur.depth : 3] = (uint32_t)off;
+                record_bfs_hit(out, &hit);
+            }
+        }
+
+        if (cur.depth >= max_depth) continue;
+        for (size_t off = 0; off + 8u <= rlen; off += 8u) {
+            uint64_t ptr = 0;
+            memcpy(&ptr, buf + off, 8u);
+            if (!cnwow_int_is_valid_user_ptr(ptr)) continue;
+            bool dup = false;
+            for (int v = 0; v < nvis; v++) {
+                if (visited[v] == ptr) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (nvis >= max_nodes) {
+                out->node_budget_truncated = true;
+                continue;
+            }
+            visited[nvis++] = ptr;
+            retail_bfs_node_t nxt = cur;
+            nxt.addr = ptr;
+            nxt.depth = cur.depth + 1;
+            if (nxt.depth < 4) {
+                nxt.hops[nxt.depth] = ptr;
+                nxt.hop_offs[cur.depth] = (uint32_t)off;
+            }
+            q[qtail++] = nxt;
+        }
+    }
+
+    free(q);
+    free(visited);
+    free(buf);
+    uint64_t t1 = retail_monotonic_us();
+    out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+}
+
+void cnwow_retail_bfs_walk_with_reader(
+    cnwow_vm_read_fn_t read_fn,
+    void *read_ctx,
+    uint64_t root_addr,
+    int max_depth,
+    int max_nodes,
+    size_t node_read_bytes,
+    cnwow_retail_bfs_result_t *out
+) {
+    /* R57 fail-closed: boolean-only reader cannot prove unmapped VM page boundaries. */
+    cnwow_retail_bfs_walk_with_boundary(
+        read_fn, NULL, read_ctx, root_addr, max_depth, max_nodes, node_read_bytes, out);
+}
+
+bool cnwow_retail_bfs_scan_task(
+    mach_port_t task,
+    uint64_t base,
+    uint64_t locale_db_rva,
+    int max_depth,
+    int max_nodes,
+    cnwow_retail_bfs_result_t *out
+) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (task == MACH_PORT_NULL || base == 0 || locale_db_rva == 0 || UINT64_MAX - base < locale_db_rva) {
+        out->capture_gap = true;
+        return false;
+    }
+    cnwow_retail_bfs_walk_with_boundary(
+        retail_task_read_adapter, retail_task_boundary_adapter, &task, base + locale_db_rva,
+        max_depth, max_nodes, 1024u, out);
+    return !out->capture_gap;
+}
+
+int cnwow_patch_retail_locale_direct_ex(
     pid_t pid,
     uint64_t expected_start_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t locale_db_rva,
     int target_expansion,
-    const uint64_t *centers,
-    int center_count,
-    uint64_t radius,
-    cnwow_retail_scan_t *out_stats
+    cnwow_retail_direct_t *out
 ) {
-    if (out_stats) memset(out_stats, 0, sizeof(*out_stats));
-    if (target_expansion < 0 || (uint32_t)target_expansion > RETAIL_MAX_EXPANSION) return 0;
-    if (!centers || center_count <= 0 || radius == 0) return 0;
-    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) return 0;
+    cnwow_retail_direct_t local;
+    if (!out) out = &local;
+    memset(out, 0, sizeof(*out));
+    uint64_t t0 = retail_monotonic_us();
 
-    retail_window_t wins[CNWOW_RETAIL_MAX_RAW_ADDRS];
-    int nw = 0;
-    int limit = (center_count > CNWOW_RETAIL_MAX_RAW_ADDRS) ? CNWOW_RETAIL_MAX_RAW_ADDRS : center_count;
-    for (int i = 0; i < limit; i++) {
-        uint64_t c = centers[i];
-        if (c == 0) continue;
-        wins[nw].lo = (c > radius) ? (c - radius) : 0ULL;
-        wins[nw].hi = (UINT64_MAX - c < radius) ? UINT64_MAX : (c + radius);
-        nw++;
+    if (target_expansion < 0 || (uint32_t)target_expansion > RETAIL_MAX_EXPANSION ||
+        !bin || !bin->valid || !bin->uuid_str[0] ||
+        locale_db_rva == 0 || (locale_db_rva & 7ULL) != 0 ||
+        locale_db_rva < bin->data_rva_start ||
+        bin->data_rva_end < bin->data_rva_start ||
+        bin->data_rva_end - bin->data_rva_start < 8ULL ||
+        locale_db_rva > bin->data_rva_end - 8ULL) {
+        out->capture_gap = true;
+        out->elapsed_us = retail_elapsed_us(t0);
+        return 0;
     }
-    if (nw == 0) return 0;
 
-    /* Sort by lo and merge overlapping windows so no address is ever scanned twice */
-    for (int i = 1; i < nw; i++) {
-        retail_window_t key = wins[i];
-        int j = i - 1;
-        while (j >= 0 && wins[j].lo > key.lo) {
-            wins[j + 1] = wins[j];
-            j--;
-        }
-        wins[j + 1] = key;
-    }
-    int mw = 0;
-    for (int i = 0; i < nw; i++) {
-        if (mw == 0 || wins[i].lo > wins[mw - 1].hi) {
-            wins[mw++] = wins[i];
-        } else if (wins[i].hi > wins[mw - 1].hi) {
-            wins[mw - 1].hi = wins[i].hi;
-        }
+    if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
+        out->capture_gap = true;
+        out->elapsed_us = retail_elapsed_us(t0);
+        return 0;
     }
 
     mach_port_t task = MACH_PORT_NULL;
-    if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) return 0;
+    if (cnwow_attach_task(pid, &task) != KERN_SUCCESS || task == MACH_PORT_NULL) {
+        out->capture_gap = true;
+        out->elapsed_us = retail_elapsed_us(t0);
+        return 0;
+    }
     if (expected_start_us != 0 && !cnwow_verify_proc_start_us(pid, expected_start_us)) {
         mach_port_deallocate(mach_task_self(), task);
+        out->capture_gap = true;
+        out->elapsed_us = retail_elapsed_us(t0);
         return 0;
     }
 
-    int cap = 64, ns = 0;
-    retail_slice_t *slices = (retail_slice_t *)malloc(sizeof(retail_slice_t) * (size_t)cap);
-    if (!slices) {
+    uint64_t base = 0;
+    char method[32] = {0};
+    if (!cnwow_get_main_base(task, &base, method, sizeof(method)) || base == 0 ||
+        UINT64_MAX - base < locale_db_rva) {
         mach_port_deallocate(mach_task_self(), task);
+        out->capture_gap = true;
+        out->elapsed_us = retail_elapsed_us(t0);
         return 0;
     }
 
-    bool alloc_ok = true;
-    for (int w = 0; w < mw && alloc_ok; w++) {
-        mach_vm_address_t addr = (mach_vm_address_t)wins[w].lo;
-        mach_vm_size_t size = 0;
-        while ((uint64_t)addr < wins[w].hi) {
-            vm_region_basic_info_data_64_t info;
-            mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
-            mach_port_t obj = MACH_PORT_NULL;
-            kern_return_t kr = mach_vm_region(task, &addr, &size, VM_REGION_BASIC_INFO_64,
-                                              (vm_region_info_t)&info, &cnt, &obj);
-            if (obj != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), obj);
-            if (kr != KERN_SUCCESS || (uint64_t)addr >= wins[w].hi) break;
+    /* Fail-closed running Mach-O UUID & segment verification before touching any memory */
+    cnwow_binary_info_t live_bin;
+    char id_err[192] = {0};
+    if (!cnwow_inspect_binary_from_task(task, base, bin->binary_path, false, &live_bin, id_err, sizeof(id_err)) ||
+        !cnwow_verify_running_binary_identity(bin, &live_bin, id_err, sizeof(id_err))) {
+        mach_port_deallocate(mach_task_self(), task);
+        out->capture_gap = true;
+        out->elapsed_us = retail_elapsed_us(t0);
+        return 0;
+    }
 
-            uint64_t reg_start = (uint64_t)addr;
-            uint64_t reg_end = (UINT64_MAX - reg_start < (uint64_t)size) ? UINT64_MAX : (reg_start + (uint64_t)size);
-            bool rw = ((info.protection & (VM_PROT_READ | VM_PROT_WRITE)) == (VM_PROT_READ | VM_PROT_WRITE));
-            bool exec = ((info.protection & VM_PROT_EXECUTE) != 0);
-            if (rw && !exec && !info.shared && size > 0 && size <= 0x80000000ULL) {
-                if (!append_retail_region_slices(&slices, &ns, &cap, reg_start, reg_end, wins[w].lo, wins[w].hi)) {
-                    alloc_ok = false;
-                    break;
+    cnwow_retail_bfs_result_t bfs;
+    cnwow_retail_bfs_walk_with_boundary(
+        retail_task_read_adapter, retail_task_boundary_adapter, &task, base + locale_db_rva,
+        CNWOW_RETAIL_BFS_DEPTH, CNWOW_RETAIL_BFS_BUDGET, 1024u, &bfs);
+
+    out->nodes_visited = bfs.nodes_visited;
+    out->bytes_read = bfs.bytes_read;
+    out->capture_gap = bfs.capture_gap;
+    out->truncated = (bfs.capacity_overflow || bfs.node_budget_truncated);
+    out->conflict = bfs.same_addr_conflict;
+    out->root_short_read = bfs.root_short_read;
+    out->dependent_read_failed = (bfs.dependent_read_failures > 0);
+    out->child_read_failures = bfs.child_read_failures;
+    out->child_short_reads = bfs.child_short_reads;
+    out->child_page_end_clamps = bfs.child_page_end_clamps;
+    out->matched = bfs.count;
+    out->hit_count = (bfs.count <= CNWOW_RETAIL_BFS_MAX_HITS) ? bfs.count : CNWOW_RETAIL_BFS_MAX_HITS;
+    for (int i = 0; i < out->hit_count; i++) {
+        out->hits[i].val_addr = bfs.items[i].val_addr;
+        out->hits[i].desc_addr = bfs.items[i].desc_addr;
+        out->hits[i].cur_val = bfs.items[i].cur_val;
+    }
+
+    /* Fail-closed on root capture gap or same-address content conflict: zero writes.
+     * Note: truncation blocks final confirmation in result_verifier (separate layer from write gating). */
+    if (!bfs.capture_gap && !bfs.same_addr_conflict) {
+        uint32_t want = (uint32_t)target_expansion;
+        for (int i = 0; i < bfs.count; i++) {
+            if (bfs.items[i].cur_val == want) {
+                out->already_target++;
+            } else {
+                kern_return_t wkr = mach_vm_write(
+                    task,
+                    (mach_vm_address_t)bfs.items[i].val_addr,
+                    (vm_offset_t)(uintptr_t)&want,
+                    sizeof(want)
+                );
+                if (wkr == KERN_SUCCESS) {
+                    out->patched++;
+                } else {
+                    out->write_failed++;
                 }
             }
-            if (reg_end <= (uint64_t)addr) break;
-            addr = (mach_vm_address_t)reg_end;
         }
     }
 
-    int total = run_retail_slices(task, slices, ns, target_expansion, out_stats);
-    free(slices);
     mach_port_deallocate(mach_task_self(), task);
-    return total;
-}
-
-int cnwow_patch_retail_locale_near(
-    pid_t pid,
-    int target_expansion,
-    const uint64_t *centers,
-    int center_count,
-    uint64_t radius,
-    cnwow_retail_scan_t *out_stats
-) {
-    return cnwow_patch_retail_locale_near_ex(pid, 0, target_expansion, centers, center_count, radius, out_stats);
+    uint64_t t1 = retail_monotonic_us();
+    out->elapsed_us = (t1 >= t0) ? (t1 - t0) : 0ULL;
+    return out->patched;
 }

@@ -1,4 +1,4 @@
-#include "../core/mach_patcher.h"
+#include "../core/core_internal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,47 +31,12 @@ static double now_ms(void) {
 #endif
 #endif
 
-static int scan_test_regions(
-    int target,
-    const uint64_t *centers,
-    int ncenters,
-    uint64_t radius,
-    cnwow_retail_scan_t *out_stats
-) {
-#if defined(CNWOW_HAS_ASAN)
-    /* Under ASan, getpid() maps terabytes of VM_MEMORY_SANITIZER shadow regions; bound self-scans
-     * to the synthetic mmap buffers so ASan+UBSan checks 100% of NEON/3-tier/dedup logic without
-     * faulting multi-TB sanitizer shadow memory on macOS 15 CI VMs. */
-    return cnwow_patch_retail_locale_near(getpid(), target, centers, ncenters, radius, out_stats);
-#else
-    (void)centers;
-    (void)ncenters;
-    (void)radius;
-    return cnwow_patch_retail_locale(getpid(), target, out_stats);
-#endif
-}
-
-static size_t get_rss_kb(void) {
-    struct mach_task_basic_info info;
-    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
-    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS) {
-        return (size_t)(info.resident_size / 1024);
-    }
-    return 0;
-}
-
 static void write_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void write_u64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
 static uint32_t read_u32(const uint8_t *p) { uint32_t v = 0; memcpy(&v, p, 4); return v; }
 
-static __attribute__((noinline)) void setup_raw_cde(uint8_t *p, uint32_t cur_val) {
-    write_u32(p + 0,  6u);
-    write_u32(p + 4,  cur_val);
-    write_u32(p + 8,  9u);
-    write_u32(p + 12, 1u);
-    write_u32(p + 16, 16u);
-    write_u32(p + 20, 1u);
-}
+/* Simulated __DATA g_LocaleDB singleton for live cnwow_patch_retail_locale_direct_ex test */
+static _Alignas(16) uint8_t g_fake_locale_db[1024] = {1};
 
 static __attribute__((noinline)) void fill_empty_buckets(uint8_t *p, int cap) {
     for (int s = 0; s < cap; s++) {
@@ -130,6 +95,7 @@ typedef struct {
     cnwow_binary_info_t bin;
     uint8_t *text_mem;
     uint8_t *data_mem;
+    uint8_t *dconst_mem;
     bool require_aligned_fallback;
     bool alignment_violated;
     uint32_t aligned_page_reads;
@@ -268,6 +234,14 @@ static bool mock_cal_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
         }
         return true;
     }
+    if (vm->dconst_mem && vm->bin.data_const_sect_size > 0) {
+        uint64_t dc_lo = vm->base + vm->bin.data_const_sect_rva;
+        uint64_t dc_hi = dc_lo + vm->bin.data_const_sect_size;
+        if (addr >= dc_lo && end <= dc_hi) {
+            memcpy(buf, vm->dconst_mem + (addr - dc_lo), len);
+            return true;
+        }
+    }
     return false;
 }
 
@@ -280,6 +254,76 @@ static __attribute__((noinline)) void setup_desc_array(
     write_u64(d + 0x30, 8); write_u64(d + 0x38, p1); write_u64(d + 0x40, 2); write_u64(d + 0x48, 0);
     write_u32(d + 0x50, 0x3f400000u); write_u32(d + 0x54, 0);
     write_u64(d + 0x58, 8); write_u64(d + 0x60, p2); write_u64(d + 0x68, 6);
+}
+
+typedef struct {
+    uint64_t base_va;
+    uint8_t *mem;
+    size_t size;
+} bfs_arena_t;
+
+static bool bfs_arena_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const bfs_arena_t *a = (const bfs_arena_t *)ctx;
+    if (!a || !a->mem || !buf || len == 0 || UINT64_MAX - addr < len) return false;
+    if (addr < a->base_va || addr - a->base_va > a->size || len > a->size - (addr - a->base_va)) return false;
+    memcpy(buf, a->mem + (addr - a->base_va), len);
+    return true;
+}
+
+static cnwow_vm_boundary_t bfs_arena_boundary(void *ctx, uint64_t next_page_addr) {
+    const bfs_arena_t *a = (const bfs_arena_t *)ctx;
+    if (!a || !a->mem) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    if (next_page_addr < a->base_va || next_page_addr >= a->base_va + a->size) {
+        return CNWOW_VM_BOUNDARY_UNMAPPED;
+    }
+    return CNWOW_VM_BOUNDARY_READABLE;
+}
+
+typedef struct {
+    bfs_arena_t arena;
+    uint64_t fail_cross_va;              /* fail reads whose [addr, addr+len) touches >= fail_cross_va */
+    bool inject_transient_fail;
+    bool override_boundary;
+    cnwow_vm_boundary_t forced_boundary;
+} r57_mock_vm_t;
+
+static bool r57_mock_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const r57_mock_vm_t *m = (const r57_mock_vm_t *)ctx;
+    if (!m) return false;
+    if (m->inject_transient_fail && m->fail_cross_va != 0ULL &&
+        UINT64_MAX - addr >= len && addr + len > m->fail_cross_va && addr < m->fail_cross_va + 0x10000ULL) {
+        return false;
+    }
+    return bfs_arena_read((void *)&m->arena, addr, buf, len);
+}
+
+static cnwow_vm_boundary_t r57_mock_boundary(void *ctx, uint64_t next_page_addr) {
+    const r57_mock_vm_t *m = (const r57_mock_vm_t *)ctx;
+    if (!m) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    if (m->override_boundary) return m->forced_boundary;
+    return bfs_arena_boundary((void *)&m->arena, next_page_addr);
+}
+
+typedef struct {
+    mach_port_t task;
+    uint64_t fail_cross_va;
+    bool inject_transient_fail;
+} r57_live_vm_t;
+
+static bool r57_live_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const r57_live_vm_t *m = (const r57_live_vm_t *)ctx;
+    if (!m) return false;
+    if (m->inject_transient_fail && m->fail_cross_va != 0ULL &&
+        UINT64_MAX - addr >= len && addr + len > m->fail_cross_va && addr < m->fail_cross_va + 0x4000ULL) {
+        return false;
+    }
+    return cnwow_vm_read(m->task, addr, buf, len);
+}
+
+static cnwow_vm_boundary_t r57_live_boundary(void *ctx, uint64_t next_page_addr) {
+    const r57_live_vm_t *m = (const r57_live_vm_t *)ctx;
+    if (!m) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    return cnwow_vm_query_page_boundary(m->task, next_page_addr);
 }
 
 /* Simulated WoW __DATA globals for Phase 1 + Phase 2 live mach_vm_remap pin & CVar guard tests */
@@ -296,6 +340,7 @@ typedef struct {
 static fake_cvar_t g_fake_cvar;
 static _Atomic uint64_t g_fake_cvar_slot = 0;
 static _Atomic uint8_t  g_fake_default_byte = 0;
+static _Alignas(16384) uint8_t g_cross_page_data[32768] = {1};
 
 typedef struct {
     bool called;
@@ -315,6 +360,46 @@ static void test_on_phase1(const cnwow_pin_report_t *rep, void *vctx) {
     ctx->saw_nonzero = rep->saw_nonzero_cnt;
 }
 
+static uint64_t test5j_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+typedef struct {
+    volatile sig_atomic_t *flag;
+    uint32_t delay_ms;
+    _Atomic uint64_t *cancel_ts_ns;
+    _Atomic uint64_t *wait_ready_ns; /* optional: wait until != 0 before sleeping delay_ms */
+    _Atomic uint8_t *wait_byte_zero; /* optional: wait until == 0 before sleeping delay_ms */
+} test5j_cancel_args_t;
+
+static void on_test5j_phase1_done(const cnwow_pin_report_t *rep, void *ctx) {
+    (void)rep;
+    _Atomic uint64_t *ready_ns = (_Atomic uint64_t *)ctx;
+    uint64_t now_ns = test5j_mono_ns();
+    atomic_store_explicit(ready_ns, now_ns ? now_ns : 1ULL, memory_order_release);
+}
+
+static void *cancel_flag_after_ms_thread(void *arg) {
+    test5j_cancel_args_t *ca = (test5j_cancel_args_t *)arg;
+    if (ca->wait_byte_zero) {
+        for (int i = 0; i < 4000 && atomic_load_explicit(ca->wait_byte_zero, memory_order_acquire) != 0; i++) {
+            usleep(1000);
+        }
+    }
+    if (ca->wait_ready_ns) {
+        for (int i = 0; i < 4000 && atomic_load_explicit(ca->wait_ready_ns, memory_order_acquire) == 0; i++) {
+            usleep(1000);
+        }
+    }
+    usleep(ca->delay_ms * 1000u);
+    uint64_t now_ns = test5j_mono_ns();
+    atomic_store_explicit(ca->cancel_ts_ns, now_ns, memory_order_release);
+    __atomic_store_n(ca->flag, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+
 static void *wow_sim_thread(void *arg) {
     (void)arg;
     /* Simulate startup write at t=80ms */
@@ -329,6 +414,29 @@ static void *wow_sim_thread(void *arg) {
     atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
     atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
     atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    return NULL;
+}
+
+typedef struct {
+    _Atomic uint64_t *wait_p1_ns;
+} test5k_sim_args_t;
+
+static void *test5k_direct_cvar_sim_thread(void *arg) {
+    test5k_sim_args_t *sa = (test5k_sim_args_t *)arg;
+    /* Startup init at t=40ms */
+    usleep(40000);
+    atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
+    atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar, memory_order_release);
+
+    /* Wait strictly until Phase 1 finishes and Phase 2 E-core guard is active */
+    for (int i = 0; i < 4000 && atomic_load_explicit(sa->wait_p1_ns, memory_order_acquire) == 0; i++) {
+        usleep(1000);
+    }
+    usleep(80000);
+    /* Mutate ONLY [CVar* + 0x14] = 1 WITHOUT flipping default_byte (keeps default_byte == 0) */
+    atomic_store_explicit(&g_fake_cvar.val, 1, memory_order_release);
     return NULL;
 }
 
@@ -376,6 +484,111 @@ static int mock_io_read(void *cookie, char *buf, int n) {
         return -1;
     }
     return 0;
+}
+
+/* ---- R48: Exact 1:1 VM-read counter mock for cnwow_cvar_verify_override_with_reader ---- */
+typedef struct {
+    uint64_t obj_va;
+    uint8_t  obj_bytes[0x400];
+    size_t   obj_mapped_len; /* < 0x400 triggers page-boundary short-read retry */
+    uint64_t str_va;
+    char     str_bytes[32];
+    bool     str_mapped;
+    uint64_t actual_reads;
+} r48_cvar_mock_t;
+
+static bool r48_mock_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    r48_cvar_mock_t *m = (r48_cvar_mock_t *)ctx;
+    m->actual_reads++;
+    if (addr >= m->obj_va && addr < m->obj_va + m->obj_mapped_len) {
+        size_t off = (size_t)(addr - m->obj_va);
+        if (off + len <= m->obj_mapped_len && off + len <= sizeof(m->obj_bytes)) {
+            memcpy(buf, m->obj_bytes + off, len);
+            return true;
+        }
+        return false;
+    }
+    if (m->str_mapped && addr >= m->str_va && addr < m->str_va + sizeof(m->str_bytes)) {
+        size_t off = (size_t)(addr - m->str_va);
+        if (off + len <= sizeof(m->str_bytes)) {
+            memcpy(buf, m->str_bytes + off, len);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+/* ---- R49: Controlled thread-spawner mock for partial/non-contiguous/zero worker counts ---- */
+typedef struct {
+    bool allow[4];
+    pthread_t th[4];
+} r49_spawn_ctx_t;
+
+static bool r49_spawn_fn(int slot, void *(*fn)(void *), void *arg, void *ctx) {
+    r49_spawn_ctx_t *sc = (r49_spawn_ctx_t *)ctx;
+    if (!sc || slot < 0 || slot >= 4 || !sc->allow[slot]) return false;
+    return pthread_create(&sc->th[slot], NULL, fn, arg) == 0;
+}
+
+static void r49_join_fn(int slot, void *ctx) {
+    r49_spawn_ctx_t *sc = (r49_spawn_ctx_t *)ctx;
+    if (sc && slot >= 0 && slot < 4 && sc->allow[slot]) {
+        pthread_join(sc->th[slot], NULL);
+    }
+}
+
+/* ---- Dim 1: Real mach_vm_read adapter for exhaustive kernel PROT_NONE guard-page sweep ---- */
+static bool dim1_real_vm_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    (void)ctx;
+    return cnwow_vm_read(mach_task_self(), addr, buf, len);
+}
+
+/* ---- Dim 2: Adversarial randomized microsecond writer injecting consistent & split-brain CVar mutations ---- */
+typedef struct {
+    _Atomic uint64_t *p1_done_ns;
+    _Atomic uint32_t *waves_done;
+} dim2_adv_args_t;
+
+static void *dim2_adversarial_cvar_thread(void *arg) {
+    dim2_adv_args_t *a = (dim2_adv_args_t *)arg;
+    /* Wait briefly for Phase 1 remap setup, then launch startup default_byte + split-brain CVar waves */
+    usleep(35000);
+    atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+    usleep(20000);
+    /* Wave 1: publish CVar* with split-brain (float=1.0f, int=0) during Phase 1 */
+    atomic_store_explicit(&g_fake_cvar.fval, 0x3F800000u, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar.val, 0u, memory_order_release);
+    atomic_store_explicit(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar, memory_order_release);
+    atomic_fetch_add_explicit(a->waves_done, 1u, memory_order_acq_rel);
+
+    /* Wait until Phase 1 completes and enters Phase 2 */
+    for (int i = 0; i < 3000 && atomic_load_explicit(a->p1_done_ns, memory_order_acquire) == 0; i++) {
+        usleep(1000);
+    }
+
+    /* Phase 2 adversarial waves with deterministic PRNG microsecond jitter (100us..600us + inter-wave gaps) */
+    uint32_t rng = 0xC0FFEE17u;
+    static const struct { uint32_t fbits; uint32_t ival; uint8_t defb; } kWaves[6] = {
+        { 0x3F800000u, 1u, 1u }, /* consistent 1 + default_byte=1 */
+        { 0x3F800000u, 0u, 0u }, /* split-brain float=1.0f / int=0 */
+        { 0x00000000u, 1u, 0u }, /* split-brain float=0.0f / int=1 */
+        { 0x3F800000u, 1u, 1u }, /* consistent 1 + default_byte=1 */
+        { 0x3F800000u, 0u, 0u }, /* split-brain float=1.0f / int=0 */
+        { 0x3F800000u, 1u, 0u }, /* final consistent 1 well before guard_ms expires */
+    };
+    for (int w = 0; w < 6; w++) {
+        rng = rng * 1664525u + 1013904223u;
+        useconds_t jitter_us = 100u + (rng % 500u);
+        usleep(45000u + jitter_us);
+        if (kWaves[w].defb) {
+            atomic_store_explicit(&g_fake_default_byte, 1, memory_order_release);
+        }
+        atomic_store_explicit(&g_fake_cvar.fval, kWaves[w].fbits, memory_order_release);
+        atomic_store_explicit(&g_fake_cvar.val, kWaves[w].ival, memory_order_release);
+        atomic_fetch_add_explicit(a->waves_done, 1u, memory_order_acq_rel);
+    }
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -859,309 +1072,136 @@ int main(int argc, char **argv) {
         printf("[Test 3 Scan] %d scans = %.1fms CPU (%.3fms/call) | bnet=%d\n", N, cpu_ms, cpu_ms / N, bnet);
     }
 
-    /* ---- Test 4: Retail DB2 Locale scanner (raw vs parsed separation + 4MB boundary + NEON 16B alignments) ---- */
+    /* ---- Test 4a & 4b: Pure macOS-Native Retail g_LocaleDB Direct Engine (zero NEON, zero heap scan) ---- */
     {
-        const size_t REG_SZ = 4 * 1024 * 1024 + 65536;
-        uint8_t *region = (uint8_t *)mmap(NULL, REG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (region == MAP_FAILED) { perror("mmap"); return 1; }
-        memset(region, 0xAA, REG_SZ);
-
-        size_t off_p2 = (2 * 1024 * 1024) - 4;
-        setup_raw_cde(region + off_p2, 6u);
-
-        uint64_t reg_center = (uint64_t)(uintptr_t)(region + REG_SZ / 2);
-        uint64_t reg_radius = (uint64_t)(REG_SZ / 2 + 4096);
-        cnwow_retail_scan_t st;
-        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        printf("[Test 4a Raw Only]     patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d wf=%d\n",
-               st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, st.write_failed);
-        if (st.patched != 0 || st.raw_patched != 0 || st.parsed_patched != 0 ||
-            st.raw_matched != 1 || st.parsed_matched != 0 ||
-            st.write_failed != 0 || read_u32(region + off_p2 + 4) != 6) {
-            printf("  FAIL Test 4a!\n");
+        /* 4a: Strictly read-only bounded BFS walker (R13 overflow/truncation/conflict/gap) */
+        const size_t ARENA_SZ = 256 * 1024;
+        uint8_t *arena_mem = (uint8_t *)calloc(1, ARENA_SZ);
+        if (!arena_mem) {
+            printf("  FAIL Test 4a OOM\n");
             fails++;
-        }
+        } else {
+            bfs_arena_t arena = { 0x7C40000000ULL, arena_mem, ARENA_SZ };
+            uint64_t root_va = arena.base_va + 0x1000ULL;
+            uint64_t holder_va = arena.base_va + 0x2000ULL;
+            uint64_t b1_va = arena.base_va + 0x4000ULL;
+            uint64_t b2_va = arena.base_va + 0x4100ULL;
+            uint64_t b3_va = arena.base_va + 0x4200ULL;
 
-        write_u32(region + off_p2 + 4, 6);
+            setup_b1_table(arena_mem + 0x4000, 3, 6);
+            setup_b2_table(arena_mem + 0x4100, true);
+            setup_b3_table(arena_mem + 0x4200);
+            write_u64(arena_mem + 0x1000 + 0x58, holder_va);
+            setup_desc_array(arena_mem + 0x2000 + 0x98, b1_va, b2_va, b3_va, 0);
 
-        /* Legacy <=12.1.5 5-byte pattern MUST be ignored (removed as too loose on 12.1.7+ heaps) */
-        size_t off_legacy = 0x1000;
-        region[off_legacy + 0] = 0x64;
-        region[off_legacy + 1] = 0x62;
-        region[off_legacy + 2] = 0x96;
-        region[off_legacy + 3] = (uint8_t)(0x40 + 6 * 2);
-        region[off_legacy + 4] = 0x01;
+            cnwow_retail_bfs_result_t r1;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 64, 1024, &r1);
+            bool ok_1 = (r1.count == 1 &&
+                         r1.items[0].val_addr == b1_va + 3ULL * 8ULL + 4ULL &&
+                         r1.items[0].desc_addr == holder_va + 0x98ULL &&
+                         r1.items[0].cur_val == 6u &&
+                         r1.items[0].depth == 1 &&
+                         r1.items[0].hop_offs[0] == 0x58u &&
+                         r1.items[0].hop_offs[1] == 0x98u &&
+                         !r1.capacity_overflow && !r1.node_budget_truncated &&
+                         !r1.capture_gap && !r1.same_addr_conflict &&
+                         read_u32(arena_mem + 0x4000 + 28) == 6u);
 
-        /* Out-of-range (cur > 11) raw & parsed decoys MUST be rejected (neither counted nor modified) */
-        size_t off_bad_raw = 0x1400;
-        setup_raw_cde(region + off_bad_raw, 12u);
+            cnwow_retail_bfs_result_t r_trunc;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 1, 1024, &r_trunc);
+            bool ok_trunc = (r_trunc.count == 0 && r_trunc.node_budget_truncated && !r_trunc.capture_gap);
 
-        size_t off_bad_parsed = 0x1800;
-        write_u32(region + off_bad_parsed - 0x40, 6);
-        write_u32(region + off_bad_parsed - 0x3C, 5);
-        write_u32(region + off_bad_parsed + 0, 6);
-        write_u32(region + off_bad_parsed + 4, 0x12345678u);
-        write_u32(region + off_bad_parsed + 8, 0xFFFFFFFEu);
-        write_u32(region + off_bad_parsed + 0x40, 8);
-        write_u32(region + off_bad_parsed + 0x44, 4);
+            cnwow_retail_bfs_result_t r_gap;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, arena.base_va + ARENA_SZ + 0x1000ULL, 1, 64, 1024, &r_gap);
+            bool ok_gap = (r_gap.count == 0 && r_gap.capture_gap);
 
-        /* Two valid 12.1.7+ parsed runtime copies: one normal, one crossing the 4MB slice boundary */
-        size_t off_p3_a = 0x2000;
-        write_u32(region + off_p3_a - 0x40, 6);
-        write_u32(region + off_p3_a - 0x3C, 5);
-        write_u32(region + off_p3_a + 0, 6);
-        write_u32(region + off_p3_a + 4, 6);
-        write_u32(region + off_p3_a + 8, 0xFFFFFFFEu);
-        write_u32(region + off_p3_a + 0x40, 8);
-        write_u32(region + off_p3_a + 0x44, 4);
+            setup_desc_array(arena_mem + 0x2000 + 0x120, b1_va, b2_va, b3_va, 0);
+            cnwow_retail_bfs_result_t r_conf;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 64, 1024, &r_conf);
+            bool ok_conf = (r_conf.count == 1 && r_conf.same_addr_conflict);
 
-        size_t boundary4 = 4 * 1024 * 1024;
-        size_t off_pair65 = boundary4 - 0x40;
-        size_t off_p3_b   = boundary4 + 0x20;
-        size_t off_pair84 = boundary4 + 0x60;
-        write_u32(region + off_pair65 + 0, 6);
-        write_u32(region + off_pair65 + 4, 5);
-        write_u32(region + off_p3_b + 0, 6);
-        write_u32(region + off_p3_b + 4, 6);
-        write_u32(region + off_p3_b + 8, 0xFFFFFFFEu);
-        write_u32(region + off_pair84 + 0, 8);
-        write_u32(region + off_pair84 + 4, 4);
-
-        scan_test_regions(6, &reg_center, 1, reg_radius, &st);
-        printf("[Test 4b Already Tgt]  patched=%d raw=%d parsed=%d pwf=%d\n",
-               st.patched, st.raw_matched, st.parsed_matched, st.parsed_write_failed);
-        if (st.patched != 0 || st.raw_matched != 1 || st.parsed_matched != 2 || st.parsed_write_failed != 0) {
-            printf("  FAIL Test 4b!\n");
-            fails++;
-        }
-
-        /* Also verify lower enum bound (cur=0 is valid 0..11) */
-        write_u32(region + off_p3_a + 4, 0);
-
-        size_t rss_before = get_rss_kb();
-        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        size_t rss_after = get_rss_kb();
-        printf("[Test 4c Retail 12.0]  patched=%d raw_p=%d parsed_p=%d raw=%d parsed=%d | RSS %zuKB -> %zuKB\n",
-               st.patched, st.raw_patched, st.parsed_patched, st.raw_matched, st.parsed_matched, rss_before, rss_after);
-        if (st.patched != 2 || st.raw_patched != 0 || st.parsed_patched != 2 ||
-            st.raw_matched != 1 || st.parsed_matched != 2 ||
-            st.parsed_write_failed != 0 ||
-            read_u32(region + off_p2 + 4) != 6 ||
-            read_u32(region + off_p3_a + 4) != 11 ||
-            read_u32(region + off_p3_b + 4) != 11 ||
-            region[off_legacy + 3] != (uint8_t)(0x40 + 6 * 2) ||
-            read_u32(region + off_bad_raw + 4) != 12u ||
-            read_u32(region + off_bad_parsed + 4) != 0x12345678u) {
-            printf("  FAIL Test 4c!\n");
-            fails++;
-        }
-
-        /* Confirm pass when all valid entries already at 11 (upper enum bound 11 <= 11) */
-        scan_test_regions(11, &reg_center, 1, reg_radius, &st);
-        if (st.patched != 0 || st.raw_patched != 0 || st.parsed_patched != 0 ||
-            st.raw_matched != 1 || st.parsed_matched != 2 || st.write_failed != 0) {
-            printf("  FAIL Test 4c confirm pass (patched=%d raw=%d parsed=%d wf=%d)!\n",
-                   st.patched, st.raw_matched, st.parsed_matched, st.write_failed);
-            fails++;
-        }
-        munmap(region, REG_SZ);
-
-        /* 4d: NEON 16-byte alignment sweep (offsets 0..15) across 64MB */
-        const size_t BIG_SZ = 64 * 1024 * 1024;
-        uint8_t *big = (uint8_t *)mmap(NULL, BIG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (big != MAP_FAILED) {
-            memset(big, 0x11, BIG_SZ);
-            for (int align = 0; align < 16; align++) {
-                size_t base_off = (size_t)(align + 1) * 4096 + (size_t)align;
-                setup_raw_cde(big + base_off, 6u);
+            memset(arena_mem, 0, ARENA_SZ);
+            setup_b2_table(arena_mem + 0x4100, true);
+            setup_b3_table(arena_mem + 0x4200);
+            for (int k = 0; k < 65; k++) {
+                uint64_t node_va = arena.base_va + 0x10000ULL + (uint64_t)k * 0x200ULL;
+                uint64_t kb1_va  = arena.base_va + 0x30000ULL + (uint64_t)k * 0x80ULL;
+                setup_b1_table(arena_mem + 0x30000 + (size_t)k * 0x80u, 2, 6);
+                setup_desc_array(arena_mem + 0x10000 + (size_t)k * 0x200u, kb1_va, b2_va, b3_va, 0);
+                write_u64(arena_mem + 0x1000 + (size_t)k * 8u, node_va);
             }
-            uint64_t big_center = (uint64_t)(uintptr_t)(big + BIG_SZ / 2);
-            uint64_t big_radius = (uint64_t)(BIG_SZ / 2 + 4096);
-            double t0 = now_ms();
-            scan_test_regions(11, &big_center, 1, big_radius, &st);
-            double dt = now_ms() - t0;
-            printf("[Test 4d NEON 64MB]    patched=%d raw=%d (exp 0/16) in %.1fms\n",
-                   st.patched, st.raw_matched, dt);
-            if (st.patched != 0 || st.raw_matched != 16) {
-                printf("  FAIL Test 4d!\n");
+            cnwow_retail_bfs_result_t r_ovf;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &arena, root_va, 1, 128, 1024, &r_ovf);
+            bool ok_ovf = (r_ovf.count == CNWOW_RETAIL_BFS_MAX_HITS && r_ovf.capacity_overflow &&
+                           !r_ovf.node_budget_truncated && !r_ovf.capture_gap);
+
+            printf("[Test 4a RetailBFS]    hit=%d trunc=%d gap=%d conf=%d ovf65=%d(cnt=%d)\n",
+                   ok_1 ? 1 : 0, ok_trunc ? 1 : 0, ok_gap ? 1 : 0, ok_conf ? 1 : 0,
+                   ok_ovf ? 1 : 0, r_ovf.count);
+            if (!ok_1 || !ok_trunc || !ok_gap || !ok_conf || !ok_ovf) {
+                printf("  FAIL Test 4a Retail bounded BFS!\n");
                 fails++;
             }
-            munmap(big, BIG_SZ);
+            free(arena_mem);
         }
 
-        /* 4e: Focused near-t2 window scan (raw_addrs capture, merged overlapping windows,
-         * clipped lower-edge BACK_OVL, and exclusion of entries outside radius) */
-        const size_t NEAR_SZ = 32 * 1024 * 1024;
-        uint8_t *near_reg = (uint8_t *)mmap(NULL, NEAR_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (near_reg == MAP_FAILED) { perror("mmap near_reg"); return 1; }
-        memset(near_reg, 0x22, NEAR_SZ);
-
-        const size_t t2_a = 8 * 1024 * 1024;
-        const size_t t2_b = 9 * 1024 * 1024;
-        setup_raw_cde(near_reg + t2_a, 6u);
-        setup_raw_cde(near_reg + t2_b, 6u);
-
-        uint64_t near_center = (uint64_t)(uintptr_t)(near_reg + NEAR_SZ / 2);
-        uint64_t near_radius = (uint64_t)(NEAR_SZ / 2 + 4096);
-        scan_test_regions(11, &near_center, 1, near_radius, &st);
-        uint64_t exp_a = (uint64_t)(uintptr_t)(near_reg + t2_a + 4);
-        uint64_t exp_b = (uint64_t)(uintptr_t)(near_reg + t2_b + 4);
-        bool saw_a = false, saw_b = false;
-        for (int k = 0; k < st.raw_addr_count; k++) {
-            if (st.raw_addrs[k] == exp_a) saw_a = true;
-            if (st.raw_addrs[k] == exp_b) saw_b = true;
-        }
-        if (st.raw_matched != 2 || st.raw_addr_count != 2 || !saw_a || !saw_b) {
-            printf("  FAIL Test 4e raw_addrs capture (raw=%d n=%d saw_a=%d saw_b=%d)!\n",
-                   st.raw_matched, st.raw_addr_count, saw_a, saw_b);
+        /* 4b: Live cnwow_patch_retail_locale_direct_ex on self __DATA g_fake_locale_db -> holder -> B1/B2/B3 */
+        cnwow_binary_info_t rbin;
+        char rerr[128] = {0};
+        uint64_t rbase = 0;
+        char rmeth[32] = {0};
+        if (!cnwow_inspect_binary_ex(argv[0], false, &rbin, rerr, sizeof(rerr)) ||
+            !cnwow_get_main_base(mach_task_self(), &rbase, rmeth, sizeof(rmeth))) {
+            printf("  FAIL Test 4b self inspect/base: %s\n", rerr);
             fails++;
+        } else {
+            uint64_t ldb_rva = (uint64_t)(uintptr_t)g_fake_locale_db - rbase;
+            uint8_t *holder = (uint8_t *)calloc(1, 2048);
+            uint8_t *sb1 = (uint8_t *)calloc(1, 64);
+            uint8_t *sb1_bad = (uint8_t *)calloc(1, 64);
+            uint8_t *sb2 = (uint8_t *)calloc(1, 64);
+            uint8_t *sb2_bad = (uint8_t *)calloc(1, 64);
+            uint8_t *sb3 = (uint8_t *)calloc(1, 64);
+            if (!holder || !sb1 || !sb1_bad || !sb2 || !sb2_bad || !sb3) {
+                printf("  FAIL Test 4b OOM\n");
+                fails++;
+            } else {
+                setup_b1_table(sb1, 7, 6);
+                setup_b1_table(sb1_bad, 3, 6);
+                setup_b2_table(sb2, true);
+                setup_b2_table(sb2_bad, false);
+                setup_b3_table(sb3);
+                memset(g_fake_locale_db, 0, sizeof(g_fake_locale_db));
+                write_u64(g_fake_locale_db + 0x58, (uint64_t)(uintptr_t)holder);
+                setup_desc_array(holder + 0x98,  (uint64_t)(uintptr_t)sb1,     (uint64_t)(uintptr_t)sb2,     (uint64_t)(uintptr_t)sb3, 0xCAFEBABEu);
+                setup_desc_array(holder + 0x180, (uint64_t)(uintptr_t)sb1_bad, (uint64_t)(uintptr_t)sb2_bad, (uint64_t)(uintptr_t)sb3, 0);
+
+                cnwow_retail_direct_t d1, d2, d_bad_uuid, d_bad_rva;
+                int p1 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &d1);
+                int p2 = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, ldb_rva, 11, &d2);
+
+                /* Negative: mismatched UUID & out-of-__DATA RVA must fail closed with capture_gap=1 & 0 writes */
+                write_u32(sb1 + 60, 6);
+                cnwow_binary_info_t bad_uuid_bin = rbin;
+                snprintf(bad_uuid_bin.uuid_str, sizeof(bad_uuid_bin.uuid_str), "00112233-4455-6677-8899-AABBCCDDEEFF");
+                int p_uuid = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &bad_uuid_bin, ldb_rva, 11, &d_bad_uuid);
+                int p_rva  = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &rbin, rbin.text_sect_rva, 11, &d_bad_rva);
+
+                printf("[Test 4b RetailDirect] p1=%d(m=%d at=%d %lluus %lluB) p2=%d(at=%d) bad_u=%d bad_r=%d sb1_bad=%u\n",
+                       p1, d1.matched, d1.already_target, (unsigned long long)d1.elapsed_us, (unsigned long long)d1.bytes_read,
+                       p2, d2.already_target, d_bad_uuid.capture_gap ? 1 : 0, d_bad_rva.capture_gap ? 1 : 0,
+                       read_u32(sb1_bad + 28));
+                if (p1 != 1 || d1.matched != 1 || d1.patched != 1 || d1.already_target != 0 || d1.capture_gap || d1.conflict ||
+                    p2 != 0 || d2.matched != 1 || d2.patched != 0 || d2.already_target != 1 || d2.capture_gap ||
+                    p_uuid != 0 || !d_bad_uuid.capture_gap ||
+                    p_rva != 0 || !d_bad_rva.capture_gap ||
+                    read_u32(sb1 + 60) != 6u || read_u32(sb1_bad + 28) != 6u) {
+                    printf("  FAIL Test 4b live direct g_LocaleDB patch!\n");
+                    fails++;
+                }
+            }
+            free(holder); free(sb1); free(sb1_bad); free(sb2); free(sb2_bad); free(sb3);
         }
-
-        /* Spawn 3 runtime parsed entries after t2:
-         *  - t3_mid at 8.5MB (inside BOTH overlapping +/-2MB windows -> must be counted ONCE!)
-         *  - t3_edge at 6MB + 0x10 (PAIR_65 sits before the 6MB lower clip boundary -> tests BACK_OVL)
-         *  - t3_far at 24MB (outside merged [6MB..11MB] window -> must NOT be touched by near scan) */
-        const size_t t3_mid  = 8 * 1024 * 1024 + 512 * 1024;
-        const size_t t3_edge = 6 * 1024 * 1024 + 0x10;
-        const size_t t3_far  = 24 * 1024 * 1024;
-        const size_t t3_offs[3] = { t3_mid, t3_edge, t3_far };
-        for (int idx = 0; idx < 3; idx++) {
-            size_t o = t3_offs[idx];
-            write_u32(near_reg + o - 0x40, 6);
-            write_u32(near_reg + o - 0x3C, 5);
-            write_u32(near_reg + o + 0, 6);
-            write_u32(near_reg + o + 4, 6);
-            write_u32(near_reg + o + 8, 0xFFFFFFFEu);
-            write_u32(near_reg + o + 0x40, 8);
-            write_u32(near_reg + o + 0x44, 4);
-        }
-
-        double nt0 = now_ms();
-        cnwow_retail_scan_t nst;
-        cnwow_patch_retail_locale_near(getpid(), 11, st.raw_addrs, st.raw_addr_count,
-                                       2ULL * 1024ULL * 1024ULL, &nst);
-        double ndt = now_ms() - nt0;
-        printf("[Test 4e Near-t2 5MB]  patched=%d raw=%d parsed=%d in %.1fms\n",
-               nst.patched, nst.raw_matched, nst.parsed_matched, ndt);
-        if (nst.patched != 2 || nst.raw_matched != 2 || nst.parsed_matched != 2 ||
-            read_u32(near_reg + t3_mid + 4) != 11 ||
-            read_u32(near_reg + t3_edge + 4) != 11 ||
-            read_u32(near_reg + t3_far + 4) != 6) {
-            printf("  FAIL Test 4e near scan (patched=%d raw=%d parsed=%d mid=%u edge=%u far=%u)!\n",
-                   nst.patched, nst.raw_matched, nst.parsed_matched,
-                   read_u32(near_reg + t3_mid + 4),
-                   read_u32(near_reg + t3_edge + 4),
-                   read_u32(near_reg + t3_far + 4));
-            fails++;
-        }
-        munmap(near_reg, NEAR_SZ);
-
-        /* 4f: Replay of live PID 6365 fragmented layout (B3 at +1184B > 0x100, B2 at +80B)
-         * PLUS decoy standalone B1 without sibling clusters (must NEVER be touched!) */
-        const size_t FRAG_SZ = 1 * 1024 * 1024;
-        uint8_t *frag = (uint8_t *)mmap(NULL, FRAG_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (frag == MAP_FAILED) { perror("mmap frag"); return 1; }
-        memset(frag, 0x33, FRAG_SZ);
-
-        /* Decoy standalone B1 at 0x4000 (isolated, no B2/B3 anywhere within 16KB) */
-        uint8_t *decoy_b1 = frag + 0x4000;
-        setup_b1_table(decoy_b1, 3, 6);
-
-        /* Real B1 at 0x40000, B2 at +80B, B3 at +1184B (0x4A0, count=6, cap=8) */
-        uint8_t *real_b1 = frag + 0x40000;
-        uint8_t *real_b2 = real_b1 + 80;
-        uint8_t *real_b3 = real_b1 + 1184;
-        setup_b1_table(real_b1, 3, 6);
-        setup_b2_table(real_b2, true);
-        setup_b3_table(real_b3);
-
-        uint64_t frag_center = (uint64_t)(uintptr_t)(frag + FRAG_SZ / 2);
-        uint64_t frag_radius = (uint64_t)(FRAG_SZ / 2 + 4096);
-        scan_test_regions(11, &frag_center, 1, frag_radius, &st);
-        printf("[Test 4f Frag +1184B]  patched=%d parsed=%d real=%u decoy=%u\n",
-               st.patched, st.parsed_matched, read_u32(real_b1 + 28), read_u32(decoy_b1 + 28));
-        if (st.patched != 1 || st.parsed_matched != 1 ||
-            read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
-            printf("  FAIL Test 4f (B2+B3)!\n");
-            fails++;
-        }
-
-        /* Wipe B2 completely: B3 alone at +1184B must STILL match B1 */
-        memset(real_b2, 0x33, 64);
-        write_u32(real_b1 + 28, 6);
-        scan_test_regions(11, &frag_center, 1, frag_radius, &st);
-        if (st.patched != 1 || st.parsed_matched != 1 ||
-            read_u32(real_b1 + 28) != 11 || read_u32(decoy_b1 + 28) != 6) {
-            printf("  FAIL Test 4f (B3-only at +1184B)!\n");
-            fails++;
-        }
-        munmap(frag, FRAG_SZ);
-
-        /* 4g: Heap-distance-independent Locale.db2 descriptor array across 4 separate mmap regions,
-         * plus corrupted descriptor rejection AND exact deduplication when both data & descriptor match */
-        const size_t SEP_SZ = 64 * 1024;
-        uint8_t *r_b1   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        uint8_t *r_b2   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        uint8_t *r_b3   = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        uint8_t *r_desc = (uint8_t *)mmap(NULL, SEP_SZ, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-        if (r_b1 == MAP_FAILED || r_b2 == MAP_FAILED || r_b3 == MAP_FAILED || r_desc == MAP_FAILED) {
-            perror("mmap sep");
-            return 1;
-        }
-        memset(r_b1, 0x44, SEP_SZ);
-        memset(r_b2, 0x44, SEP_SZ);
-        memset(r_b3, 0x44, SEP_SZ);
-        memset(r_desc, 0x44, SEP_SZ);
-
-        uint8_t *sb1     = r_b1 + 0x1000;
-        uint8_t *sb1_bad = r_b1 + 0x8000;
-        uint8_t *sb2     = r_b2 + 0x2000;
-        uint8_t *sb2_bad = r_b2 + 0x8000;
-        uint8_t *sb3     = r_b3 + 0x3000;
-
-        /* Test slot 7 (end of 8-slot table) to ensure non-slot-3 positions work too */
-        setup_b1_table(sb1, 7, 6);
-        setup_b1_table(sb1_bad, 3, 6);
-        setup_b2_table(sb2, true);
-        setup_b2_table(sb2_bad, false);
-        setup_b3_table(sb3);
-
-        /* Valid descriptor array (with non-zero float struct padding to verify 32-bit float check) */
-        uint8_t *d_ok  = r_desc + 0x1008;
-        uint8_t *d_bad = r_desc + 0x2008;
-        setup_desc_array(d_ok,  (uint64_t)(uintptr_t)sb1,     (uint64_t)(uintptr_t)sb2,     (uint64_t)(uintptr_t)sb3, 0xCAFEBABEu);
-        setup_desc_array(d_bad, (uint64_t)(uintptr_t)sb1_bad, (uint64_t)(uintptr_t)sb2_bad, (uint64_t)(uintptr_t)sb3, 0);
-
-        uint64_t sep_centers[2] = {
-            (uint64_t)(uintptr_t)(r_b1 + SEP_SZ / 2),
-            (uint64_t)(uintptr_t)(r_desc + SEP_SZ / 2)
-        };
-        uint64_t sep_radius = (uint64_t)(SEP_SZ / 2 + 4096);
-        scan_test_regions(11, sep_centers, 2, sep_radius, &st);
-        printf("[Test 4g Desc CrossVM] patched=%d parsed=%d sb1=%u bad=%u\n",
-               st.patched, st.parsed_matched, read_u32(sb1 + 60), read_u32(sb1_bad + 28));
-        if (st.patched != 1 || st.parsed_matched != 1 ||
-            read_u32(sb1 + 60) != 11 || read_u32(sb1_bad + 28) != 6) {
-            printf("  FAIL Test 4g cross-VM descriptor match!\n");
-            fails++;
-        }
-
-        /* Place B2 right next to sb1 as well, reset sb1=6: BOTH Matcher 2 AND Matcher 3 hit sb1,
-         * MUST deduplicate to patched=1, parsed=1 (never double-counted!) */
-        memcpy(sb1 + 80, sb2, 64);
-        write_u32(sb1 + 60, 6);
-        scan_test_regions(11, sep_centers, 2, sep_radius, &st);
-        printf("[Test 4g Dedup]        patched=%d parsed=%d sb1=%u\n",
-               st.patched, st.parsed_matched, read_u32(sb1 + 60));
-        if (st.patched != 1 || st.parsed_matched != 1 || read_u32(sb1 + 60) != 11) {
-            printf("  FAIL Test 4g deduplication!\n");
-            fails++;
-        }
-
-        munmap(r_b1, SEP_SZ);
-        munmap(r_b2, SEP_SZ);
-        munmap(r_b3, SEP_SZ);
-        munmap(r_desc, SEP_SZ);
     }
 
     /* ---- Test 5: Live Phase 1 (startup) + Phase 2 (login re-registration guard) via mach_vm_remap ---- */
@@ -1461,12 +1501,11 @@ int main(int argc, char **argv) {
                             }
                         }
 
-                        cnwow_retail_scan_t rstats_stale;
-                        int rp_stale = cnwow_patch_retail_locale_ex(getpid(), 1ULL, 11, &rstats_stale);
-                        uint64_t dummy_center = self_base;
-                        int rpn_stale = cnwow_patch_retail_locale_near_ex(getpid(), 1ULL, 11, &dummy_center, 1, 0x10000ULL, &rstats_stale);
-                        if (rp_stale != 0 || rpn_stale != 0 || rstats_stale.patched != 0) {
-                            printf("  FAIL Test 5g stale start_time_us retail patch must not scan/write!\n");
+                        cnwow_retail_direct_t rstats_stale;
+                        uint64_t ldb_rva_stale = (uint64_t)(uintptr_t)g_fake_locale_db - self_base;
+                        int rp_stale = cnwow_patch_retail_locale_direct_ex(getpid(), 1ULL, &self_bin, ldb_rva_stale, 11, &rstats_stale);
+                        if (rp_stale != 0 || rstats_stale.patched != 0 || !rstats_stale.capture_gap) {
+                            printf("  FAIL Test 5g stale start_time_us retail direct patch must fail closed!\n");
                             fails++;
                         }
                         printf("[Test 5g Identity+Start] uuid_mismatch_writes=%llu stale_writes=%llu (exp 0) 02b_live_attach=%s\n",
@@ -1507,6 +1546,171 @@ int main(int argc, char **argv) {
                             fails++;
                         }
                         printf("[Test 5h SlotAlign]    ok=%d cvar_after=%d (exp -1)\n", ok_mis, rep.cvar_val_after);
+                    }
+
+                    /* 5i (R7): Cross-page cvar_slot_addr MUST NEVER be written to (zero TOCTOU lost-update),
+                     * while cross-page read-only slot monitoring still detects & zeroes [CVar* + 0x14] cleanly. */
+                    {
+                        uint64_t cp_def_addr  = (uint64_t)(uintptr_t)&g_cross_page_data[0];
+                        uint64_t cp_slot_addr = (uint64_t)(uintptr_t)&g_cross_page_data[16384];
+                        uint64_t cp_def_rva   = cp_def_addr - self_base;
+                        uint64_t cp_slot_rva  = cp_slot_addr - self_base;
+                        _Atomic uint8_t  *cp_def_p  = (_Atomic uint8_t *)&g_cross_page_data[0];
+                        _Atomic uint64_t *cp_slot_p = (_Atomic uint64_t *)&g_cross_page_data[16384];
+
+                        if ((cp_def_addr & ~16383ULL) == (cp_slot_addr & ~16383ULL)) {
+                            printf("  FAIL Test 5i cross-page fixture unexpectedly landed on same 16KB page!\n");
+                            fails++;
+                        }
+
+                        /* Subcase 1: Pre-existing non-zero pointer sentinel must remain untouched byte-for-byte */
+                        memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                        strcpy(g_fake_cvar.name, "overrideArchive");
+                        atomic_store(&g_fake_cvar.fval, 0x3F800000u);
+                        atomic_store(&g_fake_cvar.val, 1);
+                        atomic_store(cp_def_p, 1);
+                        uint64_t exp_ptr = (uint64_t)(uintptr_t)&g_fake_cvar;
+                        atomic_store(cp_slot_p, exp_ptr);
+                        running = 1;
+                        bool ok_cp = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, cp_def_rva, cp_slot_rva,
+                            600, 0, &running, NULL, NULL, &rep
+                        );
+                        if (!ok_cp || !rep.used_remap ||
+                            atomic_load(cp_def_p) != 0 ||
+                            atomic_load(cp_slot_p) != exp_ptr ||
+                            atomic_load(&g_fake_cvar.val) != 0 ||
+                            rep.cvar_val_after != 0) {
+                            printf("  FAIL Test 5i cross-page valid CVar* (ok=%d remap=%d def=%u slot=0x%llX exp=0x%llX val=%u after=%d)!\n",
+                                   ok_cp, rep.used_remap, (unsigned)atomic_load(cp_def_p),
+                                   (unsigned long long)atomic_load(cp_slot_p),
+                                   (unsigned long long)exp_ptr,
+                                   (unsigned)atomic_load(&g_fake_cvar.val), rep.cvar_val_after);
+                            fails++;
+                        }
+
+                        /* Subcase 2: Non-pointer sentinel on cross-page slot must never be written/clobbered */
+                        uint64_t sentinel = 0x1122334455667788ULL;
+                        atomic_store(cp_def_p, 1);
+                        atomic_store(cp_slot_p, sentinel);
+                        running = 1;
+                        bool ok_cp2 = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, cp_def_rva, cp_slot_rva,
+                            120, 0, &running, NULL, NULL, &rep
+                        );
+                        if (!ok_cp2 || atomic_load(cp_slot_p) != sentinel || atomic_load(cp_def_p) != 0) {
+                            printf("  FAIL Test 5i cross-page sentinel clobbered (slot=0x%llX exp=0x%llX)!\n",
+                                   (unsigned long long)atomic_load(cp_slot_p), (unsigned long long)sentinel);
+                            fails++;
+                        }
+                        printf("[Test 5i CrossPageR7]  ok=%d remap=%d cvar_after=0 sentinel_intact=1\n",
+                               ok_cp && ok_cp2, rep.used_remap);
+                    }
+
+                    /* 5j (R8/R23): Time-driven Phase 1 & Phase 2 cancellation latency with nanosecond strict in-flight proof */
+                    {
+                        _Atomic uint64_t cancel_ns = 0;
+                        _Atomic uint64_t p2_ready_ns = 0;
+
+                        /* Subcase 1: Cancel during Phase 1 AFTER Phase 1 actively remapped & zeroed default byte */
+                        atomic_store(&g_fake_default_byte, 1);
+                        atomic_store(&g_fake_cvar_slot, 0);
+                        running = 1;
+                        test5j_cancel_args_t ca1 = { &running, 40u, &cancel_ns, NULL, &g_fake_default_byte };
+                        pthread_t cth1;
+                        pthread_create(&cth1, NULL, cancel_flag_after_ms_thread, &ca1);
+                        bool ok_c1 = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, def_rva, slot_rva,
+                            8000, 0, &running, NULL, NULL, &rep
+                        );
+                        uint64_t done1_ns = test5j_mono_ns();
+                        pthread_join(cth1, NULL);
+                        uint64_t c1_ns = atomic_load_explicit(&cancel_ns, memory_order_acquire);
+                        bool p1_in_flight = (c1_ns != 0 && done1_ns > c1_ns);
+                        uint64_t lag1_us = p1_in_flight ? ((done1_ns - c1_ns) / 1000ULL) : 999999999ULL;
+                        uint64_t lag1_ms = lag1_us / 1000ULL;
+                        if (!ok_c1 || !p1_in_flight || rep.elapsed_ms >= 500ULL || lag1_ms > 200ULL) {
+                            printf("  FAIL Test 5j Phase 1 cancel latency (ok=%d in_flight=%d elapsed=%llums lag=%lluus)!\n",
+                                   ok_c1, p1_in_flight ? 1 : 0, (unsigned long long)rep.elapsed_ms, (unsigned long long)lag1_us);
+                            fails++;
+                        }
+
+                        /* Subcase 2: Cancel during Phase 2 strictly AFTER phase1_cb confirms Phase 2 entry */
+                        memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                        strcpy(g_fake_cvar.name, "overrideArchive");
+                        atomic_store(&g_fake_cvar.fval, 0x3F800000u);
+                        atomic_store(&g_fake_cvar.val, 1);
+                        atomic_store(&g_fake_default_byte, 1);
+                        atomic_store(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar);
+                        atomic_store(&cancel_ns, 0);
+                        atomic_store(&p2_ready_ns, 0);
+                        running = 1;
+                        test5j_cancel_args_t ca2 = { &running, 60u, &cancel_ns, &p2_ready_ns, NULL };
+                        pthread_t cth2;
+                        pthread_create(&cth2, NULL, cancel_flag_after_ms_thread, &ca2);
+                        bool ok_c2 = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, def_rva, slot_rva,
+                            3500, 5000, &running, on_test5j_phase1_done, &p2_ready_ns, &rep
+                        );
+                        uint64_t done2_ns = test5j_mono_ns();
+                        pthread_join(cth2, NULL);
+                        uint64_t p2_ns = atomic_load_explicit(&p2_ready_ns, memory_order_acquire);
+                        uint64_t c2_ns = atomic_load_explicit(&cancel_ns, memory_order_acquire);
+                        bool p2_in_flight = (p2_ns != 0 && c2_ns > p2_ns && done2_ns > c2_ns);
+                        uint64_t lag2_us = p2_in_flight ? ((done2_ns - c2_ns) / 1000ULL) : 999999999ULL;
+                        uint64_t lag2_ms = lag2_us / 1000ULL;
+                        if (!ok_c2 || !p2_in_flight || lag2_ms > 250ULL || rep.cvar_val_after != 0) {
+                            printf("  FAIL Test 5j Phase 2 cancel latency (ok=%d in_flight=%d lag=%lluus cvar=%d)!\n",
+                                   ok_c2, p2_in_flight ? 1 : 0, (unsigned long long)lag2_us, rep.cvar_val_after);
+                            fails++;
+                        }
+                        printf("[Test 5j TimeCancelR8] P1_lag=%lluus(in_flight=%d) P2_lag=%llums(in_flight=%d)\n",
+                               (unsigned long long)lag1_us, p1_in_flight ? 1 : 0,
+                               (unsigned long long)lag2_ms, p2_in_flight ? 1 : 0);
+                    }
+
+                    /* 5k (2B): Throttled CVar* polling, zero periodic dirty writes & Phase 2 direct CVar* guard */
+                    {
+                        memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+                        memcpy(g_fake_cvar.name, "overrideArchive", 16);
+                        atomic_store(&g_fake_default_byte, 0);
+                        atomic_store(&g_fake_cvar_slot, 0);
+                        atomic_store(&g_fake_cvar.fval, 0);
+                        atomic_store(&g_fake_cvar.val, 0);
+                        _Atomic uint64_t p1_done_ns = 0;
+                        test5k_sim_args_t sa = { &p1_done_ns };
+                        pthread_t sim5k;
+                        pthread_create(&sim5k, NULL, test5k_direct_cvar_sim_thread, &sa);
+                        running = 1;
+                        cnwow_pin_report_t rep5k;
+                        bool ok_5k = cnwow_pin_uncensor_ex(
+                            getpid(), &self_bin, def_rva, slot_rva,
+                            3000, 900, &running, on_test5j_phase1_done, &p1_done_ns, &rep5k
+                        );
+                        pthread_join(sim5k, NULL);
+
+                        uint32_t final_cvar_5k = atomic_load(&g_fake_cvar.val);
+                        uint32_t final_fval_5k = atomic_load(&g_fake_cvar.fval);
+                        uint8_t final_def_5k = atomic_load(&g_fake_default_byte);
+                        /* Exact 1:1 physical write accounting: 1 remote fault-in + 1 local PTE pre-fault
+                         * + saw_nonzero_cnt + cvar_zero_writes (ZERO periodic dirty writes!) */
+                        uint64_t exp_writes_5k = 2ULL + rep5k.saw_nonzero_cnt + rep5k.cvar_zero_writes;
+                        printf("[Test 5k 2BThrottle]   ok=%d vm_reads=%llu writes=%llu(exp=%llu) cvar_zero=%llu late=%llu p1_cpu=%lluus p1_iters=%llu final=%u/%u/%u\n",
+                               ok_5k, (unsigned long long)rep5k.cvar_vm_reads,
+                               (unsigned long long)rep5k.writes_ok, (unsigned long long)exp_writes_5k,
+                               (unsigned long long)rep5k.cvar_zero_writes, (unsigned long long)rep5k.late_intercepts,
+                               (unsigned long long)rep5k.phase1_cpu_us, (unsigned long long)rep5k.phase1_iters,
+                               final_def_5k, final_cvar_5k, final_fval_5k);
+                        if (!ok_5k || !rep5k.used_remap ||
+                            rep5k.cvar_vm_reads == 0 || rep5k.cvar_vm_reads >= 600ULL ||
+                            rep5k.writes_ok != exp_writes_5k ||
+                            rep5k.writes_ok != (rep5k.default_zero_writes + rep5k.cvar_zero_writes) ||
+                            rep5k.cvar_zero_writes < 2ULL || rep5k.late_intercepts < 1ULL ||
+                            rep5k.phase1_iters == 0 || rep5k.phase1_cpu_us == 0 ||
+                            final_def_5k != 0 || final_cvar_5k != 0 || final_fval_5k != 0) {
+                            printf("  FAIL Test 5k 2B throttle / zero dirty writes / Phase 2 direct CVar guard!\n");
+                            fails++;
+                        }
                     }
                 }
             }
@@ -3022,6 +3226,712 @@ int main(int argc, char **argv) {
                 printf("  FAIL Test 7 expected non-zero RET instructions in self __TEXT\n");
                 fails++;
             }
+        }
+    }
+
+    /* ---- Test 7b & 7c: 4-Thread Parallel Single-Pass Calibration (overrideArchive + DB2Meta_Locale -> g_LocaleDB)
+     *                    & 4-Page __text Decryption Sentinel ---- */
+    {
+        const size_t BIG_TEXT = 2 * 1024 * 1024; /* 2 MB -> engages 4-thread parallel scanner */
+        const size_t DATA_SZ  = 0x20000;
+        const size_t DC_SZ    = 0x10000;
+        uint8_t *tmem = (uint8_t *)calloc(1, BIG_TEXT);
+        uint8_t *dmem = (uint8_t *)calloc(1, DATA_SZ);
+        uint8_t *dcmem = (uint8_t *)calloc(1, DC_SZ);
+        if (!tmem || !dmem || !dcmem) {
+            printf("  FAIL Test 7b OOM\n");
+            fails++;
+        } else {
+            mock_cal_vm_t vm;
+            memset(&vm, 0, sizeof(vm));
+            vm.base = 0x1024C8000ULL;
+            vm.text_mem = tmem;
+            vm.data_mem = dmem;
+            vm.dconst_mem = dcmem;
+            vm.bin.valid = true;
+            snprintf(vm.bin.uuid_str, sizeof(vm.bin.uuid_str), "AABBCCDD-1122-3344-5566-778899001122");
+            vm.bin.text_vmaddr = 0x100000000ULL;
+            vm.bin.text_vmsize = 0x300000ULL;
+            vm.bin.text_sect_rva = 0x4000ULL;
+            vm.bin.text_sect_size = BIG_TEXT;
+            vm.bin.data_const_start = 0x400000ULL;
+            vm.bin.data_const_end = 0x400000ULL + DC_SZ;
+            vm.bin.data_const_sect_rva = 0x401000ULL;
+            vm.bin.data_const_sect_size = DC_SZ - 0x1000ULL;
+            vm.bin.data_rva_start = 0x500000ULL;
+            vm.bin.data_rva_end = 0x500000ULL + DATA_SZ;
+            vm.bin.has_override_str = true;
+            vm.bin.override_str_rva = 0x280617ULL;
+            vm.bin.has_locale_str = true;
+            vm.bin.locale_str_rva = 0x2812B7ULL;
+
+            /* 7c: Decryption sentinel — 0 RETs -> false; 20 RETs across 4 sample pages -> true */
+            uint32_t s_rets0 = 999u, s_rets1 = 0u;
+            bool sent0 = cnwow_is_text_decrypted_sentinel_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &s_rets0);
+            static const uint32_t kPcts[4] = { 10u, 35u, 60u, 85u };
+            for (int p = 0; p < 4; p++) {
+                uint64_t off = ((vm.bin.text_sect_size / 100ULL) * (uint64_t)kPcts[p]) & ~3ULL;
+                for (int r = 0; r < 5; r++) {
+                    mock_cal_put_insn(&vm, vm.bin.text_sect_rva + off + (uint64_t)r * 4ULL, 0xd65f03c0u);
+                }
+            }
+            bool sent1 = cnwow_is_text_decrypted_sentinel_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &s_rets1);
+            cnwow_binary_info_t tiny_bin = vm.bin;
+            tiny_bin.text_sect_size = 0x4000ULL;
+            bool sent_tiny = cnwow_is_text_decrypted_sentinel_with_reader(mock_cal_vm_read, &vm, vm.base, &tiny_bin, NULL);
+            printf("[Test 7c Sentinel]     enc=%d(rets=%u) dec=%d(rets=%u) tiny=%d\n",
+                   sent0 ? 1 : 0, s_rets0, sent1 ? 1 : 0, s_rets1, sent_tiny ? 1 : 0);
+            if (sent0 || s_rets0 != 0u || !sent1 || s_rets1 < 16u || !sent_tiny) {
+                printf("  FAIL Test 7c decryption sentinel!\n");
+                fails++;
+            }
+
+            /* 7b-1: Valid 4-thread single-pass calibration resolving BOTH overrideArchive & g_LocaleDB */
+            const uint64_t DB2_META_OFF = 0x520ULL; /* inside dconst_sect */
+            const uint64_t DB2_META_RVA = vm.bin.data_const_sect_rva + DB2_META_OFF;
+            const uint64_t LOCALE_DB_RVA = 0x508668ULL;
+            const uint64_t GUARD_RVA = 0x5115D0ULL;
+            const uint64_t CTOR_RVA = 0x10000ULL;
+            const uint64_t DB2_CTOR_RVA = 0x12000ULL;
+            const uint64_t OV_SITE_RVA = 0x180400ULL;  /* in chunk 2 (cross-thread) */
+            const uint64_t LOC_SITE_RVA = 0x050544ULL; /* in chunk 1 (different thread) */
+
+            write_u64(dcmem + DB2_META_OFF + 0x00u, vm.base + vm.bin.locale_str_rva);
+            write_u64(dcmem + DB2_META_OFF + 0x08u, 0x00000007000C3BAAULL); /* fdid=801706, field_cnt=7 */
+            write_u64(dcmem + DB2_META_OFF + 0x58u, 0x3F85ABB700000000ULL); /* table_hash=0x3F85ABB7 */
+
+            mock_cal_emit_simple_ctor(&vm, CTOR_RVA);
+            mock_cal_emit_site(&vm, OV_SITE_RVA, GUARD_RVA, 0x20u, CTOR_RVA);
+
+            /* Emit exact Retail ARM64 DB2Storage::DB2Storage(&g_LocaleDB, &DB2Meta_Locale) global ctor */
+            mock_cal_put_insn(&vm, LOC_SITE_RVA - 4, 0xd65f03c0u); /* preceding function RET */
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 0,  enc_adrp(19, LOC_SITE_RVA + 0, LOCALE_DB_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 4,  enc_add_imm(19, 19, (uint32_t)(LOCALE_DB_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 8,  enc_adrp(1, LOC_SITE_RVA + 8, DB2_META_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 12, enc_add_imm(1, 1, (uint32_t)(DB2_META_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 16, 0xaa1303e0u); /* MOV X0, X19 */
+            mock_cal_put_insn(&vm, LOC_SITE_RVA + 20, enc_bl(LOC_SITE_RVA + 20, DB2_CTOR_RVA));
+
+            cnwow_calibration_t cal;
+            bool ok7b = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal);
+            printf("[Test 7b ParallelCal]  ok=%d threads=%u uncensor=0x%llX locale_db=0x%llX(found=%d) read=%lluus scan=%lluus\n",
+                   ok7b ? 1 : 0, cal.scan_threads,
+                   (unsigned long long)cal.uncensor_rva,
+                   (unsigned long long)cal.locale_db_rva, cal.locale_db_found ? 1 : 0,
+                   (unsigned long long)cal.read_text_us, (unsigned long long)cal.scan_text_us);
+            if (!ok7b || cal.scan_threads != 4u ||
+                cal.uncensor_rva != GUARD_RVA + 0x20ULL + 0xC8ULL ||
+                !cal.locale_db_found || cal.locale_db_rva != LOCALE_DB_RVA) {
+                printf("  FAIL Test 7b-1 parallel single-pass calibration!\n");
+                fails++;
+            }
+
+            /* 7d: On-demand g_LocaleDB resolver (sidecar self-heal without overrideArchive) */
+            {
+                cnwow_binary_info_t loc_only_bin = vm.bin;
+                loc_only_bin.has_override_str = false;
+                uint64_t got_ldb = 0ULL, got_us = 0ULL;
+                bool ok7d = cnwow_resolve_locale_db_rva_with_reader(mock_cal_vm_read, &vm, vm.base, &loc_only_bin, &got_ldb, &got_us);
+                printf("[Test 7d ResolveLDB]   ok=%d rva=0x%llX (%lluus)\n",
+                       ok7d ? 1 : 0, (unsigned long long)got_ldb, (unsigned long long)got_us);
+                if (!ok7d || got_ldb != LOCALE_DB_RVA) {
+                    printf("  FAIL Test 7d on-demand g_LocaleDB resolver!\n");
+                    fails++;
+                }
+            }
+
+            /* 7b-2: Duplicate DB2Meta_Locale -> locale_db fails closed (=0) WITHOUT breaking overrideArchive! */
+            write_u64(dcmem + DB2_META_OFF + 0x200u + 0x00u, vm.base + vm.bin.locale_str_rva);
+            write_u64(dcmem + DB2_META_OFF + 0x200u + 0x08u, 0x00000007000C3BAAULL);
+            write_u64(dcmem + DB2_META_OFF + 0x200u + 0x58u, 0x3F85ABB700000000ULL);
+            cnwow_calibration_t cal_dup;
+            bool ok7b_dup = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal_dup);
+            if (!ok7b_dup || cal_dup.locale_db_found || cal_dup.locale_db_rva != 0ULL ||
+                cal_dup.uncensor_rva != GUARD_RVA + 0x20ULL + 0xC8ULL) {
+                printf("  FAIL Test 7b-2 duplicate DB2Meta_Locale must fail-closed on locale_db while keeping overrideArchive!\n");
+                fails++;
+            }
+
+            /* 7b-3: Single DB2Meta_Locale but two conflicting g_LocaleDB ctor sites -> locale_db fails closed (=0)! */
+            memset(dcmem + DB2_META_OFF + 0x200u, 0, 0x70u);
+            const uint64_t LOC_SITE2_RVA = 0x1A0544ULL;
+            const uint64_t LOCALE_DB2_RVA = 0x509778ULL;
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA - 4, 0xd65f03c0u);
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 0,  enc_adrp(19, LOC_SITE2_RVA + 0, LOCALE_DB2_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 4,  enc_add_imm(19, 19, (uint32_t)(LOCALE_DB2_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 8,  enc_adrp(1, LOC_SITE2_RVA + 8, DB2_META_RVA));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 12, enc_add_imm(1, 1, (uint32_t)(DB2_META_RVA & 0xFFFULL)));
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 16, 0xaa1303e0u);
+            mock_cal_put_insn(&vm, LOC_SITE2_RVA + 20, enc_bl(LOC_SITE2_RVA + 20, DB2_CTOR_RVA));
+            cnwow_calibration_t cal_amb;
+            bool ok7b_amb = cnwow_calibrate_scan_with_reader(mock_cal_vm_read, &vm, vm.base, &vm.bin, &cal_amb);
+            if (!ok7b_amb || cal_amb.locale_db_found || cal_amb.locale_db_rva != 0ULL ||
+                cal_amb.uncensor_rva != GUARD_RVA + 0x20ULL + 0xC8ULL) {
+                printf("  FAIL Test 7b-3 conflicting g_LocaleDB candidates must fail-closed on locale_db!\n");
+                fails++;
+            }
+
+            /* 7e (R49): Parallel text scan partial / non-contiguous / zero worker spawn accounting */
+            {
+                static const struct {
+                    bool allow[4];
+                    uint32_t expected_threads;
+                    const char *label;
+                } r49_cases[] = {
+                    { { true,  true,  true,  true  }, 4u, "4/4_full" },
+                    { { true,  true,  true,  false }, 3u, "3/4_contig" },
+                    { { true,  true,  false, false }, 2u, "2/4_contig" },
+                    { { true,  false, false, false }, 1u, "1/4_slot0" },
+                    { { false, true,  false, true  }, 2u, "2/4_noncontig_1_3" },
+                    { { false, false, false, true  }, 1u, "1/4_noncontig_slot3" },
+                    { { false, false, false, false }, 1u, "0/4_caller_fallback" },
+                };
+                int r49_ok = 1;
+                for (size_t ci = 0; ci < sizeof(r49_cases) / sizeof(r49_cases[0]); ci++) {
+                    r49_spawn_ctx_t sc;
+                    memset(&sc, 0, sizeof(sc));
+                    memcpy(sc.allow, r49_cases[ci].allow, sizeof(sc.allow));
+                    cnwow_str_ref_t refs[16];
+                    uint32_t ret_cnt = 0, failed_pg = 0, scan_th = 0;
+                    bool trunc = false;
+                    int nref = cnwow_calibrate_find_refs_with_spawner(
+                        mock_cal_vm_read, &vm, vm.base, &vm.bin,
+                        refs, 16, &ret_cnt, &trunc, &failed_pg, &scan_th,
+                        r49_spawn_fn, r49_join_fn, &sc
+                    );
+                    if (nref != 1 || refs[0].ref_rva != OV_SITE_RVA + 12ULL ||
+                        scan_th != r49_cases[ci].expected_threads || failed_pg != 0 || trunc) {
+                        printf("  FAIL Test 7e (R49 %s): nref=%d scan_th=%u (exp=%u)\n",
+                               r49_cases[ci].label, nref, scan_th, r49_cases[ci].expected_threads);
+                        r49_ok = 0;
+                        fails++;
+                    }
+                }
+                printf("[Test 7e R49 Threads]  all_7_patterns_ok=%d\n", r49_ok);
+            }
+        }
+        free(tmem);
+        free(dmem);
+        free(dcmem);
+    }
+
+    /* ---- Test 7f (R48): Exact 1:1 VM-read accounting for inline, out-of-line, short-read retry & fail ---- */
+    {
+        int r48_ok = 1;
+        /* Case 1: Inline name -> exact 1 VM read */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            m.obj_va = 0x100004000ULL;
+            m.obj_mapped_len = 0x400;
+            memcpy(m.obj_bytes + 0x88, "overrideArchive", 16);
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (!ok || m.actual_reads != 1ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-1 (R48 inline): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        /* Case 2: Out-of-line name pointer -> 1 prefix read + 1 ptr deref = 2 VM reads */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            m.obj_va = 0x100004000ULL;
+            m.obj_mapped_len = 0x400;
+            m.str_va = 0x100020000ULL;
+            m.str_mapped = true;
+            memcpy(m.str_bytes, "overrideArchive", 16);
+            write_u64(m.obj_bytes + 0x20, m.str_va);
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (!ok || m.actual_reads != 2ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-2 (R48 out-of-line): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        /* Case 3: Page-boundary short-read retry (inline name in remaining 0x200 bytes) -> 2 VM reads */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            uint64_t psz = (uint64_t)vm_page_size;
+            if (psz == 0) psz = 16384ULL;
+            m.obj_va = 0x100004000ULL + (psz - 0x200ULL);
+            m.obj_mapped_len = 0x200;
+            memcpy(m.obj_bytes + 0x88, "overrideArchive", 16);
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (!ok || m.actual_reads != 2ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-3 (R48 short-read retry): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        /* Case 4: Unmapped/failed object -> returns false AND actual_reads == reported */
+        {
+            r48_cvar_mock_t m;
+            memset(&m, 0, sizeof(m));
+            m.obj_va = 0x100004000ULL;
+            m.obj_mapped_len = 0;
+            uint64_t reported = 0;
+            bool ok = cnwow_cvar_verify_override_with_reader(r48_mock_read, &m, m.obj_va, &reported);
+            if (ok || m.actual_reads != 1ULL || reported != m.actual_reads) {
+                printf("  FAIL Test 7f-4 (R48 unmapped fail): ok=%d actual=%llu reported=%llu\n",
+                       ok ? 1 : 0, (unsigned long long)m.actual_reads, (unsigned long long)reported);
+                r48_ok = 0; fails++;
+            }
+        }
+        printf("[Test 7f R48 VMReads]  all_4_cases_ok=%d\n", r48_ok);
+    }
+
+    /* ---- Test 7g (R44-core): Dependent bucket read failure vs child branch failure vs root short read ---- */
+    {
+        const size_t SZ = 0x10000u;
+        uint8_t *amem = (uint8_t *)calloc(1, SZ);
+        if (!amem) {
+            fails++;
+        } else {
+            bfs_arena_t ar = { .base_va = 0x600008000000ULL, .mem = amem, .size = SZ };
+            uint64_t root_va = ar.base_va + 0x1000ULL;
+            uint64_t c1_va   = ar.base_va + 0x2000ULL;
+            uint64_t c2_va   = ar.base_va + 0x3000ULL;
+            uint64_t b1_va   = ar.base_va + 0x4000ULL;
+            uint64_t b2_va   = ar.base_va + 0x4100ULL;
+            uint64_t b3_va   = ar.base_va + 0x4200ULL;
+            uint64_t b1_2_va = ar.base_va + 0x4400ULL;
+            uint64_t bad_va  = ar.base_va + SZ + 0x1000ULL;
+
+            setup_b1_table(amem + 0x4000, 3, 11);
+            setup_b2_table(amem + 0x4100, true);
+            setup_b3_table(amem + 0x4200);
+            setup_b1_table(amem + 0x4400, 2, 11);
+            setup_desc_array(amem + 0x2000 + 0x98, b1_va, b2_va, b3_va, 0);
+            setup_desc_array(amem + 0x3000 + 0x98, b1_2_va, b2_va, b3_va, 0);
+
+            /* 7g-1: Both visible */
+            write_u64(amem + 0x1000 + 0x58, c1_va);
+            write_u64(amem + 0x1000 + 0x60, c2_va);
+            cnwow_retail_bfs_result_t r_both;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_both);
+
+            /* 7g-2: Child 2 unreadable -> child_read_failures == 1, count == 1 */
+            write_u64(amem + 0x1000 + 0x60, bad_va);
+            cnwow_retail_bfs_result_t r_child_fail;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_child_fail);
+
+            /* 7g-3: Child 2 readable, but its dependent bucket b2 unreadable -> dependent_read_failures == 1 */
+            write_u64(amem + 0x1000 + 0x60, c2_va);
+            setup_desc_array(amem + 0x3000 + 0x98, b1_2_va, bad_va, b3_va, 0);
+            cnwow_retail_bfs_result_t r_dep_fail;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_dep_fail);
+
+            /* 7g-4: Root near end of mapped arena (only 0x200 bytes readable) -> root_short_read == true */
+            uint64_t short_root_va = ar.base_va + SZ - 0x200ULL;
+            write_u64(amem + SZ - 0x200ULL + 0x58, c1_va);
+            cnwow_retail_bfs_result_t r_root_short;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, short_root_va, 1, 64, 1024, &r_root_short);
+
+            /* 7g-5a (Page-Edge Clamp + R57 independent VM-boundary oracle): Child placed 0x180 (384B) before
+             * unmapped arena end. Descriptor sits at +0x98..+0x108 (264B). Exact vm_page_size clamp + independent
+             * UNMAPPED boundary proof records child_page_end_clamps == 1 with child_short_reads == 0. */
+            memset(amem + SZ - 0x200ULL, 0, 0x200u);
+            uint64_t edge_child_va = ar.base_va + SZ - 0x180ULL;
+            setup_desc_array(amem + SZ - 0x180ULL + 0x98u, b1_va, b2_va, b3_va, 0);
+            write_u64(amem + 0x1000 + 0x58, edge_child_va);
+            write_u64(amem + 0x1000 + 0x60, 0ULL);
+            cnwow_retail_bfs_result_t r_page_edge;
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &ar, root_va, 1, 64, 1024, &r_page_edge);
+
+            /* 7g-5b (R57 fail-closed without boundary oracle): Legacy boolean-only walk on the exact same
+             * edge_child_va MUST NOT assume unmapped page end -> child_short_reads == 1, clamp == 0! */
+            cnwow_retail_bfs_result_t r_page_edge_nobnd;
+            cnwow_retail_bfs_walk_with_reader(bfs_arena_read, &ar, root_va, 1, 64, 1024, &r_page_edge_nobnd);
+
+            /* 7g-6 (R44-1A genuine short-read counterexample): Child placed mid-page (0x2000, page_rem=8192)
+             * where arena only exposes 512B -> MUST count child_short_reads == 1, NOT page_end_clamp! */
+            write_u64(amem + 0x1000 + 0x58, c1_va);
+            write_u64(amem + 0x1000 + 0x60, 0ULL);
+            bfs_arena_t ar_mid = { .base_va = ar.base_va, .mem = amem, .size = 0x2200u };
+            cnwow_retail_bfs_result_t r_genuine_short;
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &ar_mid, root_va, 1, 64, 1024, &r_genuine_short);
+
+            /* 7g-7 (macOS 4GB __PAGEZERO scalar regression): Real Retail g_LocaleDB contains IEEE-754
+             * float 1.0f (0x000000003F800000) at +0x90/+0xb0/+0x108/... which MUST be ignored by the
+             * native 64-bit __PAGEZERO floor (< 0x100000000ULL) with 0 child_read_failures! */
+            write_u64(amem + 0x1000 + 0x58, c1_va);
+            write_u64(amem + 0x1000 + 0x60, 0ULL);
+            write_u64(amem + 0x1000 + 0x90, 0x000000003F800000ULL);
+            write_u64(amem + 0x1000 + 0xB0, 0x000000003F400000ULL);
+            write_u64(amem + 0x1000 + 0x108, 0x00000000FFFFF000ULL);
+            cnwow_retail_bfs_result_t r_pagezero;
+            cnwow_retail_bfs_walk_with_boundary(bfs_arena_read, bfs_arena_boundary, &ar, root_va, 1, 64, 1024, &r_pagezero);
+
+            /* 7g-R57 (Exact 4-case + UNKNOWN dual-member {A,B} boundary matrix across real page boundary):
+             * Child starts 0x240 before page boundary; member A sits in Page 0 (+0x98..+0x108, inside 512B),
+             * member B sits in Page 1 (+0x260..+0x2D0, inside 1024B). */
+            uint64_t r57_psz = (uint64_t)vm_page_size;
+            if (r57_psz == 0) r57_psz = 16384ULL;
+            size_t r57_sz = (size_t)(r57_psz * 3ULL);
+            uint8_t *r57_mem = (uint8_t *)calloc(1, r57_sz);
+            uint64_t r57_base = 0x600010000000ULL;
+            uint64_t r57_root = r57_base + 0x1000ULL;
+            uint64_t r57_b1a  = r57_base + 0x2000ULL;
+            uint64_t r57_b1b  = r57_base + 0x2100ULL;
+            uint64_t r57_b2   = r57_base + 0x2200ULL;
+            uint64_t r57_b3   = r57_base + 0x2300ULL;
+            uint64_t r57_next_page = r57_base + r57_psz * 2ULL;
+            uint64_t r57_child = r57_next_page - 0x240ULL;
+            int ok_r57 = 0;
+            if (r57_mem) {
+                setup_b1_table(r57_mem + 0x2000, 3, 11);
+                setup_b1_table(r57_mem + 0x2100, 2, 11);
+                setup_b2_table(r57_mem + 0x2200, true);
+                setup_b3_table(r57_mem + 0x2300);
+                write_u64(r57_mem + 0x1000 + 0x58, r57_child);
+                setup_desc_array(r57_mem + (r57_child - r57_base) + 0x98ULL, r57_b1a, r57_b2, r57_b3, 0);
+                setup_desc_array(r57_mem + (r57_next_page - r57_base) + 0x20ULL, r57_b1b, r57_b2, r57_b3, 0);
+
+                /* Case 0: Legal page boundary (only first 2 pages mapped -> only A exists, next page UNMAPPED) */
+                r57_mock_vm_t m0 = { .arena = { r57_base, r57_mem, (size_t)(r57_psz * 2ULL) },
+                                     .fail_cross_va = 0, .inject_transient_fail = false,
+                                     .override_boundary = false, .forced_boundary = CNWOW_VM_BOUNDARY_UNKNOWN };
+                cnwow_retail_bfs_result_t c0;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m0, r57_root, 1, 64, 1024, &c0);
+
+                /* Case 1: Explicit short read (readable=0x220 < page_rem=0x240 -> 512B halving sees A, short=1) */
+                r57_mock_vm_t m1 = { .arena = { r57_base, r57_mem, (size_t)(r57_psz * 2ULL - 0x20ULL) },
+                                     .fail_cross_va = 0, .inject_transient_fail = false,
+                                     .override_boundary = true, .forced_boundary = CNWOW_VM_BOUNDARY_READABLE };
+                cnwow_retail_bfs_result_t c1;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m1, r57_root, 1, 64, 1024, &c1);
+
+                /* Case 2a: Identical {A,B} payload, next page IS mapped & readable, transient read failure blocks 1024B */
+                r57_mock_vm_t m2a = { .arena = { r57_base, r57_mem, r57_sz },
+                                      .fail_cross_va = r57_next_page, .inject_transient_fail = true,
+                                      .override_boundary = false, .forced_boundary = CNWOW_VM_BOUNDARY_UNKNOWN };
+                cnwow_retail_bfs_result_t c2a;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m2a, r57_root, 1, 64, 1024, &c2a);
+
+                /* Case 2b: Same transient read failure + boundary query itself fails (UNKNOWN) -> still fail-closed! */
+                r57_mock_vm_t m2b = m2a;
+                m2b.override_boundary = true;
+                m2b.forced_boundary = CNWOW_VM_BOUNDARY_UNKNOWN;
+                cnwow_retail_bfs_result_t c2b;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m2b, r57_root, 1, 64, 1024, &c2b);
+
+                /* Case 3: Identical {A,B} payload, all readable -> sees both A and B, clamp=0, short=0 */
+                r57_mock_vm_t m3 = m2a;
+                m3.inject_transient_fail = false;
+                cnwow_retail_bfs_result_t c3;
+                cnwow_retail_bfs_walk_with_boundary(r57_mock_read, r57_mock_boundary, &m3, r57_root, 1, 64, 1024, &c3);
+
+                ok_r57 = (c0.count == 1 && c0.child_page_end_clamps == 1 && c0.child_short_reads == 0 && c0.child_read_failures == 0 &&
+                          c1.count == 1 && c1.child_page_end_clamps == 0 && c1.child_short_reads == 1 &&
+                          c2a.count == 1 && c2a.child_page_end_clamps == 0 && c2a.child_short_reads == 1 && c2a.child_read_failures == 0 &&
+                          c2b.count == 1 && c2b.child_page_end_clamps == 0 && c2b.child_short_reads == 1 && c2b.child_read_failures == 0 &&
+                          c3.count == 2 && c3.child_page_end_clamps == 0 && c3.child_short_reads == 0 && c3.child_read_failures == 0);
+                free(r57_mem);
+            }
+
+            int ok7g = (r_both.count == 2 && r_both.child_read_failures == 0 && r_both.dependent_read_failures == 0 &&
+                        r_child_fail.count == 1 && r_child_fail.child_read_failures == 1 && r_child_fail.dependent_read_failures == 0 &&
+                        r_dep_fail.count == 1 && r_dep_fail.dependent_read_failures == 1 &&
+                        r_root_short.count == 1 && r_root_short.root_short_read &&
+                        r_page_edge.count == 1 && r_page_edge.child_page_end_clamps == 1 && r_page_edge.child_short_reads == 0 &&
+                        r_page_edge.items[0].desc_addr == edge_child_va + 0x98ULL &&
+                        r_page_edge_nobnd.count == 1 && r_page_edge_nobnd.child_page_end_clamps == 0 && r_page_edge_nobnd.child_short_reads == 1 &&
+                        r_genuine_short.child_short_reads == 1 && r_genuine_short.child_page_end_clamps == 0 &&
+                        r_pagezero.count == 1 && r_pagezero.child_read_failures == 0 &&
+                        r_pagezero.child_short_reads == 0 && r_pagezero.nodes_visited == 2ULL &&
+                        ok_r57 == 1);
+            printf("[Test 7g R44/R57 BFS]  ok=%d both=%d child_fail=%llu dep_fail=%llu root_short=%d edge_0x180=%d(clamp=%llu,short=%llu) nobnd_short=%llu mid_short=%llu pg0_cfail=%llu r57_5cases=%d\n",
+                   ok7g, r_both.count,
+                   (unsigned long long)r_child_fail.child_read_failures,
+                   (unsigned long long)r_dep_fail.dependent_read_failures,
+                   r_root_short.root_short_read ? 1 : 0,
+                   r_page_edge.count,
+                   (unsigned long long)r_page_edge.child_page_end_clamps,
+                   (unsigned long long)r_page_edge.child_short_reads,
+                   (unsigned long long)r_page_edge_nobnd.child_short_reads,
+                   (unsigned long long)r_genuine_short.child_short_reads,
+                   (unsigned long long)r_pagezero.child_read_failures,
+                   ok_r57);
+            if (!ok7g) fails++;
+            free(amem);
+        }
+    }
+
+    /* ---- Test 7h (Dim 1 / R55 / R57): Real Kernel mmap + mprotect(PROT_NONE) + munmap Guard-Page & VM-Boundary Sweep ---- */
+    {
+        cnwow_binary_info_t self_bin7h;
+        uint64_t self_base7h = 0;
+        char err7h[128] = {0}, m7h[32] = {0};
+        size_t psz = (size_t)getpagesize();
+        uint8_t *pages = (uint8_t *)mmap(NULL, psz * 2, PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+        bool page1_mapped = (pages != MAP_FAILED);
+        uint8_t *b1 = (uint8_t *)calloc(1, 256);
+        uint8_t *b1_b = (uint8_t *)calloc(1, 256);
+        uint8_t *b2 = (uint8_t *)calloc(1, 256);
+        uint8_t *b3 = (uint8_t *)calloc(1, 256);
+        mach_port_t self_task_chk = MACH_PORT_NULL;
+        kern_return_t kr_prereq = cnwow_attach_task(getpid(), &self_task_chk);
+        if (kr_prereq == KERN_SUCCESS && self_task_chk != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), self_task_chk);
+        }
+        if (pages == MAP_FAILED || !b1 || !b1_b || !b2 || !b3 ||
+            mprotect(pages + psz, psz, PROT_NONE) != 0 ||
+            !cnwow_inspect_binary_ex(argv[0], false, &self_bin7h, err7h, sizeof(err7h)) ||
+            !cnwow_get_main_base(mach_task_self(), &self_base7h, m7h, sizeof(m7h))) {
+            printf("  FAIL Test 7h setup (mmap/mprotect/binary/base)!\n");
+            fails++;
+        } else if (kr_prereq != KERN_SUCCESS) {
+            printf("  FAIL Test 7h prereq task_for_pid(self) unavailable (kr=%d): retail_planned=128 cvar_planned=109 total_planned=237 attempted=0 visited=0 passed=0 failed=0 skipped=237\n",
+                   (int)kr_prereq);
+            fails++;
+        } else {
+            setup_b2_table(b2, true);
+            setup_b3_table(b3);
+            uint64_t ldb_rva7h = (uint64_t)(uintptr_t)g_fake_locale_db - self_base7h;
+            int pos_attempted = 0, pos_visited = 0, pos_passed = 0, pos_failed = 0;
+            int neg_attempted = 0, neg_visited = 0, neg_passed = 0, neg_failed = 0;
+            int cvar_attempted = 0, cvar_passed = 0, cvar_failed = 0;
+            int fail_logs = 0;
+
+            /* R55 reverse-control check: an early capture_gap with nodes_visited==0 MUST NEVER satisfy the negative predicate! */
+            cnwow_retail_direct_t bad_rstats;
+            int bad_p = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, 0ULL, 11, &bad_rstats);
+            bool neg_ctrl_rejected = !(bad_p == 0 && bad_rstats.matched == 0 && !bad_rstats.capture_gap &&
+                                       bad_rstats.nodes_visited == 2ULL && bad_rstats.child_read_failures == 0ULL &&
+                                       bad_rstats.child_short_reads == 0ULL && bad_rstats.child_page_end_clamps == 1ULL);
+            if (!neg_ctrl_rejected || !bad_rstats.capture_gap || bad_rstats.nodes_visited != 0ULL) {
+                printf("  FAIL Test 7h R55 reverse control: bad_p=%d gap=%d visits=%llu\n",
+                       bad_p, bad_rstats.capture_gap ? 1 : 0, (unsigned long long)bad_rstats.nodes_visited);
+                fails++;
+            }
+
+            /* 1. Sweep all 128 8-byte aligned distances (8B..1024B) before real PROT_NONE page via real mach_vm_read/write */
+            for (size_t rem = 8; rem <= 1024; rem += 8) {
+                uint8_t *child = pages + psz - rem;
+                memset(child, 0, rem);
+                memset(g_fake_locale_db, 0, sizeof(g_fake_locale_db));
+                write_u64(g_fake_locale_db + 0x58, (uint64_t)(uintptr_t)child);
+                setup_b1_table(b1, 3, 3); /* unpatched value 3 -> target 11 */
+                if (rem >= 264) { /* 0x98 + 3*0x28 = 0x108 (264B) fits before PROT_NONE */
+                    setup_desc_array(child + 0x98,
+                                     (uint64_t)(uintptr_t)b1,
+                                     (uint64_t)(uintptr_t)b2,
+                                     (uint64_t)(uintptr_t)b3, 0);
+                } else if (rem >= 0x9Cu) {
+                    /* Seed partial load-factor magic 0.75f to verify parser inspects partial bytes & cleanly rejects */
+                    uint32_t lf = 0x3f400000u;
+                    memcpy(child + 0x98, &lf, sizeof(lf));
+                }
+                cnwow_retail_direct_t rstats;
+                int p = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, ldb_rva7h, 11, &rstats);
+                uint64_t expect_clamp = (rem < 1024u) ? 1ULL : 0ULL;
+                if (rem >= 264) {
+                    pos_attempted++;
+                    if (rstats.nodes_visited >= 2ULL) pos_visited++;
+                    if (!rstats.capture_gap && rstats.nodes_visited == 2ULL &&
+                        rstats.child_read_failures == 0ULL && rstats.child_short_reads == 0ULL &&
+                        rstats.child_page_end_clamps == expect_clamp &&
+                        p == 1 && rstats.matched == 1 && read_u32(b1 + 3 * 8 + 4) == 11u) {
+                        pos_passed++;
+                    } else {
+                        pos_failed++;
+                        if (fail_logs++ < 5) {
+                            printf("  FAIL Test 7h retail pos rem=%zu: p=%d m=%d vis=%llu gap=%d cf=%llu cs=%llu cl=%llu val=%u\n",
+                                   rem, p, rstats.matched, (unsigned long long)rstats.nodes_visited,
+                                   rstats.capture_gap ? 1 : 0, (unsigned long long)rstats.child_read_failures,
+                                   (unsigned long long)rstats.child_short_reads,
+                                   (unsigned long long)rstats.child_page_end_clamps, read_u32(b1 + 3 * 8 + 4));
+                        }
+                    }
+                } else {
+                    neg_attempted++;
+                    if (rstats.nodes_visited >= 2ULL) neg_visited++;
+                    if (!rstats.capture_gap && rstats.nodes_visited == 2ULL &&
+                        rstats.child_read_failures == 0ULL && rstats.child_short_reads == 0ULL &&
+                        rstats.child_page_end_clamps == 1ULL &&
+                        p == 0 && rstats.matched == 0 && read_u32(b1 + 3 * 8 + 4) == 3u) {
+                        neg_passed++;
+                    } else {
+                        neg_failed++;
+                        if (fail_logs++ < 5) {
+                            printf("  FAIL Test 7h retail neg rem=%zu: p=%d m=%d vis=%llu gap=%d cf=%llu cs=%llu cl=%llu val=%u\n",
+                                   rem, p, rstats.matched, (unsigned long long)rstats.nodes_visited,
+                                   rstats.capture_gap ? 1 : 0, (unsigned long long)rstats.child_read_failures,
+                                   (unsigned long long)rstats.child_short_reads,
+                                   (unsigned long long)rstats.child_page_end_clamps, read_u32(b1 + 3 * 8 + 4));
+                        }
+                    }
+                }
+            }
+
+            /* 2. Sweep all 109 8-byte aligned distances (160B..1024B) for CVar inline name before real PROT_NONE page */
+            for (size_t rem = 160; rem <= 1024; rem += 8) {
+                cvar_attempted++;
+                uint8_t *cobj = pages + psz - rem;
+                memset(cobj, 0, rem);
+                memcpy(cobj + 0x88, "overrideArchive", 16);
+                uint64_t vm_reads = 0;
+                bool ok_cv = cnwow_cvar_verify_override_with_reader(
+                    dim1_real_vm_read, NULL, (uint64_t)(uintptr_t)cobj, &vm_reads
+                );
+                if (ok_cv && vm_reads >= 1ULL && vm_reads <= 2ULL) {
+                    cvar_passed++;
+                } else {
+                    cvar_failed++;
+                    if (fail_logs++ < 5) {
+                        printf("  FAIL Test 7h CVar guard-page sweep at rem=%zu: ok=%d reads=%llu\n",
+                               rem, ok_cv ? 1 : 0, (unsigned long long)vm_reads);
+                    }
+                }
+            }
+
+            /* 3. R57 real-kernel live VM-map proof:
+             *    (a) Make page 1 PROT_READ|PROT_WRITE holding member B, inject transient read failure across
+             *        page 1 while querying real mach_vm_region_recurse -> MUST report READABLE & child_short_reads==1
+             *        (never misclassified as page-end clamp); once transient fault clears, sees both {A, B}.
+             *    (b) munmap(page 1) -> real unmapped hole returns UNMAPPED -> child_page_end_clamps==1, short==0. */
+            int ok_r57_live = 0;
+            mach_port_t live_t7h = MACH_PORT_NULL;
+            if (cnwow_attach_task(getpid(), &live_t7h) == KERN_SUCCESS && live_t7h != MACH_PORT_NULL) {
+                uint64_t page1_va = (uint64_t)(uintptr_t)(pages + psz);
+                cnwow_vm_boundary_t bnd_prot_none = cnwow_vm_query_page_boundary(live_t7h, page1_va);
+                if (mprotect(pages + psz, psz, PROT_READ | PROT_WRITE) == 0) {
+                    cnwow_vm_boundary_t bnd_rw = cnwow_vm_query_page_boundary(live_t7h, page1_va);
+                    uint8_t *child_ab = pages + psz - 0x180u;
+                    memset(child_ab, 0, 0x400u);
+                    memset(g_fake_locale_db, 0, sizeof(g_fake_locale_db));
+                    write_u64(g_fake_locale_db + 0x58, (uint64_t)(uintptr_t)child_ab);
+                    setup_b1_table(b1, 3, 11);
+                    setup_b1_table(b1_b, 2, 11);
+                    setup_desc_array(child_ab + 0x98u,
+                                     (uint64_t)(uintptr_t)b1, (uint64_t)(uintptr_t)b2, (uint64_t)(uintptr_t)b3, 0);
+                    setup_desc_array(pages + psz + 0x20u,
+                                     (uint64_t)(uintptr_t)b1_b, (uint64_t)(uintptr_t)b2, (uint64_t)(uintptr_t)b3, 0);
+
+                    r57_live_vm_t lvm = { .task = live_t7h, .fail_cross_va = page1_va, .inject_transient_fail = true };
+                    cnwow_retail_bfs_result_t lr_fault, lr_clean;
+                    cnwow_retail_bfs_walk_with_boundary(r57_live_read, r57_live_boundary, &lvm,
+                                                        (uint64_t)(uintptr_t)g_fake_locale_db, 1, 64, 1024, &lr_fault);
+                    lvm.inject_transient_fail = false;
+                    cnwow_retail_bfs_walk_with_boundary(r57_live_read, r57_live_boundary, &lvm,
+                                                        (uint64_t)(uintptr_t)g_fake_locale_db, 1, 64, 1024, &lr_clean);
+
+                    int ok_unmap = 0;
+                    if (munmap(pages + psz, psz) == 0) {
+                        page1_mapped = false;
+                        cnwow_vm_boundary_t bnd_hole = cnwow_vm_query_page_boundary(live_t7h, page1_va);
+                        setup_b1_table(b1, 3, 3);
+                        cnwow_retail_direct_t hr;
+                        int hp = cnwow_patch_retail_locale_direct_ex(getpid(), 0, &self_bin7h, ldb_rva7h, 11, &hr);
+                        ok_unmap = (bnd_hole == CNWOW_VM_BOUNDARY_UNMAPPED && hp == 1 && hr.matched == 1 &&
+                                    !hr.capture_gap && hr.child_page_end_clamps == 1ULL && hr.child_short_reads == 0ULL &&
+                                    read_u32(b1 + 3 * 8 + 4) == 11u);
+                    }
+                    ok_r57_live = (bnd_prot_none == CNWOW_VM_BOUNDARY_UNMAPPED &&
+                                   bnd_rw == CNWOW_VM_BOUNDARY_READABLE &&
+                                   lr_fault.count == 1 && lr_fault.child_page_end_clamps == 0ULL && lr_fault.child_short_reads == 1ULL &&
+                                   lr_clean.count == 2 && lr_clean.child_page_end_clamps == 0ULL && lr_clean.child_short_reads == 0ULL &&
+                                   ok_unmap == 1);
+                }
+                mach_port_deallocate(mach_task_self(), live_t7h);
+            }
+
+            int skipped = (96 - pos_attempted) + (32 - neg_attempted) + (109 - cvar_attempted);
+            printf("[Test 7h Dim1 GuardPg] pos=%d/%d(vis=%d,fail=%d) neg=%d/%d(vis=%d,fail=%d) cvar=%d/%d(fail=%d) skip=%d rev_ctrl=%d r57_live=%d\n",
+                   pos_passed, pos_attempted, pos_visited, pos_failed,
+                   neg_passed, neg_attempted, neg_visited, neg_failed,
+                   cvar_passed, cvar_attempted, cvar_failed, skipped, neg_ctrl_rejected ? 1 : 0, ok_r57_live);
+            if (pos_passed != 96 || pos_visited != 96 || pos_failed != 0 ||
+                neg_passed != 32 || neg_visited != 32 || neg_failed != 0 ||
+                cvar_passed != 109 || cvar_failed != 0 || skipped != 0 || !neg_ctrl_rejected || !ok_r57_live) {
+                fails++;
+            }
+        }
+        if (pages != MAP_FAILED) munmap(pages, page1_mapped ? (psz * 2) : psz);
+        free(b1); free(b1_b); free(b2); free(b3);
+    }
+
+    /* ---- Test 7i (Dim 2): Adversarial Split-Brain CVar (1.0f/0 & 0.0f/1) + Randomized Microsecond Stress ---- */
+    {
+        cnwow_binary_info_t self_bin7i;
+        uint64_t self_base7i = 0;
+        char err7i[128] = {0}, m7i[32] = {0};
+        mach_port_t t7i_chk = MACH_PORT_NULL;
+        kern_return_t kr7i = cnwow_attach_task(getpid(), &t7i_chk);
+        if (kr7i == KERN_SUCCESS && t7i_chk != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), t7i_chk);
+        }
+        if (!cnwow_inspect_binary_ex(argv[0], false, &self_bin7i, err7i, sizeof(err7i)) ||
+            !cnwow_get_main_base(mach_task_self(), &self_base7i, m7i, sizeof(m7i))) {
+            printf("  FAIL Test 7i setup!\n");
+            fails++;
+        } else if (kr7i != KERN_SUCCESS) {
+            printf("  FAIL Test 7i prereq task_for_pid(self) unavailable (kr=%d): planned=7 attempted=0 passed=0 failed=0 skipped=7\n", (int)kr7i);
+            fails++;
+        } else {
+            uint64_t def_rva7i  = (uint64_t)(uintptr_t)&g_fake_default_byte - self_base7i;
+            uint64_t slot_rva7i = (uint64_t)(uintptr_t)&g_fake_cvar_slot - self_base7i;
+            uint64_t slot_va7i  = (uint64_t)(uintptr_t)&g_fake_cvar_slot;
+
+            /* Subcase A: Split-brain readback MUST report non-zero (1), NEVER 0; non-bool Mach-O ptr MUST return -1 */
+            memset(&g_fake_cvar, 0, sizeof(g_fake_cvar));
+            memcpy(g_fake_cvar.name, "overrideArchive", 16);
+            atomic_store(&g_fake_cvar_slot, (uint64_t)(uintptr_t)&g_fake_cvar);
+
+            atomic_store(&g_fake_cvar.fval, 0x3F800000u); atomic_store(&g_fake_cvar.val, 0u);
+            int32_t rb_split_10 = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x00000000u); atomic_store(&g_fake_cvar.val, 1u);
+            int32_t rb_split_01 = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x00000000u); atomic_store(&g_fake_cvar.val, 0u);
+            int32_t rb_ok_00    = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x3F800000u); atomic_store(&g_fake_cvar.val, 1u);
+            int32_t rb_ok_11    = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+            atomic_store(&g_fake_cvar.fval, 0x07FE9250u); atomic_store(&g_fake_cvar.val, 1u);
+            int32_t rb_ptr_bad  = cnwow_int_read_cvar_int_value_at_slot(mach_task_self(), slot_va7i);
+
+            /* Subcase B: Live adversarial microsecond thread injecting consistent + split-brain waves */
+            atomic_store(&g_fake_default_byte, 0);
+            atomic_store(&g_fake_cvar_slot, 0);
+            atomic_store(&g_fake_cvar.fval, 0u);
+            atomic_store(&g_fake_cvar.val, 0u);
+            _Atomic uint64_t p1_done_ns7i = 0;
+            _Atomic uint32_t waves_done7i = 0;
+            dim2_adv_args_t adv = { &p1_done_ns7i, &waves_done7i };
+            pthread_t adv_th;
+            pthread_create(&adv_th, NULL, dim2_adversarial_cvar_thread, &adv);
+            volatile sig_atomic_t running7i = 1;
+            cnwow_pin_report_t rep7i;
+            bool ok_7i = cnwow_pin_uncensor_ex(
+                getpid(), &self_bin7i, def_rva7i, slot_rva7i,
+                3000, 1200, &running7i, on_test5j_phase1_done, &p1_done_ns7i, &rep7i
+            );
+            pthread_join(adv_th, NULL);
+
+            uint32_t final_f7i = atomic_load(&g_fake_cvar.fval);
+            uint32_t final_i7i = atomic_load(&g_fake_cvar.val);
+            uint8_t  final_d7i = atomic_load(&g_fake_default_byte);
+            uint32_t waves7i   = atomic_load(&waves_done7i);
+            int ok_all7i = (rb_split_10 == 1 && rb_split_01 == 1 && rb_ok_00 == 0 && rb_ok_11 == 1 && rb_ptr_bad == -1 &&
+                            ok_7i && rep7i.used_remap &&
+                            final_f7i == 0u && final_i7i == 0u && final_d7i == 0u &&
+                            rep7i.cvar_val_after == 0 && waves7i == 7u &&
+                            rep7i.cvar_zero_writes >= 4ULL &&
+                            rep7i.writes_ok == (rep7i.default_zero_writes + rep7i.cvar_zero_writes));
+            printf("[Test 7i Dim2 AdvCVar] ok=%d rb=(%d,%d,%d,%d,%d) waves=%u cvar_zero=%llu writes=%llu(%llu+%llu) final=(%u,%u,%u)\n",
+                   ok_all7i, rb_split_10, rb_split_01, rb_ok_00, rb_ok_11, rb_ptr_bad,
+                   waves7i,
+                   (unsigned long long)rep7i.cvar_zero_writes,
+                   (unsigned long long)rep7i.writes_ok,
+                   (unsigned long long)rep7i.default_zero_writes,
+                   (unsigned long long)rep7i.cvar_zero_writes,
+                   final_d7i, final_f7i, final_i7i);
+            if (!ok_all7i) fails++;
         }
     }
 

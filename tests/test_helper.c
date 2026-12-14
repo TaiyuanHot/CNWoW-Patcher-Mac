@@ -1,5 +1,16 @@
 #define CNWOW_HELPER_TEST 1
-#include "../helper/cnwow_helper.c"
+#include "../helper/helper_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 #include <assert.h>
 #include <sys/wait.h>
@@ -977,433 +988,227 @@ static void test_instance_lock(const char *tmpdir, const char *fake_helper_bin) 
 }
 
 static void test_retail_state_machine(void) {
-    /* 1. Cold start replay (PID 19131 scenario): raw at 3.0s, parsed #1 at 3.2s, parsed #2 late at 8.0s */
+    /* 1. Missing sidecar anchor -> one-time RESOLVE_ANCHOR self-heal; failure -> GIVE_UP */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
 
+        bool urgent = false;
+        assert(retail_plan_next(&p, 1000, &urgent) == RETAIL_PLAN_RESOLVE_ANCHOR && urgent);
+
+        p.retail_anchor_attempted = true;
+        p.retail_anchor_failed = true;
+        urgent = false;
+        assert(retail_plan_next(&p, 1020, &urgent) == RETAIL_PLAN_GIVE_UP);
+
+        /* If self-heal populated retail_locale_db_rva, switches straight into PATCH */
+        p.retail_anchor_failed = false;
+        p.retail_locale_db_rva = 0x3D68668ULL;
+        urgent = false;
+        assert(retail_plan_next(&p, 1020, &urgent) == RETAIL_PLAN_PATCH && urgent);
+    }
+
+    /* 2. Full pure g_LocaleDB lifecycle: 40ms fast cadence -> 250ms slow cadence -> direct patch
+     *    (rpatch=6 verifying) -> +1.5s clean confirm (rpatch=1 confirmed, retail_done=true) */
+    {
+        tracked_proc_t p;
+        memset(&p, 0, sizeof(p));
+        p.pid = 7700;
+        p.start_time_us = 100000ULL;
+        p.flavor = CNWOW_FLAVOR_RETAIL;
+        p.launch_ms = 1000;
+        p.retail_locale_db_rva = 0x3D68668ULL;
+        p.pin_started = true; p.pin_done = true; p.pin_ok = true; p.cvar_val_after = 0;
+
         bool urgent = false, bcast = false;
-        assert(retail_plan_next(&p, 1000, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
+        assert(retail_plan_next(&p, 1000, &urgent) == RETAIL_PLAN_PATCH && urgent);
         p.last_retail_scan_ms = 1000;
 
-        /* Within 150ms fast window: wait */
+        /* Within 40ms fast cadence: WAIT (still urgent) */
         urgent = false;
-        assert(retail_plan_next(&p, 1100, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
-
-        /* Raw copy only at t=4000 (age=3.0s) */
-        cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast) == RETAIL_EVT_RAW_ONLY);
-        assert(!p.retail_patched && !p.retail_done && p.retail_raw_seen && !bcast);
-
-        /* 1st parsed copy at t=4200 (age=3.2s): MUST NOT stop or jump straight to 1.2s blind sleep */
-        st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4200, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_patched && !p.retail_done && p.retail_parsed_peak == 1 && bcast);
-
-        /* Post-scan 250ms breather respected */
+        assert(retail_plan_next(&p, 1030, &urgent) == RETAIL_PLAN_WAIT && urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 4350, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
+        assert(retail_plan_next(&p, 1040, &urgent) == RETAIL_PLAN_PATCH && urgent);
+
+        /* Past 15s fast window: drops to 250ms slow cadence (!urgent) */
+        p.last_retail_scan_ms = 16000;
         urgent = false;
-        assert(retail_plan_next(&p, 4450, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
-
-        /* No new copy yet -> silent (no log spam), keeps listening */
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4650, &bcast) == RETAIL_EVT_NONE);
-        assert(!p.retail_done && !bcast);
-
-        /* Late cold-boot 2nd parsed copy arrives at t=9000 (4.8s after 1st parsed) */
+        assert(retail_plan_next(&p, 16200, &urgent) == RETAIL_PLAN_WAIT && !urgent);
         urgent = false;
-        assert(retail_plan_next(&p, 8800, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && urgent);
-        st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 9000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
-        assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 9000 + RETAIL_CONFIRM_DELAY_MS);
+        assert(retail_plan_next(&p, 16250, &urgent) == RETAIL_PLAN_PATCH && !urgent);
 
-        /* Confirm wait -> confirm run -> clean completion */
-        urgent = false;
-        assert(retail_plan_next(&p, 10000, &urgent, NULL) == RETAIL_PLAN_WAIT && urgent);
-        urgent = false;
-        assert(retail_plan_next(&p, 10500, &urgent, NULL) == RETAIL_PLAN_SCAN_CONFIRM && urgent);
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 10700, &bcast) == RETAIL_EVT_CONFIRM_DONE);
-        assert(p.retail_done);
+        /* Pre-population empty g_LocaleDB walk -> silent NONE */
+        cnwow_retail_direct_t empty = { .matched = 0, .nodes_visited = 1, .bytes_read = 1024 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &empty, 16251, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_patched && !p.retail_done && !bcast);
 
-        urgent = false;
-        assert(retail_plan_next(&p, 11000, &urgent, NULL) == RETAIL_PLAN_WAIT && !urgent);
-    }
-
-    /* 2. Warm start with confirm re-arm when memory is still changing */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
-
-        bool bcast = false;
-        cnwow_retail_scan_t st = { .patched = 3, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_parsed_peak == 2 && !p.retail_done && p.parsed_confirm_at_ms == 5000);
-
-        /* Confirm catches 1 extra change -> re-arms another confirm pass instead of stopping */
-        st = (cnwow_retail_scan_t){ .patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 5200, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
-        assert(!p.retail_done && p.parsed_confirm_at_ms == 6700);
-
-        /* 2nd confirm sees 0 hits (e.g. read failure) -> MUST NOT report CONFIRM_DONE (#07) */
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 6900, &bcast) == RETAIL_EVT_NONE);
-        assert(!p.retail_done && p.parsed_confirm_at_ms == 8400);
-
-        /* Valid 3rd confirm sees parsed=2, patched=0 -> cleanly finishes with CONFIRM_DONE */
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &st, 8600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
-        assert(p.retail_done);
-
-        /* Zero-hit confirm past completion deadline -> stops with CONFIRM_UNVERIFIED, broadcasts & emits rpatch=5 (R6 P2 #7) */
-        tracked_proc_t p_unv;
-        memset(&p_unv, 0, sizeof(p_unv));
-        p_unv.pid = 7701;
-        p_unv.start_time_us = 100000ULL;
-        p_unv.flavor = CNWOW_FLAVOR_RETAIL;
-        p_unv.launch_ms = 1000;
-        p_unv.pin_started = true;
-        p_unv.pin_done = true;
-        p_unv.pin_ok = true;
-        p_unv.cvar_val_after = 0;
-        st = (cnwow_retail_scan_t){ .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_INITIAL, &st, 3500, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(bcast && p_unv.retail_patched && !p_unv.retail_unverified);
-        bcast = false;
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p_unv, RETAIL_PLAN_SCAN_CONFIRM, &st,
-                                        3500 + RETAIL_COMPLETION_LIMIT_MS + 100, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-        assert(p_unv.retail_done && p_unv.retail_patched && p_unv.retail_unverified && bcast);
-        {
-            char sline[512];
-            pthread_mutex_lock(&g_lock);
-            g_uncensor_enabled = true;
-            g_proc_count = 1;
-            g_procs[0] = p_unv;
-            build_state_line_locked(sline, sizeof(sline));
-            assert(strstr(sline, "uncensor=active") != NULL);
-            assert(strstr(sline, "rstate=active") != NULL);
-            assert(strstr(sline, "rpatch=5") != NULL);
-
-            /* Dual-box Retail (1 confirmed + 1 unverified) MUST also surface rpatch=5 rather than claiming rpatch=1 */
-            tracked_proc_t p_ok = p_unv;
-            p_ok.pid = 7702;
-            p_ok.retail_unverified = false;
-            p_ok.retail_confirmed = true;
-            g_proc_count = 2;
-            g_procs[0] = p_ok;
-            g_procs[1] = p_unv;
-            build_state_line_locked(sline, sizeof(sline));
-            assert(strstr(sline, "rpatch=5") != NULL);
-            g_proc_count = 0;
-            pthread_mutex_unlock(&g_lock);
-        }
-
-        /* R6 P2 #6: Written/verifying vs confirmed vs unverified, peak drop 2->1, deadline rewrite, raw vs parsed split */
-        {
-            tracked_proc_t p6;
-            memset(&p6, 0, sizeof(p6));
-            p6.pid = 7710;
-            p6.start_time_us = 200000ULL;
-            p6.flavor = CNWOW_FLAVOR_RETAIL;
-            p6.launch_ms = 1000;
-            p6.pin_started = true; p6.pin_done = true; p6.pin_ok = true; p6.cvar_val_after = 0;
-
-            /* First match of 2 parsed tables MUST report rpatch=6 (verifying), NOT rpatch=1 */
-            cnwow_retail_scan_t s2 = { .patched = 2, .raw_patched = 0, .parsed_patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_INITIAL, &s2, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
-            assert(p6.retail_patched && !p6.retail_confirmed && !p6.retail_unverified && !p6.retail_done && bcast);
-            pthread_mutex_lock(&g_lock);
-            g_uncensor_enabled = true;
-            g_proc_count = 1;
-            g_procs[0] = p6;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "6", "retail first parsed match -> rpatch=6 verifying");
-
-            /* Confirm sees only 1 of 2 previously seen parsed tables (peak=2 -> matched=1) before deadline -> re-arm, NOT CONFIRM_DONE */
-            cnwow_retail_scan_t drop1 = { .patched = 0, .raw_patched = 0, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_CONFIRM, &drop1, 4600, &bcast) == RETAIL_EVT_NONE);
-            assert(!p6.retail_done && !p6.retail_confirmed && !p6.retail_unverified);
-            assert(p6.parsed_confirm_at_ms == 4600 + RETAIL_CONFIRM_DELAY_MS);
-
-            /* Confirm still sees only 1 of 2 tables at deadline -> CONFIRM_UNVERIFIED (rpatch=5), NOT CONFIRM_DONE */
-            assert(retail_apply_scan_result(&p6, RETAIL_PLAN_SCAN_CONFIRM, &drop1,
-                                            3000 + RETAIL_COMPLETION_LIMIT_MS + 50, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-            assert(p6.retail_done && !p6.retail_confirmed && p6.retail_unverified && bcast);
-            pthread_mutex_lock(&g_lock);
-            g_procs[0] = p6;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "5", "retail peak drop 2->1 at deadline -> rpatch=5");
-
-            /* Confirm still rewriting parsed tables at deadline -> CONFIRM_UNVERIFIED (rpatch=5), NOT CONFIRM_DONE */
-            tracked_proc_t p_rw = p6;
-            p_rw.retail_done = false; p_rw.retail_confirmed = false; p_rw.retail_unverified = false;
-            cnwow_retail_scan_t still_p = { .patched = 1, .raw_patched = 0, .parsed_patched = 1, .raw_matched = 1, .parsed_matched = 2 };
-            assert(retail_apply_scan_result(&p_rw, RETAIL_PLAN_SCAN_CONFIRM, &still_p,
-                                            3000 + RETAIL_COMPLETION_LIMIT_MS + 50, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
-            assert(p_rw.retail_done && !p_rw.retail_confirmed && p_rw.retail_unverified && bcast);
-
-            /* Separated raw vs parsed counts: raw_patched=1, parsed_patched=0 with parsed_matched==peak -> CONFIRM_DONE (rpatch=1)! */
-            tracked_proc_t p_raw_only_write = p6;
-            p_raw_only_write.retail_done = false; p_raw_only_write.retail_confirmed = false; p_raw_only_write.retail_unverified = false;
-            cnwow_retail_scan_t raw_wr = { .patched = 1, .raw_patched = 1, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-            assert(retail_apply_scan_result(&p_raw_only_write, RETAIL_PLAN_SCAN_CONFIRM, &raw_wr, 6200, &bcast) == RETAIL_EVT_CONFIRM_DONE);
-            assert(p_raw_only_write.retail_done && p_raw_only_write.retail_confirmed && !p_raw_only_write.retail_unverified && bcast);
-            pthread_mutex_lock(&g_lock);
-            g_procs[0] = p_raw_only_write;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "1", "retail confirm clean parsed + raw write -> rpatch=1");
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 0;
-            pthread_mutex_unlock(&g_lock);
-        }
-
-        /* Read-only raw beacon + runtime table write failure -> timeout log MUST blame runtime write failure, NOT raw copy! */
-        tracked_proc_t p_rawf;
-        memset(&p_rawf, 0, sizeof(p_rawf));
-        p_rawf.flavor = CNWOW_FLAVOR_RETAIL;
-        p_rawf.launch_ms = 1000;
-        st = (cnwow_retail_scan_t){
-            .patched = 0, .raw_patched = 0, .parsed_patched = 0,
-            .raw_matched = 1, .parsed_matched = 1, .write_failed = 1, .parsed_write_failed = 1
+        /* First direct hit patches 1 entry -> RETAIL_EVT_PATCHED, rpatch=6 verifying */
+        cnwow_retail_direct_t hit = {
+            .matched = 1, .patched = 1, .already_target = 0,
+            .hit_count = 1,
+            .hits = { { .val_addr = 0x600001004ULL, .desc_addr = 0x600000800ULL, .cur_val = 10u } },
+            .nodes_visited = 10, .bytes_read = 10240
         };
-        assert(retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-        assert(retail_apply_scan_result(&p_rawf, RETAIL_PLAN_SCAN_INITIAL, &st, 5000, &bcast) == RETAIL_EVT_NONE);
-        assert(p_rawf.retail_raw_seen && p_rawf.retail_write_failed);
-        {
-            char gmsg[256] = {0};
-            retail_format_give_up_log(1234, p_rawf.retail_raw_seen, p_rawf.retail_write_failed, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "原始信标") != NULL && strstr(gmsg, "运行时表写入失败") != NULL &&
-                   strstr(gmsg, "原始副本但写入失败") == NULL);
-            retail_format_give_up_log(1234, false, true, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "运行时解析表写入失败") != NULL);
-            retail_format_give_up_log(1234, true, false, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "曾检测到原始信标") != NULL && strstr(gmsg, "写入失败") == NULL);
-            retail_format_give_up_log(1234, false, false, gmsg, sizeof(gmsg));
-            assert(strstr(gmsg, "未匹配到 DB2 特征") != NULL);
-        }
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &hit, 16500, &bcast) == RETAIL_EVT_PATCHED);
+        assert(p.retail_patched && !p.retail_confirmed && !p.retail_done && bcast);
+        assert(p.retail_first_match_ms == 16500 && p.retail_confirm_at_ms == 16500 + RETAIL_CONFIRM_DELAY_MS);
+        assert(p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_PENDING);
+
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        g_proc_count = 1;
+        g_procs[0] = p;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("active", "idle", "active", "6", "direct g_LocaleDB first patch -> rpatch=6 verifying");
+
+        /* Wait until +1.5s confirm window, then clean confirm -> rpatch=1 confirmed */
+        urgent = false;
+        assert(retail_plan_next(&p, 17999, &urgent) == RETAIL_PLAN_WAIT && urgent);
+        urgent = false;
+        assert(retail_plan_next(&p, 18000, &urgent) == RETAIL_PLAN_CONFIRM && urgent);
+
+        cnwow_retail_direct_t clean = {
+            .matched = 1, .patched = 0, .already_target = 1,
+            .hit_count = 1,
+            .hits = { { .val_addr = 0x600001004ULL, .desc_addr = 0x600000800ULL, .cur_val = (uint32_t)RETAIL_TARGET_EXP } },
+            .nodes_visited = 18, .bytes_read = 18432
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean, 18001, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_done && p.retail_confirmed && !p.retail_unverified && bcast);
+        assert(p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+
+        pthread_mutex_lock(&g_lock);
+        g_procs[0] = p;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("active", "idle", "active", "1", "direct g_LocaleDB clean confirm -> rpatch=1");
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
+
+        urgent = false;
+        assert(retail_plan_next(&p, 19000, &urgent) == RETAIL_PLAN_WAIT && !urgent);
     }
 
-    /* 3. Single-copy build fallback: drops to low-power 1s cadence after 12s, stops cleanly at 25s */
+    /* 3. Confirm re-arm, R13 capture_gap/truncated guard, 15s stability cap -> rpatch=5 & dual-box aggregation */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
+        p.pid = 7701;
+        p.start_time_us = 200000ULL;
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
-
-        bool urgent = false, bcast = false;
-        cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 0, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_first_parsed_ms == 3000 && p.retail_parsed_peak == 1);
-
-        /* At since_first=12.5s (15500ms), last_end=15000 -> idle=500ms < 1000ms -> low-power wait */
-        p.last_retail_scan_end_ms = 15000;
-        urgent = false;
-        assert(retail_plan_next(&p, 15500, &urgent, NULL) == RETAIL_PLAN_WAIT && !urgent);
-        urgent = false;
-        assert(retail_plan_next(&p, 16000, &urgent, NULL) == RETAIL_PLAN_SCAN_INITIAL && !urgent);
-
-        /* At since_first=25s (28000ms) -> clean single-copy completion */
-        assert(retail_plan_next(&p, 28000, &urgent, NULL) == RETAIL_PLAN_DONE_SINGLE);
-
-        /* Without a clean rescan after the initial write, single-copy completion MUST mark unverified (rpatch=5) */
-        {
-            tracked_proc_t p_no_rescan = p;
-            p_no_rescan.pin_done = true; p_no_rescan.pin_ok = true; p_no_rescan.cvar_val_after = 0;
-            bool sb = false;
-            assert(!retail_finish_single_copy(&p_no_rescan, &sb) && sb);
-            assert(p_no_rescan.retail_done && !p_no_rescan.retail_confirmed && p_no_rescan.retail_unverified);
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 1; g_procs[0] = p_no_rescan;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "5", "1-copy without clean rescan -> rpatch=5");
-        }
-
-        /* Legitimate 1-table build: subsequent clean rescan verifies stability -> RETAIL_PLAN_DONE_SINGLE reaches rpatch=1 */
-        {
-            tracked_proc_t p_single = p;
-            p_single.pin_done = true; p_single.pin_ok = true; p_single.cvar_val_after = 0;
-            cnwow_retail_scan_t clean1 = { .patched = 0, .raw_patched = 0, .parsed_patched = 0, .raw_matched = 1, .parsed_matched = 1 };
-            assert(retail_apply_scan_result(&p_single, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_single.retail_single_verified && !p_single.retail_confirmed);
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 1; g_procs[0] = p_single;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "6", "1-copy verifying before 25s -> rpatch=6");
-            bool sb = false;
-            assert(retail_finish_single_copy(&p_single, &sb) && sb);
-            assert(p_single.retail_done && p_single.retail_confirmed && !p_single.retail_unverified);
-            pthread_mutex_lock(&g_lock);
-            g_procs[0] = p_single;
-            pthread_mutex_unlock(&g_lock);
-            assert_states("active", "idle", "active", "1", "1-copy verified clean -> rpatch=1");
-
-            /* Clean rescan too early (< RETAIL_CONFIRM_DELAY_MS = 1500ms) then table vanishes MUST still mark unverified (rpatch=5) */
-            tracked_proc_t p_early = p;
-            p_early.pin_done = true; p_early.pin_ok = true; p_early.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_early, RETAIL_PLAN_SCAN_INITIAL, &clean1, 3500, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_early.retail_single_verified);
-            cnwow_retail_scan_t gone = { .patched = 0, .raw_matched = 0, .parsed_matched = 0 };
-            assert(retail_apply_scan_result(&p_early, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_early.retail_single_verified);
-            sb = false;
-            assert(!retail_finish_single_copy(&p_early, &sb) && sb);
-            assert(p_early.retail_done && !p_early.retail_confirmed && p_early.retail_unverified);
-
-            /* Once verified clean >= 1500ms after write, unloading the login table on entering world keeps verified (rpatch=1) */
-            tracked_proc_t p_unload = p;
-            p_unload.pin_done = true; p_unload.pin_ok = true; p_unload.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_unload, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_unload.retail_single_verified);
-            assert(retail_apply_scan_result(&p_unload, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_unload.retail_single_verified);
-            sb = false;
-            assert(retail_finish_single_copy(&p_unload, &sb) && sb);
-            assert(p_unload.retail_done && p_unload.retail_confirmed && !p_unload.retail_unverified);
-
-            /* If the client later overwrites the copy (parsed_writes > 0) and it then vanishes before re-verification -> unverified (rpatch=5) */
-            tracked_proc_t p_overwrite = p;
-            p_overwrite.pin_done = true; p_overwrite.pin_ok = true; p_overwrite.cvar_val_after = 0;
-            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &clean1, 16000, &bcast) == RETAIL_EVT_NONE);
-            assert(p_overwrite.retail_single_verified);
-            cnwow_retail_scan_t rewrite1 = { .patched = 1, .raw_patched = 0, .parsed_patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &rewrite1, 20000, &bcast) == RETAIL_EVT_EXTRA_PARSED);
-            assert(!p_overwrite.retail_single_verified);
-            assert(retail_apply_scan_result(&p_overwrite, RETAIL_PLAN_SCAN_INITIAL, &gone, 27000, &bcast) == RETAIL_EVT_NONE);
-            assert(!p_overwrite.retail_single_verified);
-            sb = false;
-            assert(!retail_finish_single_copy(&p_overwrite, &sb) && sb);
-            assert(p_overwrite.retail_done && !p_overwrite.retail_confirmed && p_overwrite.retail_unverified);
-            pthread_mutex_lock(&g_lock);
-            g_proc_count = 0;
-            pthread_mutex_unlock(&g_lock);
-        }
-    }
-
-    /* 4. 2nd parsed copy arrives already matching 12.0 (patched=0, parsed=2): arms confirm without 25s wait */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
+        p.retail_locale_db_rva = 0x3D68668ULL;
+        p.pin_started = true; p.pin_done = true; p.pin_ok = true; p.cvar_val_after = 0;
 
         bool bcast = false;
-        cnwow_retail_scan_t st = { .patched = 1, .raw_matched = 1, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 3000, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        st = (cnwow_retail_scan_t){ .patched = 0, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &st, 4000, &bcast) == RETAIL_EVT_NONE);
-        assert(p.retail_parsed_peak == 2 && p.parsed_confirm_at_ms == 5500);
+        cnwow_retail_direct_t hit = {
+            .matched = 1, .patched = 1, .hit_count = 1,
+            .hits = { { .val_addr = 0x600002004ULL, .desc_addr = 0x600001800ULL, .cur_val = 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &hit, 3500, &bcast) == RETAIL_EVT_PATCHED);
+
+        /* Confirm catches a rewrite -> re-arms another +1.5s confirm */
+        cnwow_retail_direct_t rewr = {
+            .matched = 1, .patched = 1, .hit_count = 1,
+            .hits = { { .val_addr = 0x600002004ULL, .desc_addr = 0x600001800ULL, .cur_val = 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &rewr, 5000, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!p.retail_done && p.retail_confirm_at_ms == 6500 && p.retail_stability == RV_STAB_INVALIDATED);
+
+        /* R13: truncated or capture_gap confirm MUST NOT claim CONFIRM_DONE even if already_target==matched */
+        cnwow_retail_direct_t trunc = {
+            .matched = 1, .patched = 0, .already_target = 1, .truncated = true, .hit_count = 1,
+            .hits = { { .val_addr = 0x600002004ULL, .desc_addr = 0x600001800ULL, .cur_val = (uint32_t)RETAIL_TARGET_EXP } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &trunc, 6500, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_done && !p.retail_confirmed && p.retail_coverage == RV_COV_UNDECIDED);
+
+        cnwow_retail_direct_t gap = { .matched = 0, .capture_gap = true };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &gap, 8000, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+
+        /* Past 15s stability cap without clean confirm -> CONFIRM_UNVERIFIED (rpatch=5) */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &gap,
+                                          3500 + RETAIL_STABILITY_LIMIT_MS + 100, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(p.retail_done && p.retail_patched && !p.retail_confirmed && p.retail_unverified && bcast);
+
+        /* Dual-box Retail (1 confirmed + 1 unverified) MUST surface rpatch=5 rather than claiming rpatch=1 */
+        tracked_proc_t p_ok = p;
+        p_ok.pid = 7702;
+        p_ok.retail_unverified = false;
+        p_ok.retail_confirmed = true;
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        g_proc_count = 2;
+        g_procs[0] = p_ok;
+        g_procs[1] = p;
+        pthread_mutex_unlock(&g_lock);
+        assert_states("active", "idle", "active", "5", "dual-box retail 1 confirmed + 1 unverified -> rpatch=5");
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
     }
 
-    /* 5. Write failure deduplication, recovery & confirm failure */
+    /* 4. Write-fail & R47 distinct pre-write conflict fail-closed, dedup, recovery, confirm conflict & give-up logs */
     {
         tracked_proc_t p;
         memset(&p, 0, sizeof(p));
         p.flavor = CNWOW_FLAVOR_RETAIL;
         p.launch_ms = 1000;
+        p.retail_locale_db_rva = 0x3D68668ULL;
 
         bool bcast = false;
-        cnwow_retail_scan_t wf = { .parsed_matched = 1, .write_failed = 1, .parsed_write_failed = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
-        assert(p.retail_write_failed && !p.retail_patched && bcast);
-        /* Repeat failure does not flood log */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &wf, 2200, &bcast) == RETAIL_EVT_NONE);
+        cnwow_retail_direct_t wf = {
+            .matched = 1, .write_failed = 1, .hit_count = 1,
+            .hits = { { .val_addr = 0x600003004ULL, .desc_addr = 0x600002800ULL, .cur_val = 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &wf, 2000, &bcast) == RETAIL_EVT_WRITE_FAILED);
+        assert(p.retail_write_failed && !p.retail_conflict && !p.retail_patched && bcast);
+        assert(p.retail_coverage == RV_COV_CONFLICT && p.retail_stability == RV_STAB_INVALIDATED);
+        /* Repeat write failure deduplicated */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &wf, 2100, &bcast) == RETAIL_EVT_NONE);
         assert(!bcast);
-        /* Subsequent clean patch clears write_failed and advances to peak=2 */
-        cnwow_retail_scan_t ok = { .patched = 2, .raw_matched = 1, .parsed_matched = 2 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &ok, 2500, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(!p.retail_write_failed && p.retail_patched && p.retail_parsed_peak == 2 && bcast);
-        /* Confirm write failure stops scanning and flags retail_write_failed */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_CONFIRM, &wf, 4100, &bcast) == RETAIL_EVT_WRITE_FAILED);
-        assert(p.retail_write_failed && p.retail_done && bcast);
-    }
 
-    /* 6. 2-min give-up when no parsed copy ever appears */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
+        /* Subsequent clean patch recovers */
+        cnwow_retail_direct_t ok = {
+            .matched = 1, .patched = 1, .hit_count = 1,
+            .hits = { { .val_addr = 0x600003004ULL, .desc_addr = 0x600002800ULL, .cur_val = 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &ok, 2500, &bcast) == RETAIL_EVT_PATCHED);
+        assert(!p.retail_write_failed && !p.retail_conflict && p.retail_patched && bcast);
+
+        /* R47: same-address conflict (0 writes) on confirm emits distinct RETAIL_EVT_CONFLICT (NOT WRITE_FAILED!) */
+        cnwow_retail_direct_t conf = {
+            .matched = 1, .conflict = true, .hit_count = 1,
+            .hits = { { .val_addr = 0x600003004ULL, .desc_addr = 0x600002800ULL, .cur_val = 11u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &conf, 4100, &bcast) == RETAIL_EVT_CONFLICT);
+        assert(p.retail_conflict && !p.retail_write_failed && p.retail_done && bcast && p.retail_coverage == RV_COV_CONFLICT);
+
+        /* 2-min give-up when g_LocaleDB never populates */
+        tracked_proc_t p_to;
+        memset(&p_to, 0, sizeof(p_to));
+        p_to.flavor = CNWOW_FLAVOR_RETAIL;
+        p_to.launch_ms = 1000;
+        p_to.retail_locale_db_rva = 0x3D68668ULL;
         bool urgent = false;
-        assert(retail_plan_next(&p, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent, NULL) == RETAIL_PLAN_GIVE_UP);
+        assert(retail_plan_next(&p_to, 1000 + (uint64_t)RETAIL_ACTIVE_S * 1000ULL, &urgent) == RETAIL_PLAN_GIVE_UP);
+
+        /* Give-up log formatting covers all 4 terminal causes cleanly */
+        char gmsg[256] = {0};
+        retail_format_give_up_log(1234, true, false, false, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "g_LocaleDB 静态锚点") != NULL);
+        retail_format_give_up_log(1234, false, true, false, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "写入失败") != NULL);
+        retail_format_give_up_log(1234, false, false, true, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "结果冲突") != NULL && strstr(gmsg, "写入失败") == NULL);
+        retail_format_give_up_log(1234, false, false, false, gmsg, sizeof(gmsg));
+        assert(strstr(gmsg, "未出现运行时解析表") != NULL);
     }
 
-    /* 7. Near-t2 focused burst: immediate 0ms launch, 15ms cadence, 250ms full fallback, cold-boot burst & exit */
-    {
-        tracked_proc_t p;
-        memset(&p, 0, sizeof(p));
-        p.flavor = CNWOW_FLAVOR_RETAIL;
-        p.launch_ms = 1000;
-
-        bool urgent = false, near_t2 = false, bcast = false;
-        /* Cold boot: t2 read-only beacon appears late at t=16000 (age=15s > RETAIL_FAST_WINDOW_MS) with 2 raw addresses */
-        cnwow_retail_scan_t raw2 = {
-            .patched = 0, .raw_patched = 0, .parsed_patched = 0,
-            .raw_matched = 2, .parsed_matched = 0,
-            .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
-        };
-        p.last_retail_scan_ms = 15850;
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &raw2, 16000, &bcast) == RETAIL_EVT_RAW_ONLY);
-        assert(p.retail_t2_count == 2 && p.retail_t2_first_ms == 16000 && p.last_retail_full_scan_ms == 16000);
-
-        /* Immediately at t=16000 (0ms after full scan): MUST fire RETAIL_PLAN_SCAN_NEAR_T2 */
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16000, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
-
-        /* Near scan #1 finishes at 16005 with no t3 yet (raw unchanged -> silent) */
-        cnwow_retail_scan_t miss = {
-            .patched = 0, .raw_matched = 2, .parsed_matched = 0,
-            .raw_addr_count = 2, .raw_addrs = { 0x120000004ULL, 0x130000004ULL }
-        };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_NEAR_T2, &miss, 16005, &bcast) == RETAIL_EVT_NONE);
-        assert(p.retail_t2_count == 2); /* deduplicated */
-
-        /* 15ms post-scan breather */
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16015, &urgent, &near_t2) == RETAIL_PLAN_WAIT && urgent && near_t2);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16020, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
-
-        /* At t=16150 (150ms since last_retail_full_scan_ms): interleaved full-heap fallback triggers */
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16150, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && urgent && near_t2);
-
-        /* Full fallback finishes at 16410 -> immediately triggers near-t2 again (0ms delay) */
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_INITIAL, &miss, 16410, &bcast) == RETAIL_EVT_NONE);
-        assert(p.last_retail_full_scan_ms == 16410);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16410, &urgent, &near_t2) == RETAIL_PLAN_SCAN_NEAR_T2 && urgent && near_t2);
-
-        /* Near scan catches short-lived t3 at 16414 -> exits near-t2 burst immediately */
-        cnwow_retail_scan_t hit = { .patched = 1, .raw_matched = 2, .parsed_matched = 1 };
-        assert(retail_apply_scan_result(&p, RETAIL_PLAN_SCAN_NEAR_T2, &hit, 16414, &bcast) == RETAIL_EVT_FIRST_PARSED);
-        assert(p.retail_patched && p.retail_parsed_peak == 1 && bcast);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16500, &urgent, &near_t2) == RETAIL_PLAN_WAIT && urgent && !near_t2);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p, 16664, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && urgent && !near_t2);
-
-        /* Verify 6s burst expiry drops back to 3s low-power polling if t3 never arrives */
-        tracked_proc_t p2;
-        memset(&p2, 0, sizeof(p2));
-        p2.flavor = CNWOW_FLAVOR_RETAIL;
-        p2.launch_ms = 1000;
-        p2.last_retail_scan_ms = 16000;
-        assert(retail_apply_scan_result(&p2, RETAIL_PLAN_SCAN_INITIAL, &raw2, 16000, &bcast) == RETAIL_EVT_RAW_ONLY);
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p2, 16000 + RETAIL_NEAR_T2_WINDOW_MS - 1, &urgent, &near_t2) == RETAIL_PLAN_SCAN_INITIAL && near_t2);
-        p2.last_retail_scan_ms = 16000 + RETAIL_NEAR_T2_WINDOW_MS - 1;
-        urgent = near_t2 = false;
-        assert(retail_plan_next(&p2, 16000 + RETAIL_NEAR_T2_WINDOW_MS, &urgent, &near_t2) == RETAIL_PLAN_WAIT && !urgent && !near_t2);
-    }
-
-    printf("  [OK] retail cold-start / warm-start / near-t2 burst / single-copy / write-fail / give-up state machine\n");
+    printf("  [OK] retail pure g_LocaleDB state machine (self-heal / cadence / confirm / R13 conflict / give-up)\n");
 }
 
 static void test_client_uid_policy(void) {
@@ -1764,16 +1569,16 @@ static bool mock_id_cal_fail(
 }
 
 static int g_mock_retail_op_calls = 0;
-static int mock_retail_patch_full(pid_t p, uint64_t st_us, int exp, cnwow_retail_scan_t *o) {
-    (void)p; (void)st_us; (void)exp;
-    if (o) { memset(o, 0, sizeof(*o)); o->patched = 1; o->parsed_matched = 1; }
-    g_mock_retail_op_calls++;
-    return 1;
-}
-static int mock_retail_patch_near(pid_t p, uint64_t st_us, int exp,
-                                  const uint64_t *c, int n, uint64_t r, cnwow_retail_scan_t *o) {
-    (void)p; (void)st_us; (void)exp; (void)c; (void)n; (void)r;
-    if (o) { memset(o, 0, sizeof(*o)); o->patched = 1; o->parsed_matched = 1; }
+static int mock_retail_patch_direct(
+    pid_t p,
+    uint64_t st_us,
+    const cnwow_binary_info_t *bin,
+    uint64_t locale_db_rva,
+    int exp,
+    cnwow_retail_direct_t *o
+) {
+    (void)p; (void)st_us; (void)bin; (void)locale_db_rva; (void)exp;
+    if (o) { memset(o, 0, sizeof(*o)); o->matched = 1; o->patched = 1; }
     g_mock_retail_op_calls++;
     return 1;
 }
@@ -1867,14 +1672,15 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
     assert(g_id_test.pin_calls == 1 && strcmp(g_id_test.last_pinned_uuid, info_b.uuid_str) == 0);
 
     /* 6. R6 P2 #5 + Finding 02: Queued Retail task gated by BOTH live (pid, start_time_us) AND
-     *    shared binary-identity state (BIN_ID_PENDING / BIN_ID_VERIFIED / BIN_ID_REJECTED)! */
+     *    shared binary-identity state (BIN_ID_PENDING / BIN_ID_VERIFIED / BIN_ID_REJECTED) AND
+     *    valid binary + g_LocaleDB RVA! */
     {
         const retail_patch_ops_t mock_retail_ops = {
             .verify_instance = mock_id_verify_instance,
             .verify_bin_id   = is_tracked_bin_id_verified,
-            .patch_full      = mock_retail_patch_full,
-            .patch_near      = mock_retail_patch_near,
+            .patch_direct    = mock_retail_patch_direct,
         };
+        const uint64_t k_test_ldb_rva = 0x6400800ULL;
         g_mock_retail_op_calls = 0;
         g_id_test.live_pid = 8888;
         g_id_test.live_start_us = 2000000ULL; /* New instance #2 now owns PID 8888! */
@@ -1890,19 +1696,17 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(!retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
 
-        cnwow_retail_scan_t rstats;
-        uint64_t t2_center = 0x120000000ULL;
+        cnwow_retail_direct_t rstats;
         /* (a) BIN_ID_PENDING MUST block Retail execution with 0 callbacks */
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
-        /* (b) Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) MUST be rejected with 0 ops */
+        /* (b) Queued tasks from exited instance #1 (pid=8888, start=1000000ULL) or missing bin/RVA MUST be rejected with 0 ops */
         set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
-        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 1000000ULL, RETAIL_PLAN_SCAN_CONFIRM, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 0ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 1000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 0ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, NULL, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, 0ULL, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
         /* (c) Queued while BIN_ID_VERIFIED, then rejected BEFORE execution -> MUST abort with 0 callbacks */
@@ -1913,13 +1717,22 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         pthread_mutex_lock(&g_lock);
         assert(!retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-        assert(!retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 0);
 
-        /* (d) Current live & verified instance #2 proceeds cleanly */
+        /* (c2) R4 monotonic revocation: a revoked session MUST refuse resurrection via set_tracked_bin_id_state */
         set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
-        assert(retail_execute_todo_item(8888, 2000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!is_tracked_bin_id_verified(8888, 2000000ULL));
+        assert(!retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
+        assert(g_mock_retail_op_calls == 0);
+
+        /* (d) Fresh live & verified instance #2 proceeds cleanly */
+        pthread_mutex_lock(&g_lock);
+        g_procs[0].session_revoked = false;
+        g_procs[0].bin_id_state = BIN_ID_PENDING;
+        pthread_mutex_unlock(&g_lock);
+        set_tracked_bin_id_state(8888, 2000000ULL, BIN_ID_VERIFIED);
+        assert(retail_execute_todo_item(8888, 2000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_mock_retail_op_calls == 1 && rstats.patched == 1);
 
         /* (e) End-to-end Finding 02: disk=Image B vs running=Image A mismatch -> run_uncensor_target_with_ops
@@ -1945,26 +1758,57 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(g_procs[0].bin_id_state == BIN_ID_REJECTED);
         assert(!retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(!retail_execute_todo_item(8890, 3000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.pin_calls == 0 && g_id_test.calibrate_calls == 0 && g_mock_retail_op_calls == 0);
 
         /* (f) External-drive TCC positive case: disk unreadable, running Image B confirmed from VM ->
-         *     BIN_ID_VERIFIED -> Retail eligible & executes cleanly! */
+         *     BIN_ID_VERIFIED + retail_bin populated -> Retail eligible & executes cleanly! */
         g_mock_retail_op_calls = 0;
         g_id_test.pin_calls = 0;
         snprintf(g_id_test.running_fixture_path, sizeof(g_id_test.running_fixture_path), "%s", fix_b);
         pthread_mutex_lock(&g_lock);
+        g_procs[0].session_revoked = false;
         g_procs[0].bin_id_state = BIN_ID_PENDING;
         g_procs[0].pin_done = false;
         g_procs[0].pin_ok = false;
         pthread_mutex_unlock(&g_lock);
         run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, missing_disk, &mock_ops, cdir, cfile, my_uid);
         pthread_mutex_lock(&g_lock);
-        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED);
+        assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].retail_bin.valid);
         assert(retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8890, 3000000ULL, &g_procs[0].retail_bin, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.pin_calls == 1 && g_mock_retail_op_calls == 1);
+
+        /* (f2) Sidecar g_LocaleDB anchor propagation: bound sidecar populates retail_locale_db_rva on Retail,
+         *      while Forever stays strictly excluded (retail_locale_db_rva == 0) */
+        {
+            sidecar_offset_entry_t sc_b;
+            memset(&sc_b, 0, sizeof(sc_b));
+            sc_b.schema_ver = SIDECAR_SCHEMA_VER;
+            snprintf(sc_b.uuid, sizeof(sc_b.uuid), "%s", info_b.uuid_str);
+            sc_b.bound_uncensor_rva = 0x6400128ULL;
+            sc_b.bound_cvar_ptr_rva = 0x6400010ULL;
+            sc_b.locale_db_rva = k_test_ldb_rva;
+            pthread_mutex_lock(&g_lock);
+            assert(add_sidecar_offset_locked(&sc_b, NULL));
+            g_procs[0].bin_id_state = BIN_ID_PENDING;
+            g_procs[0].retail_locale_db_rva = 0ULL;
+            g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+            pthread_mutex_unlock(&g_lock);
+            run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_b, &mock_ops, cdir, cfile, my_uid);
+            pthread_mutex_lock(&g_lock);
+            assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].retail_locale_db_rva == k_test_ldb_rva);
+            g_procs[0].bin_id_state = BIN_ID_PENDING;
+            g_procs[0].retail_locale_db_rva = 0ULL;
+            g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+            pthread_mutex_unlock(&g_lock);
+            run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_FOREVER, fix_b, &mock_ops, cdir, cfile, my_uid);
+            pthread_mutex_lock(&g_lock);
+            assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].retail_locale_db_rva == 0ULL);
+            g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+            pthread_mutex_unlock(&g_lock);
+        }
 
         /* (g) Independence after identity verification: uncensor pin_target failure (AND uncached calibration
          *     business failure) MUST preserve BIN_ID_VERIFIED so Retail loading screen still executes! */
@@ -1982,7 +1826,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && g_procs[0].pin_done && !g_procs[0].pin_ok);
         assert(retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8890, 3000000ULL, &g_procs[0].retail_bin, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.pin_calls == 1 && g_mock_retail_op_calls == 1);
 
         uncensor_target_ops_t cal_fail_ops = mock_ops;
@@ -1999,9 +1843,9 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
         run_uncensor_target_with_ops(8890, 3000000ULL, CNWOW_FLAVOR_RETAIL, fix_a, &cal_fail_ops, cdir, cfile, my_uid);
         pthread_mutex_lock(&g_lock);
         assert(g_procs[0].bin_id_state == BIN_ID_VERIFIED && !g_procs[0].calibrating && g_procs[0].pin_done && !g_procs[0].pin_ok);
-        assert(retail_proc_eligible_locked(&g_procs[0]));
+        assert(g_procs[0].retail_bin.valid && retail_proc_eligible_locked(&g_procs[0]));
         pthread_mutex_unlock(&g_lock);
-        assert(retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
+        assert(retail_execute_todo_item(8890, 3000000ULL, &g_procs[0].retail_bin, k_test_ldb_rva, &mock_retail_ops, &rstats));
         assert(g_id_test.calibrate_calls == 1 && g_mock_retail_op_calls == 1);
 
         /* (h) Finding 02a: Pre-check passes (BIN_ID_VERIFIED), then subsequent re-verification discovers
@@ -2024,6 +1868,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                 snprintf(g_02a_late_fixture, sizeof(g_02a_late_fixture), "%s", fail_unreadable ? "" : other_fix);
 
                 pthread_mutex_lock(&g_lock);
+                g_procs[0].session_revoked = false;
                 g_procs[0].bin_id_state = BIN_ID_PENDING;
                 g_procs[0].calibrating = false;
                 g_procs[0].need_restart = false;
@@ -2037,8 +1882,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                 assert(g_procs[0].bin_id_state == expected_st);
                 assert(!retail_proc_eligible_locked(&g_procs[0]));
                 pthread_mutex_unlock(&g_lock);
-                assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                assert(!retail_execute_todo_item(8890, 3000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
                 assert(g_mock_retail_op_calls == 0);
             }
         }
@@ -2066,6 +1910,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                     pthread_mutex_lock(&g_lock);
                     g_procs[0].pid = 8890;
                     g_procs[0].start_time_us = 3000000ULL;
+                    g_procs[0].session_revoked = false;
                     g_procs[0].bin_id_state = BIN_ID_PENDING;
                     g_procs[0].calibrating = false;
                     g_procs[0].need_restart = false;
@@ -2083,8 +1928,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                     build_state_line_locked(st_line, sizeof(st_line));
                     pthread_mutex_unlock(&g_lock);
                     assert(strstr(st_line, "\trpatch=0\t") != NULL);
-                    assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                    assert(!retail_execute_todo_item(8890, 3000000ULL, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                    assert(!retail_execute_todo_item(8890, 3000000ULL, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
                     assert(g_mock_retail_op_calls == 0);
                 }
             }
@@ -2122,6 +1966,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                         pthread_mutex_lock(&g_lock);
                         g_procs[0].pid = spid;
                         g_procs[0].start_time_us = sstart;
+                        g_procs[0].session_revoked = false;
                         g_procs[0].bin_id_state = BIN_ID_PENDING;
                         g_procs[0].calibrating = false;
                         g_procs[0].need_restart = false;
@@ -2138,8 +1983,7 @@ static void test_running_binary_identity_and_pid_reuse(const char *tmpdir) {
                         build_state_line_locked(st_line, sizeof(st_line));
                         pthread_mutex_unlock(&g_lock);
                         assert(strstr(st_line, "\trpatch=0\t") != NULL);
-                        assert(!retail_execute_todo_item(spid, sstart, RETAIL_PLAN_SCAN_INITIAL, NULL, 0, &mock_retail_ops, &rstats));
-                        assert(!retail_execute_todo_item(spid, sstart, RETAIL_PLAN_SCAN_NEAR_T2, &t2_center, 1, &mock_retail_ops, &rstats));
+                        assert(!retail_execute_todo_item(spid, sstart, &info_b, k_test_ldb_rva, &mock_retail_ops, &rstats));
                         assert(g_mock_retail_op_calls == 0);
                     }
                     kill(spid, SIGKILL);
@@ -4202,6 +4046,1733 @@ static void test_07_nul_corrupted_cache_lines(const char *tmpdir) {
     printf("  [OK] 07 embedded-NUL cache corruption: 7 core cases x2 key shapes + CRLF/leading-NUL/1B-chunk/EIO\n");
 }
 
+static bool fail_sidecar_write_stub(const char *dir, const char *path, const char *content, size_t len, uid_t uid) {
+    (void)dir; (void)path; (void)content; (void)len; (void)uid;
+    return false;
+}
+
+static ssize_t r22_fail_eio_read(int fd, void *buf, size_t n) {
+    (void)fd; (void)buf; (void)n;
+    errno = EIO;
+    return -1;
+}
+
+static void test_sidecar_r5(const char *tmpdir) {
+    char cdir[512], mfile[600], sfile[600], cmd[700];
+    uid_t my_uid = geteuid();
+    snprintf(cdir, sizeof(cdir), "%s/cache_r5", tmpdir);
+    snprintf(mfile, sizeof(mfile), "%s/offsets.tsv", cdir);
+    snprintf(sfile, sizeof(sfile), "%s/offsets_v3.tsv", cdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", cdir, cdir, cdir);
+    assert(system(cmd) == 0);
+
+    /* 1. Main table keeps legacy 2-col & 3-col read + writes pure 3-col readable by v2.4.7 */
+    {
+        const char *seed =
+            "11111111-1111-1111-1111-111111111111\t6111111\n"
+            "22222222-2222-2222-2222-222222222222\t6222222\t6222200\n";
+        assert(atomic_write_file_in_dir(cdir, mfile, seed, strlen(seed), my_uid));
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(save_ok);
+        /* Persist dynamic entry via v3 main sync, then re-read with strict v2.4.7 2/3-col parser */
+        bool ev = false, wd = false;
+        assert(sync_and_persist_offsets_ex(cdir, mfile, my_uid, NULL, NULL,
+                                           true, "33333333-3333-3333-3333-333333333333",
+                                           0x6333333ULL, 0x6333300ULL, &ev, &wd));
+        assert(wd);
+        offset_entry_t v247_readback[MAX_OFFSETS];
+        int n247 = 0;
+        assert(read_offsets_stage_from_dir(cdir, mfile, my_uid, NULL, v247_readback, &n247) == CACHE_LOAD_OK);
+        assert(n247 >= 7); /* 4 builtins + 3 dynamic */
+    }
+
+    /* 2. Missing sidecar -> built-in Retail/Forever valid, dynamic UUID returns SIDECAR_MATCH_MISSING
+     *    (main table stays unaffected and NOT degraded!) */
+    {
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_MISSING);
+        pthread_mutex_lock(&g_lock);
+        assert(!g_cache_load_degraded);
+        assert(!g_sidecar_load_degraded);
+        sidecar_offset_entry_t got;
+        assert(lookup_sidecar_for_main_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
+                                              0x63616B8ULL, 0x6361600ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x63615D0ULL && got.locale_db_rva == 0x3D68668ULL);
+        assert(lookup_sidecar_for_main_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50",
+                                              0x632EBD8ULL, 0x632EB20ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x632EAF0ULL && got.locale_db_rva == 0ULL);
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_MISSING);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 3. Persist valid dynamic sidecar, reject orphan/mismatched persist, simulate interrupted sidecar write */
+    {
+        sidecar_offset_entry_t orphan = {
+            SIDECAR_SCHEMA_VER, "99999999-9999-9999-9999-999999999999",
+            0x6999999ULL, 0x6999900ULL, 0x69998D0ULL, 0x3999000ULL, false, SIDECAR_CLEAR_NONE
+        };
+        bool acc = true, ev = false;
+        assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &orphan, &acc, &ev));
+        assert(!acc);
+
+        sidecar_offset_entry_t good = {
+            SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333",
+            0x6333333ULL, 0x6333300ULL, 0x63332D0ULL, 0x3D70000ULL, false, SIDECAR_CLEAR_NONE
+        };
+        /* Main-updated-then-interrupted (sidecar write error): main entry stays intact! */
+        assert(!persist_sidecar_at_ex(cdir, sfile, my_uid, fail_sidecar_write_stub, &good, &acc, &ev));
+        assert(acc);
+        pthread_mutex_lock(&g_lock);
+        uint64_t mr = 0, mc = 0;
+        assert(lookup_offset_locked("33333333-3333-3333-3333-333333333333", &mr, &mc));
+        assert(mr == 0x6333333ULL && mc == 0x6333300ULL);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Clean sidecar write + reload */
+        assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &good, &acc, &ev));
+        assert(acc);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        sidecar_offset_entry_t got;
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x63332D0ULL && got.locale_db_rva == 0x3D70000ULL);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 4. Rollback to v2.4.7 -> v2.4.7 updates offsets.tsv for same UUID -> re-upgrade detects SIDECAR_MATCH_STALE! */
+    {
+        const char *rolled_main =
+            "33333333-3333-3333-3333-333333333333\t6333444\t6333400\n";
+        assert(atomic_write_file_in_dir(cdir, mfile, rolled_main, strlen(rolled_main), my_uid));
+        bool save_ok = false;
+        assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_OK);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        sidecar_offset_entry_t got;
+        /* Main entry now has 0x6333444, old sidecar was bound to 0x6333333 -> MUST reject as STALE! */
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_STALE);
+        /* Old main binding no longer in g_offsets -> NO_MAIN */
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333333ULL, 0x6333300ULL, &got) == SIDECAR_MATCH_NO_MAIN);
+        /* Pruning cleans stale/orphan entry cleanly while preserving built-ins */
+        assert(prune_orphan_sidecar_locked() == 1);
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_MISSING);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 5. Corrupt / wrong schema / extra col / built-in override / embedded-NUL fail-closed */
+    {
+        const char *bad_sidecar =
+            "v2\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\n"
+            "v4\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\n"
+            "v3\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t63333D0\t3D70000\tEXTRA\n"
+            "v3\t2457A31A-0036-32BA-AB04-B7F5F5FB60D1\t63616B8\t6361600\t1111111\t2222222\n"
+            "v3\t33333333-3333-3333-3333-333333333333\t0\t6333400\t63333D0\t3D70000\n";
+        assert(atomic_write_file_in_dir(cdir, sfile, bad_sidecar, strlen(bad_sidecar), my_uid));
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        sidecar_offset_entry_t got;
+        /* Built-in Retail sidecar MUST NOT be overridden by disk! */
+        assert(lookup_sidecar_for_main_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1",
+                                              0x63616B8ULL, 0x6361600ULL, &got) == SIDECAR_MATCH_VALID);
+        assert(got.cxa_guard_rva == 0x63615D0ULL && got.locale_db_rva == 0x3D68668ULL);
+        /* All bad rows for 3333... rejected */
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333",
+                                              0x6333444ULL, 0x6333400ULL, &got) == SIDECAR_MATCH_MISSING);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Embedded NUL in sidecar -> CACHE_LOAD_FAILED, main table stays valid! */
+        char nul_buf[128];
+        memcpy(nul_buf, "v3\t33333333-3333-3333-3333-333333333333\t6333444\t6333400\t\0" "1\t2\n", 60);
+        assert(atomic_write_file_in_dir(cdir, sfile, nul_buf, 60, my_uid));
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_FAILED);
+        pthread_mutex_lock(&g_lock);
+        assert(g_sidecar_load_degraded);
+        assert(!g_cache_load_degraded);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 6. Capacity eviction (64 entries) preserves built-in sidecar records */
+    {
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = 0;
+        sidecar_offset_entry_t b0 = { SIDECAR_SCHEMA_VER, "5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, 0x632EAF0ULL, 0ULL, false, SIDECAR_CLEAR_NONE };
+        sidecar_offset_entry_t b1 = { SIDECAR_SCHEMA_VER, "2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, 0x63615D0ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE };
+        assert(add_sidecar_offset_locked(&b0, NULL));
+        assert(add_sidecar_offset_locked(&b1, NULL));
+        bool saw_evict = false;
+        for (int i = 0; i < MAX_OFFSETS + 5; i++) {
+            sidecar_offset_entry_t e;
+            memset(&e, 0, sizeof(e));
+            e.schema_ver = SIDECAR_SCHEMA_VER;
+            snprintf(e.uuid, sizeof(e.uuid), "AA000000-0000-0000-0000-%012X", (unsigned)i);
+            e.bound_uncensor_rva = 0x6000000ULL + (uint64_t)i * 0x10ULL;
+            e.bound_cvar_ptr_rva = 0x6000008ULL;
+            e.cxa_guard_rva = 0x6000000ULL;
+            bool ev = false;
+            assert(add_sidecar_offset_locked(&e, &ev));
+            if (ev) saw_evict = true;
+        }
+        assert(saw_evict);
+        assert(g_sidecar_count == MAX_OFFSETS);
+        assert(strcmp(g_sidecar_offsets[0].uuid, b0.uuid) == 0);
+        assert(strcmp(g_sidecar_offsets[1].uuid, b1.uuid) == 0);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    /* 7 (R22): Degraded sidecar load (EIO) MUST NOT overwrite valid disk records on save, and recovers once readable */
+    {
+        pthread_mutex_lock(&g_lock);
+        g_offset_count = 0;
+        g_sidecar_count = 0;
+        g_cache_load_degraded = false;
+        g_sidecar_load_degraded = false;
+        add_offset_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, NULL);
+        add_offset_locked("22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, NULL);
+        add_offset_locked("33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, NULL);
+        pthread_mutex_unlock(&g_lock);
+
+        sidecar_offset_entry_t scA = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D68668ULL, false, SIDECAR_CLEAR_NONE };
+        sidecar_offset_entry_t scB = { SIDECAR_SCHEMA_VER, "33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, 0x6332F00ULL, 0x3D6BBBBULL, false, SIDECAR_CLEAR_NONE };
+        bool acc = false, ev = false;
+        assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scA, &acc, &ev) && acc);
+        assert(persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scB, &acc, &ev) && acc);
+
+        /* Simulate EIO on load -> g_sidecar_load_degraded = true */
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read) == CACHE_LOAD_FAILED);
+        pthread_mutex_lock(&g_lock);
+        assert(g_sidecar_load_degraded);
+        pthread_mutex_unlock(&g_lock);
+
+        /* Adding C while EIO persists: accepted in memory, MUST NOT overwrite disk (wrote == false)! */
+        sidecar_offset_entry_t scC = { SIDECAR_SCHEMA_VER, "22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, 0x6221F00ULL, 0x3D69999ULL, false, SIDECAR_CLEAR_NONE };
+        bool wrote_degraded = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scC, &acc, &ev);
+        assert(acc && !wrote_degraded);
+
+        /* R22 same-key conflict: updating A in memory during EIO MUST NOT be clobbered by older disk A on recovery! */
+        sidecar_offset_entry_t scA_new = { SIDECAR_SCHEMA_VER, "11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, 0x6110F00ULL, 0x3D6AAAAULL, false, SIDECAR_CLEAR_NONE };
+        bool wrote_a_deg = sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r22_fail_eio_read, NULL, &scA_new, &acc, &ev);
+        assert(acc && !wrote_a_deg);
+
+        /* Once disk read recovers, saving C recovers untouched disk B while keeping newer in-memory A & C! */
+        bool wrote_recovered = persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, &scC, &acc, &ev);
+        assert(acc && wrote_recovered);
+
+        /* Fresh reload from disk confirms newer A (0x3D6AAAA), untouched disk B (0x3D6BBBB), AND new C (0x3D69999) all survived */
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        assert(!g_sidecar_load_degraded);
+        sidecar_offset_entry_t gotA, gotB, gotC;
+        assert(lookup_sidecar_for_main_locked("11111111-1111-1111-1111-111111111111", 0x6111000ULL, 0x6111010ULL, &gotA) == SIDECAR_MATCH_VALID && gotA.locale_db_rva == 0x3D6AAAAULL);
+        assert(lookup_sidecar_for_main_locked("33333333-3333-3333-3333-333333333333", 0x6333000ULL, 0x6333030ULL, &gotB) == SIDECAR_MATCH_VALID && gotB.locale_db_rva == 0x3D6BBBBULL);
+        assert(lookup_sidecar_for_main_locked("22222222-2222-2222-2222-222222222222", 0x6222000ULL, 0x6222020ULL, &gotC) == SIDECAR_MATCH_VALID && gotC.locale_db_rva == 0x3D69999ULL);
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+    assert(system(cmd) == 0);
+    printf("  [OK] R5/R22 version/content-bound sidecar offsets_v3.tsv: 2/3-col rollback, EIO-preserve, stale/orphan/corrupt/NUL/evict/builtin\n");
+}
+
+static void test_result_verifier_r6_r13(void) {
+    /* 1. R13: 1 vs 1 different address */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x100CULL, 0x2000ULL, 6);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_MISMATCH && d.intersection == 0 && d.ref_only == 1 && d.cand_only == 1);
+    }
+
+    /* 2. R13: 64 vs 63 (first 63 identical) -> catches 64th diff cleanly without overflow */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        for (uint64_t i = 0; i < 64; i++) rv_hit_set_add(&a, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        for (uint64_t i = 0; i < 63; i++) rv_hit_set_add(&b, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        assert(!a.capacity_overflow && !b.capacity_overflow);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_MISMATCH && d.intersection == 63 && d.ref_only == 1 && d.cand_only == 0);
+    }
+
+    /* 3. R13: 65 vs 64 (first 64 identical) -> MUST mark capacity_overflow & RV_DIFF_UNDECIDED! */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        for (uint64_t i = 0; i < 65; i++) rv_hit_set_add(&a, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        for (uint64_t i = 0; i < 64; i++) rv_hit_set_add(&b, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        assert(a.capacity_overflow && !b.capacity_overflow);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.any_overflow_or_gap && d.verdict == RV_DIFF_UNDECIDED);
+    }
+
+    /* 4. R13: 65 vs 65 (only 65th differs) -> both overflow -> RV_DIFF_UNDECIDED */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        for (uint64_t i = 0; i < 64; i++) {
+            rv_hit_set_add(&a, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+            rv_hit_set_add(&b, 0x10000ULL + i * 8ULL, 0x20000ULL, 6);
+        }
+        rv_hit_set_add(&a, 0x90000ULL, 0x20000ULL, 6);
+        rv_hit_set_add(&b, 0x91000ULL, 0x20000ULL, 6);
+        assert(a.capacity_overflow && b.capacity_overflow);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_UNDECIDED);
+    }
+
+    /* 5. R13: Same val_addr with different cur_val OR different desc_addr -> RV_DIFF_CONTENT_CONFLICT */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1004ULL, 0x2000ULL, 11);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_CONTENT_CONFLICT && d.intersection == 1 && d.content_mismatch == 1);
+
+        rv_hit_set_init(&b, 1);
+        rv_hit_set_add(&b, 0x1004ULL, 0x3000ULL, 6);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_CONTENT_CONFLICT && d.intersection == 1 && d.content_mismatch == 1);
+
+        /* Duplicate within same set with conflicting cur_val */
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 11);
+        assert(a.same_addr_conflict);
+    }
+
+    /* 6. R13: Generation mismatch, both empty, node truncation preserving seen diffs, A/B vs A/C */
+    {
+        rv_hit_set_t a, b;
+        rv_diff_result_t d;
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 2);
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1004ULL, 0x2000ULL, 6);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.generation_mismatch && d.verdict == RV_DIFF_GEN_CONFLICT);
+
+        rv_hit_set_init(&a, 1); rv_hit_set_init(&b, 1);
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_BOTH_EMPTY_UNPROVEN);
+
+        rv_hit_set_add(&a, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&a, 0x100CULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1004ULL, 0x2000ULL, 6);
+        rv_hit_set_add(&b, 0x1014ULL, 0x2000ULL, 6); /* {A,B} vs {A,C}: same cardinality, different set */
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_MISMATCH && d.intersection == 1 && d.ref_only == 1 && d.cand_only == 1);
+
+        b.node_budget_truncated = true;
+        rv_compare_sets(&a, &b, &d);
+        assert(d.verdict == RV_DIFF_UNDECIDED && d.ref_only == 1 && d.cand_only == 1);
+    }
+
+    /* 7. R6 formal contract evaluation */
+    {
+        rv_contract_input_t in;
+        rv_contract_output_t out;
+
+        /* Revoked session -> conflict, stop immediately, no fallback */
+        memset(&in, 0, sizeof(in));
+        in.session_valid = false;
+        in.prior_confirmed = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.coverage == RV_COV_CONFLICT && out.stability == RV_STAB_INVALIDATED &&
+               out.stop_immediately && !out.allow_fallback_to_legacy && !out.allow_stop_waiting);
+
+        /* Partial hit -> allow fallback, do NOT stop waiting */
+        memset(&in, 0, sizeof(in));
+        in.session_valid = true;
+        in.sample_complete = true;
+        in.partial_subset_seen = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.coverage == RV_COV_PARTIAL && out.stability == RV_STAB_PENDING &&
+               out.allow_fallback_to_legacy && !out.allow_stop_waiting);
+
+        /* Complete + confirmed + phase ended -> stop waiting cleanly, no fallback */
+        memset(&in, 0, sizeof(in));
+        in.session_valid = true;
+        in.sample_complete = true;
+        in.expected_set_closed = true;
+        in.cand_equals_expected = true;
+        in.recheck_clean_same_gen = true;
+        in.phase_ended_or_retriggerable = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.coverage == RV_COV_COMPLETE && out.stability == RV_STAB_CONFIRMED &&
+               !out.allow_fallback_to_legacy && out.allow_stop_waiting);
+
+        /* Mutation after confirm -> invalidated, cannot stop waiting */
+        in.content_or_gen_changed = true;
+        rv_evaluate_contract(&in, &out);
+        assert(out.stability == RV_STAB_INVALIDATED && !out.allow_stop_waiting);
+    }
+
+    printf("  [OK] R6/R13 pure result_verifier: 63/64/65 overflow, content/gen conflict, empty-unproven & contract\n");
+}
+
+static bool pin_revoke_midflight_stub(
+    pid_t pid, uint64_t expected_start_us, const cnwow_binary_info_t *bin,
+    uint64_t rva, uint64_t cvar_ptr_rva, cnwow_pin_phase1_cb_t on_phase1,
+    void *cb_ctx, cnwow_pin_report_t *rep
+) {
+    (void)bin; (void)rva; (void)cvar_ptr_rva;
+    /* Revoke the instance BEFORE delivering Phase 1 callback -> callback MUST be discarded! */
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_proc_count; i++) {
+        if (g_procs[i].pid == pid && g_procs[i].start_time_us == expected_start_us) {
+            revoke_tracked_session_locked(&g_procs[i]);
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    memset(rep, 0, sizeof(*rep));
+    rep->ok = true;
+    rep->cvar_val_after = 0;
+    if (on_phase1) on_phase1(rep, cb_ctx);
+    return true;
+}
+
+static bool stub_r4_verify_true(pid_t pid, uint64_t st) { (void)pid; (void)st; return true; }
+static bool stub_r4_inspect_ok(const char *path, bool scan, cnwow_binary_info_t *out, char *err, size_t cap) {
+    (void)path; (void)scan; (void)err; (void)cap;
+    memset(out, 0, sizeof(*out));
+    out->valid = true;
+    snprintf(out->uuid_str, sizeof(out->uuid_str), "5289A0CD-ACD6-3AF0-82C4-2528928A1C50");
+    out->data_rva_start = 0x3B00000ULL;
+    out->data_rva_end   = 0x6500000ULL;
+    return true;
+}
+static bool stub_r4_inspect_running_ok(pid_t pid, uint64_t st, const char *path, bool scan,
+                                       cnwow_binary_info_t *out, char *err, size_t cap) {
+    (void)pid; (void)st;
+    return stub_r4_inspect_ok(path, scan, out, err, cap);
+}
+
+static int g_c37_cal_mode = 0; /* 0=normal, 1=revoke mid-cal, 2=remove mid-cal */
+static int g_c37_cache_writes = 0;
+static bool stub_c37_inspect_uncached(const char *path, bool find_str, cnwow_binary_info_t *out, char *err, size_t err_cap) {
+    (void)path; (void)err; (void)err_cap;
+    memset(out, 0, sizeof(*out));
+    out->valid = true;
+    snprintf(out->uuid_str, sizeof(out->uuid_str), "C3700000-0000-0000-0000-000000000001");
+    out->data_rva_start = 0x3B00000ULL;
+    out->data_rva_end   = 0x6D00000ULL;
+    out->override_str_rva = find_str ? 0x3500000ULL : 0ULL;
+    return true;
+}
+static bool stub_c37_inspect_running(pid_t pid, uint64_t start_us, const char *path, bool find_str, cnwow_binary_info_t *out, char *err, size_t err_cap) {
+    (void)pid; (void)start_us;
+    return stub_c37_inspect_uncached(path, find_str, out, err, err_cap);
+}
+static bool stub_c37_calibrate(pid_t pid, uint64_t start_us, const cnwow_binary_info_t *bin, cnwow_calibration_t *out) {
+    (void)pid; (void)start_us; (void)bin;
+    memset(out, 0, sizeof(*out));
+    out->uncensor_rva = 0x6C37000ULL;
+    out->cvar_ptr_rva = 0x6C37010ULL;
+    pthread_mutex_lock(&g_lock);
+    if (g_c37_cal_mode == 1 && g_proc_count > 0) {
+        revoke_tracked_session_locked(&g_procs[0]);
+    } else if (g_c37_cal_mode == 2) {
+        g_proc_count = 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return true;
+}
+static bool stub_c37_cache_write(const char *dir, const char *path, const char *content, size_t len, uid_t uid) {
+    g_c37_cache_writes++;
+    return atomic_write_file_in_dir(dir, path, content, len, uid);
+}
+static ssize_t stub_c45_read_eio(int fd, void *buf, size_t len) {
+    (void)fd; (void)buf; (void)len;
+    errno = EIO;
+    return -1;
+}
+static bool g_c45_read_revoked_once = false;
+static ssize_t stub_c45_cache_read_revoke(int fd, void *buf, size_t len) {
+    if (!g_c45_read_revoked_once) {
+        g_c45_read_revoked_once = true;
+        pthread_mutex_lock(&g_lock);
+        if (g_proc_count > 0) {
+            revoke_tracked_session_locked(&g_procs[0]);
+        }
+        pthread_mutex_unlock(&g_lock);
+    }
+    return read(fd, buf, len);
+}
+
+static bool log_ring_contains(const char *needle) {
+    bool found = false;
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_log_ring_count; i++) {
+        if (strstr(g_log_ring[i], needle) != NULL) { found = true; break; }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return found;
+}
+
+static void test_session_revocation_and_r12_attribution(const char *tmpdir) {
+    char cdir[512], mfile[600], cmd[700];
+    uid_t my_uid = geteuid();
+    snprintf(cdir, sizeof(cdir), "%s/cache_r4", tmpdir);
+    snprintf(mfile, sizeof(mfile), "%s/offsets.tsv", cdir);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", cdir, cdir, cdir);
+    assert(system(cmd) == 0);
+    bool save_ok = false;
+    assert(load_offsets_at_ex(cdir, mfile, my_uid, NULL, &save_ok) == CACHE_LOAD_MISSING);
+
+    /* 1. Dual Forever instances: revoking A mid-pin discards A's stale callback and leaves B untouched! */
+    pthread_mutex_lock(&g_lock);
+    g_proc_count = 2;
+    memset(g_procs, 0, sizeof(g_procs));
+    g_procs[0].pid = 7001; g_procs[0].start_time_us = 1700000001000000ULL;
+    g_procs[0].instance_id = alloc_instance_id_locked(); g_procs[0].session_gen = 1;
+    g_procs[0].flavor = CNWOW_FLAVOR_FOREVER; g_procs[0].pin_started = true; g_procs[0].cvar_val_after = -1;
+
+    g_procs[1].pid = 7002; g_procs[1].start_time_us = 1700000002000000ULL;
+    g_procs[1].instance_id = alloc_instance_id_locked(); g_procs[1].session_gen = 1;
+    g_procs[1].flavor = CNWOW_FLAVOR_FOREVER; g_procs[1].bin_id_state = BIN_ID_VERIFIED;
+    g_procs[1].pin_done = true; g_procs[1].pin_ok = true; g_procs[1].cvar_val_after = 0;
+    g_procs[1].first_effect = FIRST_EFFECT_VERIFIED;
+    assert(g_procs[0].instance_id != g_procs[1].instance_id);
+    /* Forever MUST NEVER be eligible for Retail track */
+    assert(!retail_proc_eligible_locked(&g_procs[1]));
+    pthread_mutex_unlock(&g_lock);
+
+    uncensor_target_ops_t ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.verify_instance = stub_r4_verify_true;
+    ops.inspect_disk    = stub_r4_inspect_ok;
+    ops.inspect_running = stub_r4_inspect_running_ok;
+    ops.pin_target      = pin_revoke_midflight_stub;
+
+    run_uncensor_target_with_ops(7001, 1700000001000000ULL, CNWOW_FLAVOR_FOREVER,
+                                 "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft",
+                                 &ops, cdir, mfile, my_uid);
+
+    pthread_mutex_lock(&g_lock);
+    /* A was revoked mid-flight: stale Phase 1 callback was discarded (pin_done stays false!), gen bumped */
+    assert(g_procs[0].session_revoked);
+    assert(g_procs[0].bin_id_state == BIN_ID_REJECTED);
+    assert(g_procs[0].session_gen == 2);
+    assert(!g_procs[0].pin_done && !g_procs[0].pin_ok);
+    /* B remains 100% untouched & verified */
+    assert(!g_procs[1].session_revoked);
+    assert(g_procs[1].bin_id_state == BIN_ID_VERIFIED);
+    assert(g_procs[1].pin_done && g_procs[1].pin_ok && g_procs[1].cvar_val_after == 0);
+    assert(g_procs[1].first_effect == FIRST_EFFECT_VERIFIED);
+
+    /* Retail instance becomes ineligible immediately on revocation */
+    g_procs[0].flavor = CNWOW_FLAVOR_RETAIL;
+    g_procs[0].bin_id_state = BIN_ID_VERIFIED;
+    g_procs[0].session_revoked = false;
+    assert(retail_proc_eligible_locked(&g_procs[0]));
+    revoke_tracked_session_locked(&g_procs[0]);
+    assert(!retail_proc_eligible_locked(&g_procs[0]));
+
+    /* R20: Revoking an already-verified or in-progress instance MUST immediately publish failed in BOTH v1 & v2 wire frames */
+    {
+        g_proc_count = 2;
+        memset(g_procs, 0, sizeof(g_procs));
+        /* Proc 0: previously verified active Forever */
+        g_procs[0].pid = 7101;
+        g_procs[0].instance_id = 501;
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[0].bin_id_state = BIN_ID_VERIFIED;
+        g_procs[0].pin_started = true;
+        g_procs[0].pin_done = true;
+        g_procs[0].pin_ok = true;
+        g_procs[0].cvar_val_after = 0;
+        g_procs[0].first_effect = FIRST_EFFECT_VERIFIED;
+        g_procs[0].last_confirm_epoch_s = 1700000105;
+        /* Proc 1: in-progress pinning Forever */
+        g_procs[1].pid = 7102;
+        g_procs[1].instance_id = 502;
+        g_procs[1].session_gen = 1;
+        g_procs[1].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[1].pin_started = true;
+
+        revoke_tracked_session_locked(&g_procs[0]);
+        revoke_tracked_session_locked(&g_procs[1]);
+
+        char legacy_line[512];
+        char snap_buf[SNAP_FRAME_MAX_BYTES];
+        build_state_line_locked(legacy_line, sizeof(legacy_line));
+        size_t slen = build_snapshot_frames_locked(1, snap_buf, sizeof(snap_buf));
+        assert(slen > 0);
+        assert(strstr(legacy_line, "uncensor=failed") != NULL && strstr(legacy_line, "fstate=failed") != NULL);
+        assert(strstr(snap_buf, "id=501\tflavor=forever\tstate=failed\trestart=0\treason=none\tpersisted=0\tfirst=failed\t") != NULL);
+        assert(strstr(snap_buf, "confirm_ts=0\n") != NULL);
+        assert(strstr(snap_buf, "id=502\tflavor=forever\tstate=failed\t") != NULL);
+        assert(strstr(snap_buf, "state=active") == NULL && strstr(snap_buf, "state=pinning") == NULL && strstr(snap_buf, "first=verified") == NULL);
+    }
+    pthread_mutex_unlock(&g_lock);
+    assert(!is_tracked_bin_id_verified(7001, 1700000001000000ULL));
+
+    /* R20 (C37): Calibration returning after revocation or removal MUST NOT write shared cache or log success */
+    for (int mode = 0; mode <= 2; mode++) {
+        g_c37_cal_mode = mode;
+        g_c37_cache_writes = 0;
+        char c37dir[512], c37file[600], c37cmd[700];
+        snprintf(c37dir, sizeof(c37dir), "%s/cache_c37_%d", tmpdir, mode);
+        snprintf(c37file, sizeof(c37file), "%s/offsets.tsv", c37dir);
+        snprintf(c37cmd, sizeof(c37cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", c37dir, c37dir, c37dir);
+        assert(system(c37cmd) == 0);
+        bool c37_save_ok = false;
+        assert(load_offsets_at_ex(c37dir, c37file, my_uid, NULL, &c37_save_ok) == CACHE_LOAD_MISSING);
+
+        pthread_mutex_lock(&g_lock);
+        g_log_ring_head = 0; g_log_ring_count = 0;
+        g_proc_count = 1;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_procs[0].pid = 7200 + mode;
+        g_procs[0].start_time_us = 1700000200000000ULL + (uint64_t)mode;
+        g_procs[0].instance_id = alloc_instance_id_locked();
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[0].pin_started = true;
+        pthread_mutex_unlock(&g_lock);
+
+        uncensor_target_ops_t c37ops;
+        memset(&c37ops, 0, sizeof(c37ops));
+        c37ops.verify_instance   = stub_r4_verify_true;
+        c37ops.inspect_disk      = stub_c37_inspect_uncached;
+        c37ops.inspect_running   = stub_c37_inspect_running;
+        c37ops.calibrate_running = stub_c37_calibrate;
+        c37ops.cache_write       = stub_c37_cache_write;
+
+        run_uncensor_target_with_ops(7200 + mode, 1700000200000000ULL + (uint64_t)mode, CNWOW_FLAVOR_FOREVER,
+                                     "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft",
+                                     &c37ops, c37dir, c37file, my_uid);
+
+        uint64_t got_u = 0, got_c = 0;
+        pthread_mutex_lock(&g_lock);
+        bool in_cache = lookup_offset_locked("C3700000-0000-0000-0000-000000000001", &got_u, &got_c);
+        if (mode == 0) {
+            assert(g_c37_cache_writes == 1 && in_cache && got_u == 0x6C37000ULL);
+            assert(g_procs[0].need_restart && g_procs[0].restart_reason == RESTART_REASON_NEW_BUILD_CALIBRATED);
+        } else if (mode == 1) {
+            assert(g_c37_cache_writes == 0 && !in_cache);
+            assert(g_procs[0].session_revoked && !g_procs[0].need_restart && g_procs[0].first_effect == FIRST_EFFECT_FAILED);
+        } else {
+            assert(g_c37_cache_writes == 0 && !in_cache && g_proc_count == 0);
+        }
+        pthread_mutex_unlock(&g_lock);
+        bool saw_success_log = log_ring_contains("新版本校准成功");
+        assert(mode == 0 ? saw_success_log : !saw_success_log);
+        snprintf(c37cmd, sizeof(c37cmd), "rm -rf '%s'", c37dir);
+        assert(system(c37cmd) == 0);
+    }
+
+    /* R20 (C45): Revoking instance during degraded cache disk-read recovery MUST abort in-lock before commit (0 writes, 0 cache entry, 0 success log) */
+    {
+        g_c37_cal_mode = 0;
+        g_c37_cache_writes = 0;
+        g_c45_read_revoked_once = false;
+        char c45dir[512], c45file[600], c45cmd[700];
+        snprintf(c45dir, sizeof(c45dir), "%s/cache_c45", tmpdir);
+        snprintf(c45file, sizeof(c45file), "%s/offsets.tsv", c45dir);
+        snprintf(c45cmd, sizeof(c45cmd), "rm -rf '%s' && mkdir -p '%s' && chmod 755 '%s'", c45dir, c45dir, c45dir);
+        assert(system(c45cmd) == 0);
+        const char *seed = "C4500000-0000-0000-0000-000000000001\t0x6450000\t0x6450010\n";
+        assert(atomic_write_file_in_dir(c45dir, c45file, seed, strlen(seed), my_uid));
+        bool c45_save_ok = false;
+        assert(load_offsets_at_ex(c45dir, c45file, my_uid, stub_c45_read_eio, &c45_save_ok) == CACHE_LOAD_FAILED);
+
+        pthread_mutex_lock(&g_lock);
+        g_log_ring_head = 0; g_log_ring_count = 0;
+        g_proc_count = 1;
+        memset(g_procs, 0, sizeof(g_procs));
+        g_procs[0].pid = 7245;
+        g_procs[0].start_time_us = 1700000245000000ULL;
+        g_procs[0].instance_id = alloc_instance_id_locked();
+        g_procs[0].session_gen = 1;
+        g_procs[0].flavor = CNWOW_FLAVOR_FOREVER;
+        g_procs[0].pin_started = true;
+        pthread_mutex_unlock(&g_lock);
+
+        uncensor_target_ops_t c45ops;
+        memset(&c45ops, 0, sizeof(c45ops));
+        c45ops.verify_instance   = stub_r4_verify_true;
+        c45ops.inspect_disk      = stub_c37_inspect_uncached;
+        c45ops.inspect_running   = stub_c37_inspect_running;
+        c45ops.calibrate_running = stub_c37_calibrate;
+        c45ops.cache_read        = stub_c45_cache_read_revoke;
+        c45ops.cache_write       = stub_c37_cache_write;
+
+        run_uncensor_target_with_ops(7245, 1700000245000000ULL, CNWOW_FLAVOR_FOREVER,
+                                     "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft",
+                                     &c45ops, c45dir, c45file, my_uid);
+
+        uint64_t got_u = 0, got_c = 0;
+        pthread_mutex_lock(&g_lock);
+        bool in_cache = lookup_offset_locked("C3700000-0000-0000-0000-000000000001", &got_u, &got_c);
+        bool seed_recovered = lookup_offset_locked("C4500000-0000-0000-0000-000000000001", &got_u, &got_c);
+        assert(g_c45_read_revoked_once);
+        assert(g_c37_cache_writes == 0 && !in_cache && seed_recovered);
+        assert(g_procs[0].session_revoked && !g_procs[0].need_restart && g_procs[0].first_effect == FIRST_EFFECT_FAILED);
+        pthread_mutex_unlock(&g_lock);
+        assert(!log_ring_contains("新版本校准成功"));
+        assert(!log_ring_contains("校准记录未能写入偏移缓存"));
+        snprintf(c45cmd, sizeof(c45cmd), "rm -rf '%s'", c45dir);
+        assert(system(c45cmd) == 0);
+    }
+
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cdir);
+    assert(system(cmd) == 0);
+    printf("  [OK] R4/R12/R20/C37/C45 per-instance revocation, in-lock commit gate, wire failed precedence & Forever isolation\n");
+}
+
+static uint64_t g_c21_fake_mono_ms = 50000ULL;
+static uint64_t stub_c21_mono_ms(void) { return g_c21_fake_mono_ms; }
+static int stub_c21_scan(cnwow_proc_t *out, int max_count, bool *out_bnet) {
+    if (out_bnet) *out_bnet = false;
+    if (max_count < 1) return 0;
+    memset(&out[0], 0, sizeof(out[0]));
+    out[0].pid = 8121;
+    out[0].start_time_us = 1700000812000000ULL;
+    out[0].flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(out[0].path, sizeof(out[0].path), "/Applications/World of Warcraft/_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft");
+    return 1;
+}
+static cnwow_region_t stub_c21_slow_classify(const char *path, char *out_portal, size_t cap) {
+    (void)path; (void)out_portal; (void)cap;
+    g_c21_fake_mono_ms += 6001ULL; /* Simulate 6,001ms classification delay (R18 C21) */
+    return REGION_CN;
+}
+static bool stub_c21_spawn(pid_t pid, uint64_t start_us, cnwow_flavor_t flavor, const char *path) {
+    (void)pid; (void)start_us; (void)flavor; (void)path;
+    return true;
+}
+
+static void test_protocol_v2_snapshots_and_slow_reader(void) {
+    /* 1. Dual Forever (1 active + 1 new_build_calibrated need_restart) + wseq/wage_ms + privacy + empty + tiny cap */
+    pthread_mutex_lock(&g_lock);
+    g_server_epoch = 424242ULL;
+    g_snapshot_seq = 0;
+    g_worker_tick_seq = 12;
+    uint64_t now_ms = helper_monotonic_ms();
+    g_watcher_last_tick_ms = (now_ms > 8500ULL) ? (now_ms - 8500ULL) : 1ULL;
+    g_proc_cap_exceeded = false;
+    g_proc_count = 3;
+    memset(g_procs, 0, sizeof(g_procs));
+
+    /* Unsupported flavor MUST be filtered out identically to build_state_line_locked */
+    g_procs[0].pid = 77770;
+    g_procs[0].flavor = CNWOW_FLAVOR_CLASSIC;
+    g_procs[0].unsupported_flavor_skipped = true;
+
+    /* Forever A: verified active */
+    g_procs[1].pid = 77771;
+    g_procs[1].start_time_us = 1700000100000000ULL;
+    g_procs[1].instance_id = 101;
+    g_procs[1].session_gen = 1;
+    g_procs[1].launch_epoch_s = 1700000100;
+    g_procs[1].last_confirm_epoch_s = 1700000102;
+    g_procs[1].flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(g_procs[1].path, sizeof(g_procs[1].path), "/Applications/SecretPath/World of Warcraft");
+    g_procs[1].bin_id_state = BIN_ID_VERIFIED;
+    g_procs[1].pin_done = true;
+    g_procs[1].pin_ok = true;
+    g_procs[1].cvar_val_after = 0;
+    g_procs[1].first_effect = FIRST_EFFECT_VERIFIED;
+
+    /* Forever B: newly calibrated -> need_restart with new_build_calibrated, persisted=1 */
+    g_procs[2].pid = 77772;
+    g_procs[2].start_time_us = 1700000200000000ULL;
+    g_procs[2].instance_id = 102;
+    g_procs[2].session_gen = 1;
+    g_procs[2].launch_epoch_s = 1700000200;
+    g_procs[2].last_confirm_epoch_s = 0;
+    g_procs[2].flavor = CNWOW_FLAVOR_FOREVER;
+    snprintf(g_procs[2].path, sizeof(g_procs[2].path), "/Applications/SecretPath2/World of Warcraft");
+    g_procs[2].need_restart = true;
+    g_procs[2].restart_reason = RESTART_REASON_NEW_BUILD_CALIBRATED;
+    g_procs[2].first_effect = FIRST_EFFECT_UNKNOWN;
+    g_procs[2].cal_persisted = true;
+
+    char snap[SNAP_FRAME_MAX_BYTES];
+    size_t slen = build_snapshot_frames_locked(7, snap, sizeof(snap));
+    assert(slen > 0);
+    assert(strstr(snap, "SNAP_BEGIN\tepoch=424242\tseq=7\tcount=2\tcap_trunc=0\twseq=12\twage_ms=") != NULL);
+    if (now_ms > 8500ULL) {
+        const char *wp = strstr(snap, "wage_ms=");
+        assert(wp != NULL && strtoll(wp + 8, NULL, 10) >= 8000LL);
+    }
+    assert(strstr(snap, "INST\tepoch=424242\tseq=7\tid=101\tflavor=forever\tstate=active\trestart=0\treason=none\tpersisted=0\tfirst=verified\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000100\tconfirm_ts=1700000102\n") != NULL);
+    assert(strstr(snap, "INST\tepoch=424242\tseq=7\tid=102\tflavor=forever\tstate=need_restart\trestart=1\treason=new_build_calibrated\tpersisted=1\tfirst=unknown\trpatch=na\trcov=na\trstab=na\tlaunch_ts=1700000200\tconfirm_ts=0\n") != NULL);
+    assert(strstr(snap, "SNAP_END\tepoch=424242\tseq=7\tcount=2\n") != NULL);
+    /* Privacy invariant: raw PIDs and paths MUST NOT appear in snapshot */
+    assert(strstr(snap, "77771") == NULL && strstr(snap, "77772") == NULL && strstr(snap, "SecretPath") == NULL);
+
+    /* Insufficient buffer refuses partial frame */
+    char tiny[64];
+    assert(build_snapshot_frames_locked(8, tiny, sizeof(tiny)) == 0);
+
+    /* Full MAX_PROCS (16 instances) snapshot fits atomically and marks cap_trunc=1 */
+    g_proc_count = MAX_PROCS;
+    memset(g_procs, 0, sizeof(g_procs));
+    for (int i = 0; i < MAX_PROCS; i++) {
+        g_procs[i].pid = 88000 + i;
+        g_procs[i].start_time_us = 1700001000000000ULL + (uint64_t)i * 1000000ULL;
+        g_procs[i].instance_id = 200ULL + (uint64_t)i;
+        g_procs[i].launch_epoch_s = 1700001000 + i;
+        g_procs[i].flavor = (i % 2 == 0) ? CNWOW_FLAVOR_RETAIL : CNWOW_FLAVOR_FOREVER;
+        snprintf(g_procs[i].path, sizeof(g_procs[i].path), "/Applications/PrivateCap/%d/World of Warcraft", i);
+        g_procs[i].bin_id_state = BIN_ID_VERIFIED;
+        g_procs[i].pin_done = true;
+        g_procs[i].pin_ok = true;
+        g_procs[i].cvar_val_after = 0;
+    }
+    slen = build_snapshot_frames_locked(9, snap, sizeof(snap));
+    assert(slen > 0 && slen < SNAP_FRAME_MAX_BYTES);
+    assert(strstr(snap, "SNAP_BEGIN\tepoch=424242\tseq=9\tcount=16\tcap_trunc=1\t") != NULL);
+    assert(strstr(snap, "SNAP_END\tepoch=424242\tseq=9\tcount=16\n") != NULL);
+    assert(strstr(snap, "88000") == NULL && strstr(snap, "PrivateCap") == NULL);
+
+    /* Empty snapshot emits count=0 with no INST lines */
+    g_proc_count = 0;
+    g_proc_cap_exceeded = false;
+    g_watcher_last_tick_ms = helper_monotonic_ms();
+    slen = build_snapshot_frames_locked(10, snap, sizeof(snap));
+    assert(slen > 0);
+    assert(strstr(snap, "SNAP_BEGIN\tepoch=424242\tseq=10\tcount=0\tcap_trunc=0\t") != NULL);
+    assert(strstr(snap, "INST\t") == NULL);
+    assert(strstr(snap, "SNAP_END\tepoch=424242\tseq=10\tcount=0\n") != NULL);
+    pthread_mutex_unlock(&g_lock);
+
+    /* 2. HELLO negotiation (proto=99, proto=2abc, proto=1, proto=2 no-caps, proto=2+inst_v1) & slow-reader isolation */
+    int sp_v1[2], sp_v2[2], sp_slow[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_v1) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_v2) == 0);
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_slow) == 0);
+    fcntl(sp_v1[0], F_SETFL, O_NONBLOCK);   fcntl(sp_v1[1], F_SETFL, O_NONBLOCK);
+    fcntl(sp_v2[0], F_SETFL, O_NONBLOCK);   fcntl(sp_v2[1], F_SETFL, O_NONBLOCK);
+    fcntl(sp_slow[0], F_SETFL, O_NONBLOCK); fcntl(sp_slow[1], F_SETFL, O_NONBLOCK);
+
+    pthread_mutex_lock(&g_lock);
+    g_client_count = 3;
+    memset(g_clients, 0, sizeof(g_clients));
+    g_clients[0].fd = sp_v1[0];   g_clients[0].negotiated_proto = 1;
+    g_clients[1].fd = sp_v2[0];   g_clients[1].negotiated_proto = 1;
+    g_clients[2].fd = sp_slow[0]; g_clients[2].negotiated_proto = 2; g_clients[2].caps_inst_v1 = true;
+    /* Pre-fill slow reader's outbuf near capacity so atomic snapshot cannot fit -> must mark ONLY slow dead */
+    g_clients[2].outlen = CLIENT_OUTBUF_CAP - 16;
+    pthread_mutex_unlock(&g_lock);
+
+    char rbuf[4096];
+    /* Unsupported & malformed protocol negotiation rejected cleanly */
+    handle_client_cmd(sp_v1[0], "HELLO\tproto=99\tcaps=inst_v1");
+    memset(rbuf, 0, sizeof(rbuf));
+    ssize_t rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_ERR\treason=unsupported_proto\tmin_proto=1\tmax_proto=2\n") != NULL);
+
+    handle_client_cmd(sp_v1[0], "HELLO\tproto=2abc\tcaps=inst_v1");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_ERR\treason=unsupported_proto\tmin_proto=1\tmax_proto=2\n") != NULL);
+
+    /* Explicit proto=1 negotiation succeeds and stays on legacy STATE */
+    handle_client_cmd(sp_v1[0], "HELLO\tproto=1");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_OK\tproto=1\tepoch=424242\tcaps=\n") != NULL && strstr(rbuf, "SNAP_BEGIN") == NULL);
+
+    /* Valid v2 HELLO without inst_v1 capability -> HELLO_OK without emitting SNAP_BEGIN */
+    handle_client_cmd(sp_v2[0], "HELLO\tproto=2\tcaps=");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_OK\tproto=2\tepoch=424242\tcaps=\n") != NULL && strstr(rbuf, "SNAP_BEGIN") == NULL);
+
+    /* Valid v2 HELLO opt-in -> HELLO_OK + immediate atomic snapshot */
+    handle_client_cmd(sp_v2[0], "HELLO\tproto=2\tcaps=inst_v1");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "HELLO_OK\tproto=2\tepoch=424242\tcaps=inst_v1\n") != NULL);
+    assert(strstr(rbuf, "SNAP_BEGIN\tepoch=424242\tseq=1\t") != NULL);
+    assert(strstr(rbuf, "SNAP_END\tepoch=424242\tseq=1\t") != NULL);
+
+    /* Broadcast: v1 gets legacy STATE, v2 gets seq=2 atomic snapshot, slow reader marked dead without hurting others! */
+    broadcast_state();
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strncmp(rbuf, "STATE\t", 6) == 0 && strstr(rbuf, "SNAP_BEGIN") == NULL);
+
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "SNAP_BEGIN\tepoch=424242\tseq=2\t") != NULL &&
+           strstr(rbuf, "SNAP_END\tepoch=424242\tseq=2\t") != NULL);
+
+    /* PING routing: v1 gets STATE, v2 gets seq=3 atomic snapshot */
+    handle_client_cmd(sp_v1[0], "PING");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v1[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strncmp(rbuf, "STATE\t", 6) == 0);
+
+    handle_client_cmd(sp_v2[0], "PING");
+    memset(rbuf, 0, sizeof(rbuf));
+    rn = recv(sp_v2[1], rbuf, sizeof(rbuf) - 1, 0);
+    assert(rn > 0 && strstr(rbuf, "SNAP_BEGIN\tepoch=424242\tseq=3\t") != NULL &&
+           strstr(rbuf, "SNAP_END\tepoch=424242\tseq=3\t") != NULL);
+
+    pthread_mutex_lock(&g_lock);
+    assert(!g_clients[0].dead && !g_clients[1].dead && g_clients[2].dead);
+    g_client_count = 0;
+    g_proc_count = 0;
+    g_proc_cap_exceeded = false;
+    g_worker_tick_seq = 0;
+    g_watcher_last_tick_ms = 0;
+    pthread_mutex_unlock(&g_lock);
+
+    close(sp_v1[0]); close(sp_v1[1]);
+    close(sp_v2[0]); close(sp_v2[1]);
+    close(sp_slow[0]); close(sp_slow[1]);
+
+    /* R18 (C21): Slow 6,001ms classify_region_fn in watch_step MUST stamp commit-time tick -> wage_ms == 0 */
+    {
+        g_c21_fake_mono_ms = 50000ULL;
+        g_test_monotonic_ms_fn = stub_c21_mono_ms;
+        pthread_mutex_lock(&g_lock);
+        g_proc_count = 0;
+        g_worker_tick_seq = 0;
+        g_watcher_last_tick_ms = 0;
+        g_server_epoch = 424243;
+        pthread_mutex_unlock(&g_lock);
+
+        watch_ctx_t wctx;
+        memset(&wctx, 0, sizeof(wctx));
+        watch_ops_t wops = { stub_c21_scan, stub_c21_slow_classify, stub_c21_spawn };
+        uint64_t seq_before = 0;
+        (void)watch_step(&wctx, &wops, 0, &seq_before);
+
+        char snap_c21[SNAP_FRAME_MAX_BYTES];
+        pthread_mutex_lock(&g_lock);
+        size_t n21 = build_snapshot_frames_locked(1, snap_c21, sizeof(snap_c21));
+        assert(n21 > 0);
+        assert(g_worker_tick_seq == 1 && g_watcher_last_tick_ms == 56001ULL);
+        assert(strstr(snap_c21, "\twseq=1\twage_ms=0\t") != NULL);
+        g_proc_count = 0;
+        g_worker_tick_seq = 0;
+        g_watcher_last_tick_ms = 0;
+        pthread_mutex_unlock(&g_lock);
+        g_test_monotonic_ms_fn = NULL;
+    }
+
+    printf("  [OK] R10/R11/R18(C21) C helper Protocol v2: HELLO opt-in, commit-time wseq/wage_ms, 16-inst cap, privacy & slow-reader isolation\n");
+}
+
+/* ---- R57 End-to-End BFS + Result-Verifier Mock Harness ---- */
+typedef struct {
+    uint64_t base_va;
+    uint8_t *mem;
+    size_t size;
+    uint64_t fail_cross_va;
+    bool inject_transient_fail;
+    bool override_boundary;
+    cnwow_vm_boundary_t forced_boundary;
+} r57_e2e_vm_t;
+
+static void r57_w32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+static void r57_w64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
+
+static void r57_init_b1(uint8_t *b, size_t slot, uint32_t exp_val) {
+    static const uint8_t E8[8] = { 0xFE,0xFF,0xFF,0xFF, 0,0,0,0 };
+    for (size_t i = 0; i < 8; i++) memcpy(b + i * 8, E8, 8);
+    r57_w32(b + slot * 8, 6u);
+    r57_w32(b + slot * 8 + 4, exp_val);
+}
+
+static void r57_init_b2(uint8_t *b) {
+    static const uint8_t E8[8] = { 0xFE,0xFF,0xFF,0xFF, 0,0,0,0 };
+    static const uint8_t P161[8] = { 0x10,0,0,0, 1,0,0,0 };
+    static const uint8_t P91[8]  = { 0x09,0,0,0, 1,0,0,0 };
+    for (size_t i = 0; i < 8; i++) memcpy(b + i * 8, E8, 8);
+    memcpy(b + 1 * 8, P161, 8);
+    memcpy(b + 4 * 8, P91, 8);
+}
+
+static void r57_init_b3(uint8_t *b) {
+    static const uint8_t E8[8] = { 0xFE,0xFF,0xFF,0xFF, 0,0,0,0 };
+    static const uint8_t P84[8] = { 0x08,0,0,0, 4,0,0,0 };
+    static const uint8_t P65[8] = { 0x06,0,0,0, 5,0,0,0 };
+    for (size_t i = 0; i < 8; i++) memcpy(b + i * 8, E8, 8);
+    memcpy(b + 0 * 8, P84, 8);
+    memcpy(b + 1 * 8, P65, 8);
+    r57_w32(b + 2 * 8, 1); r57_w32(b + 2 * 8 + 4, 2);
+    r57_w32(b + 3 * 8, 2); r57_w32(b + 3 * 8 + 4, 3);
+    r57_w32(b + 4 * 8, 3); r57_w32(b + 4 * 8 + 4, 4);
+    r57_w32(b + 5 * 8, 4); r57_w32(b + 5 * 8 + 4, 5);
+}
+
+static void r57_init_desc(uint8_t *d, uint64_t p0, uint64_t p1, uint64_t p2) {
+    r57_w32(d + 0x00, 0x3f400000u); r57_w32(d + 0x04, 0);
+    r57_w64(d + 0x08, 8); r57_w64(d + 0x10, p0); r57_w64(d + 0x18, 1); r57_w64(d + 0x20, 0);
+    r57_w32(d + 0x28, 0x3f400000u); r57_w32(d + 0x2C, 0);
+    r57_w64(d + 0x30, 8); r57_w64(d + 0x38, p1); r57_w64(d + 0x40, 2); r57_w64(d + 0x48, 0);
+    r57_w32(d + 0x50, 0x3f400000u); r57_w32(d + 0x54, 0);
+    r57_w64(d + 0x58, 8); r57_w64(d + 0x60, p2); r57_w64(d + 0x68, 6);
+}
+
+static bool r57_e2e_read(void *ctx, uint64_t addr, void *buf, size_t len) {
+    const r57_e2e_vm_t *m = (const r57_e2e_vm_t *)ctx;
+    if (!m || !m->mem || !buf || len == 0 || UINT64_MAX - addr < len) return false;
+    if (m->inject_transient_fail && m->fail_cross_va != 0ULL &&
+        addr + len > m->fail_cross_va && addr < m->fail_cross_va + 0x10000ULL) {
+        return false;
+    }
+    if (addr < m->base_va || addr - m->base_va > m->size || len > m->size - (addr - m->base_va)) return false;
+    memcpy(buf, m->mem + (addr - m->base_va), len);
+    return true;
+}
+
+static cnwow_vm_boundary_t r57_e2e_boundary(void *ctx, uint64_t next_page_addr) {
+    const r57_e2e_vm_t *m = (const r57_e2e_vm_t *)ctx;
+    if (!m || !m->mem) return CNWOW_VM_BOUNDARY_UNKNOWN;
+    if (m->override_boundary) return m->forced_boundary;
+    if (next_page_addr < m->base_va || next_page_addr >= m->base_va + m->size) {
+        return CNWOW_VM_BOUNDARY_UNMAPPED;
+    }
+    return CNWOW_VM_BOUNDARY_READABLE;
+}
+
+static void r57_walk_and_patch_round(r57_e2e_vm_t *vm, uint64_t root_va, bool use_boundary,
+                                     cnwow_retail_direct_t *out) {
+    memset(out, 0, sizeof(*out));
+    cnwow_retail_bfs_result_t bfs;
+    if (use_boundary) {
+        cnwow_retail_bfs_walk_with_boundary(r57_e2e_read, r57_e2e_boundary, vm, root_va, 1, 64, 1024, &bfs);
+    } else {
+        cnwow_retail_bfs_walk_with_reader(r57_e2e_read, vm, root_va, 1, 64, 1024, &bfs);
+    }
+    out->nodes_visited = bfs.nodes_visited;
+    out->bytes_read = bfs.bytes_read;
+    out->capture_gap = bfs.capture_gap;
+    out->truncated = (bfs.capacity_overflow || bfs.node_budget_truncated);
+    out->conflict = bfs.same_addr_conflict;
+    out->root_short_read = bfs.root_short_read;
+    out->dependent_read_failed = (bfs.dependent_read_failures > 0);
+    out->child_read_failures = bfs.child_read_failures;
+    out->child_short_reads = bfs.child_short_reads;
+    out->child_page_end_clamps = bfs.child_page_end_clamps;
+    out->matched = bfs.count;
+    out->hit_count = (bfs.count <= CNWOW_RETAIL_BFS_MAX_HITS) ? bfs.count : CNWOW_RETAIL_BFS_MAX_HITS;
+    uint32_t want = (uint32_t)RETAIL_TARGET_EXP;
+    for (int i = 0; i < out->hit_count; i++) {
+        out->hits[i].val_addr = bfs.items[i].val_addr;
+        out->hits[i].desc_addr = bfs.items[i].desc_addr;
+        out->hits[i].cur_val = bfs.items[i].cur_val;
+        if (!bfs.capture_gap && !bfs.same_addr_conflict) {
+            if (bfs.items[i].cur_val == want) {
+                out->already_target++;
+            } else {
+                r57_w32(vm->mem + (bfs.items[i].val_addr - vm->base_va), want);
+                out->patched++;
+            }
+        }
+    }
+}
+
+/* ---- R44 & R47 & R57: Cross-Round Member Identity Contract & Pre-Write Conflict Distinction ---- */
+static void test_r44_r47_direct_verifier(void) {
+    const uint64_t VAL_A = 0x6000010004ULL, DESC_A = 0x6000001000ULL;
+    const uint64_t VAL_B = 0x6000020004ULL, DESC_B = 0x6000002000ULL;
+    const uint64_t VAL_C = 0x6000030004ULL, DESC_C = 0x6000003000ULL;
+    const uint32_t TGT   = (uint32_t)RETAIL_TARGET_EXP;
+    bool bcast = false;
+
+    /* 1. Normal 1-item (A -> A) with proven page-end clamps (0 child_read_failures, 0 child_short_reads) -> clean CONFIRM_DONE */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 1, .patched = 1, .hit_count = 1, .child_page_end_clamps = 2,
+            .hits = { { VAL_A, DESC_A, 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t p2 = {
+            .matched = 1, .already_target = 1, .hit_count = 1, .child_page_end_clamps = 2,
+            .hits = { { VAL_A, DESC_A, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_confirmed && p.retail_done && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+    }
+
+    /* 1b. R44-1A strict counterexamples: Same set (A,B -> A,B) with child_read_failures OR child_short_reads
+     *     MUST NEVER claim RV_COV_COMPLETE / CONFIRM_DONE; repeated gaps time out honestly as CONFIRM_UNVERIFIED! */
+    for (int gap_mode = 0; gap_mode < 3; gap_mode++) {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .child_short_reads = (gap_mode == 2) ? 1ULL : 0ULL,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t p2 = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .child_read_failures = (gap_mode == 0) ? 1ULL : 0ULL,
+            .child_short_reads = (gap_mode >= 1) ? 1ULL : 0ULL,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        for (int r = 0; r < 9; r++) {
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600ULL + (uint64_t)r * 1500ULL, &bcast) == RETAIL_EVT_NONE);
+            assert(!p.retail_confirmed && !p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+        }
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 2000ULL + RETAIL_STABILITY_LIMIT_MS + 10ULL, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(!p.retail_confirmed && p.retail_unverified && p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+    }
+
+    /* 1c. R51 same-set recovery matrix: Incomplete round 1 (dep_fail, root_short, truncated, child_fail, child_short)
+     *     followed by TWO clean AB rounds -> Round 2 promotes clean baseline (gen=2, NOT yet confirmed),
+     *     Round 3 independently confirms (RV_COV_COMPLETE / RV_STAB_CONFIRMED)! */
+    for (int r51_mode = 0; r51_mode < 5; r51_mode++) {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .dependent_read_failed = (r51_mode == 0),
+            .root_short_read       = (r51_mode == 1),
+            .truncated             = (r51_mode == 2),
+            .child_read_failures   = (r51_mode == 3) ? 1ULL : 0ULL,
+            .child_short_reads     = (r51_mode == 4) ? 1ULL : 0ULL,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        assert(p.retail_baseline_incomplete && p.retail_set_gen == 1ULL && p.retail_coverage == RV_COV_UNDECIDED);
+
+        cnwow_retail_direct_t clean_ab = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        /* Round 2: first clean sample promotes baseline to gen=2 and rearms — NEVER confirms immediately! */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean_ab, 3600, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!p.retail_confirmed && !p.retail_done && !p.retail_baseline_incomplete &&
+               p.retail_set_gen == 2ULL && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_PENDING);
+
+        /* Round 3: second independent clean sample confirms cleanly */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean_ab, 5200, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_confirmed && p.retail_done && !p.retail_unverified &&
+               p.retail_set_gen == 2ULL && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+    }
+
+    /* 1d. R51 fail-closed controls: incomplete AB -> clean shrunk A MUST NOT promote/confirm;
+     *     incomplete AB -> clean AB at 15s deadline MUST timeout as unverified (never confirm without 2nd clean pass)! */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2, .dependent_read_failed = true,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t shrunk = { .matched = 1, .already_target = 1, .hit_count = 1, .hits = { { VAL_A, DESC_A, TGT } } };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &shrunk, 3600, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && p.retail_baseline_incomplete && p.retail_set_gen == 1ULL);
+
+        cnwow_retail_direct_t clean_ab = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &clean_ab, 2000ULL + RETAIL_STABILITY_LIMIT_MS + 10ULL, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(!p.retail_confirmed && p.retail_unverified && p.retail_done && p.retail_coverage != RV_COV_COMPLETE);
+    }
+
+    /* 1e. Timing boundary contract around RETAIL_STABILITY_LIMIT_MS (15,000 ms) on a shared virtual clock:
+     *     (a) Clean promote at since_first == 14,999ms (< 15,000) rearms one final check at +1,500ms (= 16,499ms),
+     *         and an already-scheduled clean check arriving at 16,499ms on an unrevoked session confirms cleanly.
+     *     (b) Same 14,999ms promote on a REVOKED session at 16,499ms NEVER confirms.
+     *     (c) Incomplete promote arriving at EXACT since_first == 15,000ms stops retrying as CONFIRM_UNVERIFIED. */
+    {
+        cnwow_retail_direct_t p1_inc = {
+            .matched = 2, .patched = 2, .hit_count = 2, .child_short_reads = 1ULL,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        cnwow_retail_direct_t clean_ab = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+
+        /* (a) 14,999ms clean promote -> rearms -> 16,499ms clean confirms */
+        tracked_proc_t pa; memset(&pa, 0, sizeof(pa));
+        pa.flavor = CNWOW_FLAVOR_RETAIL; pa.launch_ms = 1000; pa.retail_locale_db_rva = 0x3D68668ULL;
+        assert(retail_apply_direct_result(&pa, RETAIL_PLAN_PATCH, &p1_inc, 2000ULL, &bcast) == RETAIL_EVT_PATCHED);
+        uint64_t t_14999 = 2000ULL + RETAIL_STABILITY_LIMIT_MS - 1ULL;
+        assert(retail_apply_direct_result(&pa, RETAIL_PLAN_CONFIRM, &clean_ab, t_14999, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!pa.retail_confirmed && !pa.retail_done && !pa.retail_baseline_incomplete &&
+               pa.retail_confirm_at_ms == t_14999 + RETAIL_CONFIRM_DELAY_MS);
+        assert(retail_apply_direct_result(&pa, RETAIL_PLAN_CONFIRM, &clean_ab, pa.retail_confirm_at_ms, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(pa.retail_confirmed && pa.retail_done && pa.retail_coverage == RV_COV_COMPLETE && pa.retail_stability == RV_STAB_CONFIRMED);
+
+        /* (b) 14,999ms clean promote -> session revoked before final check -> NEVER confirms */
+        tracked_proc_t pb; memset(&pb, 0, sizeof(pb));
+        pb.flavor = CNWOW_FLAVOR_RETAIL; pb.launch_ms = 1000; pb.retail_locale_db_rva = 0x3D68668ULL;
+        assert(retail_apply_direct_result(&pb, RETAIL_PLAN_PATCH, &p1_inc, 2000ULL, &bcast) == RETAIL_EVT_PATCHED);
+        assert(retail_apply_direct_result(&pb, RETAIL_PLAN_CONFIRM, &clean_ab, t_14999, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        pb.session_revoked = true;
+        assert(retail_apply_direct_result(&pb, RETAIL_PLAN_CONFIRM, &clean_ab, pb.retail_confirm_at_ms, &bcast) == RETAIL_EVT_NONE);
+        assert(!pb.retail_confirmed && pb.retail_done && pb.retail_coverage == RV_COV_CONFLICT && pb.retail_stability == RV_STAB_UNCHECKED);
+
+        /* (c) Exact 15,000ms still unconfirmed -> terminates as CONFIRM_UNVERIFIED */
+        tracked_proc_t pc; memset(&pc, 0, sizeof(pc));
+        pc.flavor = CNWOW_FLAVOR_RETAIL; pc.launch_ms = 1000; pc.retail_locale_db_rva = 0x3D68668ULL;
+        assert(retail_apply_direct_result(&pc, RETAIL_PLAN_PATCH, &p1_inc, 2000ULL, &bcast) == RETAIL_EVT_PATCHED);
+        uint64_t t_15000 = 2000ULL + RETAIL_STABILITY_LIMIT_MS;
+        assert(retail_apply_direct_result(&pc, RETAIL_PLAN_CONFIRM, &clean_ab, t_15000, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(!pc.retail_confirmed && pc.retail_unverified && pc.retail_done);
+    }
+
+    /* 1f. R57 End-to-End 4-Case + UNKNOWN + Recovery Matrix (real BFS walk -> real retail_apply_direct_result):
+     *     Same dual-member {A,B} layout across a real vm_page_size boundary!
+     *     Case 0 (legal page end, {A}, UNMAPPED):      clamp=1, short=0 -> confirmed=1, RV_COV_COMPLETE
+     *     Case 1 (explicit short read, {A,B}):         clamp=0, short=1 -> confirmed=0, NOT complete
+     *     Case 2a (2x transient read fail, READABLE):  clamp=0, short=1 -> confirmed=0, NOT complete
+     *     Case 2b (2x transient read fail, UNKNOWN):   clamp=0, short=1 -> confirmed=0, NOT complete
+     *     Case 2c (legacy boolean-only walk):          clamp=0, short=1 -> confirmed=0, NOT complete
+     *     Case 2a Recovery (rounds 3 & 4 clean {A,B}): round 3 REARMED (patches B), round 4 CONFIRM_DONE ({A,B})
+     *     Case 3 (all readable {A,B}):                 clamp=0, short=0 -> confirmed=1, RV_COV_COMPLETE */
+    {
+        uint64_t psz = (uint64_t)vm_page_size;
+        if (psz == 0) psz = 16384ULL;
+        size_t msz = (size_t)(psz * 3ULL);
+        uint8_t *mem = (uint8_t *)calloc(1, msz);
+        assert(mem != NULL);
+        uint64_t bva = 0x600020000000ULL;
+        uint64_t root_va = bva + 0x1000ULL;
+        uint64_t b1a_va  = bva + 0x2000ULL;
+        uint64_t b1b_va  = bva + 0x2100ULL;
+        uint64_t b2_va   = bva + 0x2200ULL;
+        uint64_t b3_va   = bva + 0x2300ULL;
+        uint64_t next_pg = bva + psz * 2ULL;
+        uint64_t child_va = next_pg - 0x240ULL;
+
+        r57_init_b2(mem + 0x2200);
+        r57_init_b3(mem + 0x2300);
+        r57_w64(mem + 0x1000 + 0x58, child_va);
+        r57_init_desc(mem + (child_va - bva) + 0x98ULL, b1a_va, b2_va, b3_va);
+        r57_init_desc(mem + (next_pg - bva) + 0x20ULL, b1b_va, b2_va, b3_va);
+
+        /* Case 0: Legal page boundary (only {A} in page 0..1; page 2 UNMAPPED) */
+        {
+            r57_init_b1(mem + 0x2000, 3, 10u);
+            r57_init_b1(mem + 0x2100, 2, 9u);
+            r57_e2e_vm_t vm = { bva, mem, (size_t)(psz * 2ULL), 0, false, false, CNWOW_VM_BOUNDARY_UNKNOWN };
+            tracked_proc_t p; memset(&p, 0, sizeof(p));
+            p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+            cnwow_retail_direct_t r1, r2;
+            r57_walk_and_patch_round(&vm, root_va, true, &r1);
+            assert(r1.matched == 1 && r1.patched == 1 && r1.child_page_end_clamps == 1 && r1.child_short_reads == 0);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &r1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+            r57_walk_and_patch_round(&vm, root_va, true, &r2);
+            assert(r2.matched == 1 && r2.already_target == 1 && r2.child_page_end_clamps == 1 && r2.child_short_reads == 0);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &r2, 3600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+            assert(p.retail_confirmed && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+        }
+
+        /* Case 1: Explicit short read (READABLE boundary, arena stops 0x20 short of page end -> 512B sees A, short=1) */
+        {
+            r57_init_b1(mem + 0x2000, 3, 10u);
+            r57_init_b1(mem + 0x2100, 2, 9u);
+            r57_e2e_vm_t vm = { bva, mem, (size_t)(psz * 2ULL - 0x20ULL), 0, false, true, CNWOW_VM_BOUNDARY_READABLE };
+            tracked_proc_t p; memset(&p, 0, sizeof(p));
+            p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+            cnwow_retail_direct_t r1, r2;
+            r57_walk_and_patch_round(&vm, root_va, true, &r1);
+            assert(r1.matched == 1 && r1.child_page_end_clamps == 0 && r1.child_short_reads == 1);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &r1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+            r57_walk_and_patch_round(&vm, root_va, true, &r2);
+            assert(r2.matched == 1 && r2.child_page_end_clamps == 0 && r2.child_short_reads == 1);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &r2, 3600, &bcast) == RETAIL_EVT_NONE);
+            assert(!p.retail_confirmed && p.retail_coverage == RV_COV_UNDECIDED);
+        }
+
+        /* Case 2a (READABLE), 2b (UNKNOWN), 2c (legacy boolean-only reader) + Recovery on 2a */
+        for (int c2 = 0; c2 < 3; c2++) {
+            r57_init_b1(mem + 0x2000, 3, 10u);
+            r57_init_b1(mem + 0x2100, 2, 9u);
+            r57_e2e_vm_t vm = { bva, mem, msz, next_pg, true, (c2 == 1), CNWOW_VM_BOUNDARY_UNKNOWN };
+            bool use_bnd = (c2 != 2);
+            tracked_proc_t p; memset(&p, 0, sizeof(p));
+            p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+            cnwow_retail_direct_t r1, r2;
+            r57_walk_and_patch_round(&vm, root_va, use_bnd, &r1);
+            assert(r1.matched == 1 && r1.patched == 1 && r1.child_page_end_clamps == 0 && r1.child_short_reads == 1);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &r1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+            assert(p.retail_baseline_incomplete && p.retail_coverage == RV_COV_UNDECIDED);
+
+            r57_walk_and_patch_round(&vm, root_va, use_bnd, &r2);
+            assert(r2.matched == 1 && r2.already_target == 1 && r2.child_page_end_clamps == 0 && r2.child_short_reads == 1);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &r2, 3600, &bcast) == RETAIL_EVT_NONE);
+            assert(!p.retail_confirmed && !p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+
+            if (c2 == 0) {
+                /* Transient failure clears -> Round 3 sees both {A, B}, patches B, promotes clean baseline (NOT yet confirmed!) */
+                vm.inject_transient_fail = false;
+                cnwow_retail_direct_t r3, r4;
+                r57_walk_and_patch_round(&vm, root_va, true, &r3);
+                assert(r3.matched == 2 && r3.patched == 1 && r3.already_target == 1 &&
+                       r3.child_page_end_clamps == 0 && r3.child_short_reads == 0);
+                assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &r3, 5200, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+                assert(!p.retail_confirmed && !p.retail_baseline_incomplete && p.retail_expected_set.count == 2);
+
+                /* Round 4 independently confirms full {A, B} set */
+                r57_walk_and_patch_round(&vm, root_va, true, &r4);
+                assert(r4.matched == 2 && r4.patched == 0 && r4.already_target == 2 &&
+                       r4.child_page_end_clamps == 0 && r4.child_short_reads == 0);
+                assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &r4, 6800, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+                assert(p.retail_confirmed && p.retail_done && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+            }
+        }
+
+        /* Case 3: All readable {A, B} -> 2 rounds clean CONFIRM_DONE */
+        {
+            r57_init_b1(mem + 0x2000, 3, 10u);
+            r57_init_b1(mem + 0x2100, 2, 9u);
+            r57_e2e_vm_t vm = { bva, mem, msz, next_pg, false, false, CNWOW_VM_BOUNDARY_UNKNOWN };
+            tracked_proc_t p; memset(&p, 0, sizeof(p));
+            p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+            cnwow_retail_direct_t r1, r2;
+            r57_walk_and_patch_round(&vm, root_va, true, &r1);
+            assert(r1.matched == 2 && r1.patched == 2 && r1.child_page_end_clamps == 0 && r1.child_short_reads == 0);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &r1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+            r57_walk_and_patch_round(&vm, root_va, true, &r2);
+            assert(r2.matched == 2 && r2.already_target == 2 && r2.child_page_end_clamps == 0 && r2.child_short_reads == 0);
+            assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &r2, 3600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+            assert(p.retail_confirmed && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+        }
+
+        free(mem);
+    }
+
+    /* 2. Stable 2-item (A,B -> A,B) -> clean CONFIRM_DONE */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 9u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t p2 = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_B, DESC_B, TGT }, { VAL_A, DESC_A, TGT } } /* order-independent */
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_confirmed && p.retail_done && p.retail_coverage == RV_COV_COMPLETE);
+    }
+
+    /* 3. R44 core counterexample: Member vanished (A,B -> A) with 0 read errors OR child/dependent read error ->
+     *    MUST NEVER confirm; stays incomplete until 15s cap then ends honestly as CONFIRM_UNVERIFIED (rpatch=5)! */
+    for (int mode = 0; mode < 3; mode++) {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        p.pin_started = true; p.pin_done = true; p.pin_ok = true; p.cvar_val_after = 0;
+        p.bin_id_state = BIN_ID_VERIFIED;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+
+        cnwow_retail_direct_t p2 = {
+            .matched = 1, .already_target = 1, .hit_count = 1,
+            .child_read_failures = (mode == 1) ? 4ULL : 0ULL,
+            .dependent_read_failed = (mode == 2),
+            .hits = { { VAL_A, DESC_A, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && !p.retail_done);
+        assert(p.retail_coverage == (mode == 0 ? RV_COV_PARTIAL : RV_COV_UNDECIDED));
+        assert(p.retail_stability == RV_STAB_PENDING);
+
+        /* At 15s cap, finishes honestly as unverified (rpatch=5) */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2,
+                                          2000 + RETAIL_STABILITY_LIMIT_MS + 10, &bcast) == RETAIL_EVT_CONFIRM_UNVERIFIED);
+        assert(!p.retail_confirmed && p.retail_unverified && p.retail_done && bcast);
+        assert(p.retail_coverage == (mode == 0 ? RV_COV_PARTIAL : RV_COV_UNDECIDED));
+    }
+
+    /* 4. Same-count identity swap (A,B -> A,C):
+     *    4a: With read ambiguity -> NEVER confirms, NEVER overwrites baseline!
+     *    4b: Clean full walk (legitimate generation replacement) -> Pass 2 NEVER confirms (re-baselines + re-arms),
+     *        Pass 3 stable (A,C -> A,C) confirms cleanly! */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = {
+            .matched = 2, .patched = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, 10u }, { VAL_B, DESC_B, 10u } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        uint64_t gen1 = p.retail_set_gen;
+
+        /* 4a: swap while child branch failed -> do NOT re-baseline, do NOT confirm */
+        cnwow_retail_direct_t swap_amb = {
+            .matched = 2, .already_target = 2, .hit_count = 2, .child_read_failures = 1,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_C, DESC_C, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &swap_amb, 3600, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && !p.retail_done && p.retail_set_gen == gen1 && p.retail_coverage == RV_COV_UNDECIDED);
+
+        /* 4b: clean walk (0 read failures anywhere) -> Pass 2 re-baselines to {A,C} and re-arms, NOT done */
+        cnwow_retail_direct_t swap_clean = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_C, DESC_C, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &swap_clean, 5200, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!p.retail_confirmed && !p.retail_done && p.retail_set_gen == gen1 + 1);
+
+        /* Pass 3: {A,C} holds stably on new generation -> CONFIRM_DONE */
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &swap_clean, 6800, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_confirmed && p.retail_done && p.retail_coverage == RV_COV_COMPLETE && p.retail_stability == RV_STAB_CONFIRMED);
+    }
+
+    /* 5. Legitimate superset addition (A -> A,B -> A,B) & single-object turnover (A -> C -> C) */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = { .matched = 1, .patched = 1, .hit_count = 1, .hits = { { VAL_A, DESC_A, 10u } } };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        cnwow_retail_direct_t p2 = {
+            .matched = 2, .already_target = 2, .hit_count = 2,
+            .hits = { { VAL_A, DESC_A, TGT }, { VAL_B, DESC_B, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 3600, &bcast) == RETAIL_EVT_CONFIRM_REARMED);
+        assert(!p.retail_confirmed && !p.retail_done);
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &p2, 5200, &bcast) == RETAIL_EVT_CONFIRM_DONE);
+        assert(p.retail_confirmed && p.retail_done);
+    }
+
+    /* 6. Dependent bucket failure / root short read / missing identities / desc mismatch / revoked session -> NEVER green */
+    {
+        tracked_proc_t p; memset(&p, 0, sizeof(p));
+        p.flavor = CNWOW_FLAVOR_RETAIL; p.launch_ms = 1000; p.retail_locale_db_rva = 0x3D68668ULL;
+        cnwow_retail_direct_t p1 = { .matched = 1, .patched = 1, .hit_count = 1, .hits = { { VAL_A, DESC_A, 10u } } };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+
+        cnwow_retail_direct_t dep_fail = {
+            .matched = 1, .already_target = 1, .hit_count = 1, .dependent_read_failed = true,
+            .hits = { { VAL_A, DESC_A, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &dep_fail, 3600, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && !p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+
+        cnwow_retail_direct_t rshort = {
+            .matched = 1, .already_target = 1, .hit_count = 1, .root_short_read = true,
+            .hits = { { VAL_A, DESC_A, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &rshort, 5200, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && !p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+
+        /* Missing hit_count (count-only synthetic) MUST fail closed */
+        cnwow_retail_direct_t no_id = { .matched = 1, .already_target = 1, .hit_count = 0 };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &no_id, 6800, &bcast) == RETAIL_EVT_NONE);
+        assert(!p.retail_confirmed && !p.retail_done && p.retail_coverage == RV_COV_UNDECIDED);
+
+        /* Same val_addr but conflicting desc_addr across rounds -> RETAIL_EVT_CONFLICT (rpatch=7) */
+        cnwow_retail_direct_t bad_desc = {
+            .matched = 1, .already_target = 1, .hit_count = 1,
+            .hits = { { VAL_A, DESC_B, TGT } }
+        };
+        assert(retail_apply_direct_result(&p, RETAIL_PLAN_CONFIRM, &bad_desc, 8400, &bcast) == RETAIL_EVT_CONFLICT);
+        assert(p.retail_conflict && !p.retail_write_failed && !p.retail_confirmed && p.retail_done);
+
+        /* Revoked session MUST NOT confirm */
+        tracked_proc_t p_rev; memset(&p_rev, 0, sizeof(p_rev));
+        p_rev.flavor = CNWOW_FLAVOR_RETAIL; p_rev.launch_ms = 1000; p_rev.retail_locale_db_rva = 0x3D68668ULL;
+        assert(retail_apply_direct_result(&p_rev, RETAIL_PLAN_PATCH, &p1, 2000, &bcast) == RETAIL_EVT_PATCHED);
+        p_rev.session_revoked = true;
+        cnwow_retail_direct_t clean = { .matched = 1, .already_target = 1, .hit_count = 1, .hits = { { VAL_A, DESC_A, TGT } } };
+        assert(retail_apply_direct_result(&p_rev, RETAIL_PLAN_CONFIRM, &clean, 3600, &bcast) == RETAIL_EVT_NONE);
+        assert(!p_rev.retail_confirmed && p_rev.retail_coverage == RV_COV_CONFLICT);
+    }
+
+    /* 7. R47 wire encoding: conflict=1,write_failed=0 -> rpatch=7; conflict=0,write_failed=1 -> rpatch=3 */
+    {
+        tracked_proc_t p_cf; memset(&p_cf, 0, sizeof(p_cf));
+        p_cf.pid = 7901; p_cf.start_time_us = 11111ULL; p_cf.instance_id = 1;
+        p_cf.flavor = CNWOW_FLAVOR_RETAIL; p_cf.bin_id_state = BIN_ID_VERIFIED;
+        p_cf.pin_started = true; p_cf.pin_done = true; p_cf.pin_ok = true; p_cf.cvar_val_after = 0;
+        p_cf.retail_conflict = true; p_cf.retail_write_failed = false;
+        p_cf.retail_coverage = RV_COV_CONFLICT; p_cf.retail_stability = RV_STAB_INVALIDATED;
+
+        pthread_mutex_lock(&g_lock);
+        g_uncensor_enabled = true;
+        g_proc_count = 1;
+        g_procs[0] = p_cf;
+        g_server_epoch = 9901;
+        char snap[SNAP_FRAME_MAX_BYTES];
+        size_t sn = build_snapshot_frames_locked(1, snap, sizeof(snap));
+        assert(sn > 0);
+        assert(strstr(snap, "\trpatch=7\t") != NULL);
+        assert(strstr(snap, "\trpatch=3\t") == NULL);
+
+        g_procs[0].retail_conflict = false;
+        g_procs[0].retail_write_failed = true;
+        sn = build_snapshot_frames_locked(2, snap, sizeof(snap));
+        assert(sn > 0);
+        assert(strstr(snap, "\trpatch=3\t") != NULL);
+        g_proc_count = 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+
+    printf("  [OK] R44 & R47: cross-round member identity, 2->1 & A,B->A,C fail-closed, legitimate turnover & conflict(rpatch=7) vs write-fail(rpatch=3)\n");
+}
+
+/* ---- R45 (Option 1A Pause Scope) & Multi-Box Queue Scheduling Verification ---- */
+static void test_r45_pause_scope_and_multibox_queue(void) {
+    /* Verify R45: pausing global switch affects ONLY newly launched windows (paused_launch=true);
+     * already-running authorized Retail instances remain eligible for PATCH & CONFIRM! */
+    tracked_proc_t running_auth; memset(&running_auth, 0, sizeof(running_auth));
+    running_auth.pid = 8801; running_auth.start_time_us = 10001ULL; running_auth.instance_id = 1;
+    running_auth.flavor = CNWOW_FLAVOR_RETAIL; running_auth.bin_id_state = BIN_ID_VERIFIED;
+    running_auth.pin_started = true; running_auth.pin_done = true; running_auth.pin_ok = true;
+    running_auth.cvar_val_after = 0; running_auth.launch_ms = 1000;
+    running_auth.retail_locale_db_rva = 0x3D68668ULL;
+
+    tracked_proc_t paused_new = running_auth;
+    paused_new.pid = 8802; paused_new.start_time_us = 20002ULL; paused_new.instance_id = 2;
+    paused_new.paused_launch = true;
+
+    tracked_proc_t revoked_old = running_auth;
+    revoked_old.pid = 8803; revoked_old.start_time_us = 30003ULL; revoked_old.instance_id = 3;
+    revoked_old.session_revoked = true;
+
+    pthread_mutex_lock(&g_lock);
+    g_uncensor_enabled = false; /* Global pause ON */
+    assert(retail_proc_eligible_locked(&running_auth));  /* Authorized pre-pause window stays eligible! */
+    assert(!retail_proc_eligible_locked(&paused_new));   /* Newly launched paused window excluded! */
+    assert(!retail_proc_eligible_locked(&revoked_old));  /* Revoked window strictly excluded! */
+
+    /* Mid-confirm pause: patch landed at 1100ms, confirm due at 2600ms while paused */
+    bool bcast = false, urgent = false;
+    cnwow_retail_direct_t p1 = {
+        .matched = 1, .patched = 1, .hit_count = 1,
+        .hits = { { 0x6000010004ULL, 0x6000001000ULL, 10u } }
+    };
+    assert(retail_apply_direct_result(&running_auth, RETAIL_PLAN_PATCH, &p1, 1100, &bcast) == RETAIL_EVT_PATCHED);
+    assert(retail_proc_eligible_locked(&running_auth));
+    assert(retail_plan_next(&running_auth, 2600, &urgent) == RETAIL_PLAN_CONFIRM && urgent);
+
+    /* Multi-box queue scheduling (Reviewer Q2): A needs RESOLVE_ANCHOR, B due for CONFIRM (both orderings + revoke A) */
+    tracked_proc_t proc_a = running_auth;
+    proc_a.pid = 8901; proc_a.retail_locale_db_rva = 0ULL; proc_a.retail_patched = false;
+    tracked_proc_t proc_b = running_auth;
+    proc_b.pid = 8902; /* already patched at 1100, confirm due at 2600 */
+
+    for (int order = 0; order < 2; order++) {
+        g_procs[0] = (order == 0) ? proc_a : proc_b;
+        g_procs[1] = (order == 0) ? proc_b : proc_a;
+        g_proc_count = 2;
+        int n_anchor = 0, n_confirm = 0;
+        for (int i = 0; i < g_proc_count; i++) {
+            if (!retail_proc_eligible_locked(&g_procs[i])) continue;
+            retail_plan_t pl = retail_plan_next(&g_procs[i], 2600, &urgent);
+            if (pl == RETAIL_PLAN_RESOLVE_ANCHOR) n_anchor++;
+            if (pl == RETAIL_PLAN_CONFIRM) n_confirm++;
+        }
+        assert(n_anchor == 1 && n_confirm == 1);
+
+        /* Revoking A leaves B completely unaffected and eligible for CONFIRM */
+        g_procs[order == 0 ? 0 : 1].session_revoked = true;
+        n_anchor = 0; n_confirm = 0;
+        for (int i = 0; i < g_proc_count; i++) {
+            if (!retail_proc_eligible_locked(&g_procs[i])) continue;
+            retail_plan_t pl = retail_plan_next(&g_procs[i], 2600, &urgent);
+            if (pl == RETAIL_PLAN_RESOLVE_ANCHOR) n_anchor++;
+            if (pl == RETAIL_PLAN_CONFIRM) n_confirm++;
+        }
+        assert(n_anchor == 0 && n_confirm == 1);
+    }
+    g_proc_count = 0;
+    g_uncensor_enabled = true;
+    pthread_mutex_unlock(&g_lock);
+
+    printf("  [OK] R45 & Multi-Box Queue: pause affects new launches only, pre-pause Retail finishes confirm, revoked excluded\n");
+}
+
+static ssize_t r46_mock_read_eio(int fd, void *buf, size_t len) {
+    (void)fd; (void)buf; (void)len;
+    errno = EIO;
+    return -1;
+}
+
+/* ---- R46: Sidecar Field-Level Merge on Degraded EIO Recovery, Explicit Clear & Binding Change ---- */
+static void test_r46_sidecar_field_merge_recovery(const char *tmpdir) {
+    char cdir[512], mfile[512], sfile[512];
+    snprintf(cdir, sizeof(cdir), "%s/r46_cache", tmpdir);
+    snprintf(mfile, sizeof(mfile), "%s/offsets.tsv", cdir);
+    snprintf(sfile, sizeof(sfile), "%s/offsets_v3.tsv", cdir);
+    mkdir(cdir, 0755);
+    uid_t my_uid = geteuid();
+    const char *U1 = "46464646-1111-2222-3333-444444444444";
+
+    /* 1. Seed main binding (U1, 0x101, 0x102) and sidecar (guard=0x103, locale=0x104) on disk */
+    pthread_mutex_lock(&g_lock);
+    g_offset_count = BUILTIN_OFFSETS;
+    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_cache_load_degraded = false;
+    g_sidecar_load_degraded = false;
+    pthread_mutex_unlock(&g_lock);
+
+    bool ev = false, wrote = false, acc = false;
+    assert(sync_and_persist_offsets_ex(cdir, mfile, my_uid, NULL, NULL, true, U1, 0x101ULL, 0x102ULL, &ev, &wrote) && wrote);
+    sidecar_offset_entry_t init_sc;
+    memset(&init_sc, 0, sizeof(init_sc));
+    init_sc.schema_ver = SIDECAR_SCHEMA_VER;
+    snprintf(init_sc.uuid, sizeof(init_sc.uuid), "%s", U1);
+    init_sc.bound_uncensor_rva = 0x101ULL;
+    init_sc.bound_cvar_ptr_rva = 0x102ULL;
+    init_sc.cxa_guard_rva = 0x103ULL;
+    init_sc.locale_db_rva = 0x104ULL;
+    assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
+
+    /* 2. Simulate startup EIO on sidecar load -> memory lacks U1, g_sidecar_load_degraded=true */
+    pthread_mutex_lock(&g_lock);
+    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_sidecar_load_degraded = false;
+    pthread_mutex_unlock(&g_lock);
+    assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
+    assert(g_sidecar_load_degraded);
+
+    /* 3. Persistent EIO write attempt: accepted in memory only (wrote=false), disk untouched */
+    sidecar_offset_entry_t partial_sc = init_sc;
+    partial_sc.cxa_guard_rva = 0ULL;
+    partial_sc.locale_db_rva = 0x106ULL;
+    assert(!sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &partial_sc, &acc, &ev) && acc);
+
+    /* 4. Now disk recovers readable during save: partial update (guard=0, locale=0x106) MUST merge
+     *    recovered disk guard=0x103 instead of zero-clobbering it! */
+    assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &partial_sc, &acc, &ev) && acc);
+    assert(!g_sidecar_load_degraded);
+
+    /* Reload from disk from scratch to verify persisted file has BOTH guard=0x103 and locale=0x106 */
+    pthread_mutex_lock(&g_lock);
+    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_sidecar_load_degraded = false;
+    pthread_mutex_unlock(&g_lock);
+    assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+    sidecar_offset_entry_t got;
+    pthread_mutex_lock(&g_lock);
+    assert(lookup_sidecar_for_main_locked(U1, 0x101ULL, 0x102ULL, &got) == SIDECAR_MATCH_VALID);
+    pthread_mutex_unlock(&g_lock);
+    assert(got.cxa_guard_rva == 0x103ULL && got.locale_db_rva == 0x106ULL);
+
+    /* 5. Explicit clear mask MUST intentionally clear cxa_guard_rva to 0 while keeping locale_db_rva */
+    sidecar_offset_entry_t clr_sc = partial_sc;
+    clr_sc.cxa_guard_rva = 0ULL;
+    clr_sc.locale_db_rva = 0ULL; /* not cleared -> keeps 0x106 */
+    assert(sync_and_persist_sidecar_merged_ex(cdir, sfile, my_uid, NULL, NULL, &clr_sc,
+                                              SIDECAR_CLEAR_CXA_GUARD, &acc, &ev) && acc);
+    pthread_mutex_lock(&g_lock);
+    assert(lookup_sidecar_for_main_locked(U1, 0x101ULL, 0x102ULL, &got) == SIDECAR_MATCH_VALID);
+    pthread_mutex_unlock(&g_lock);
+    assert(got.cxa_guard_rva == 0ULL && got.locale_db_rva == 0x106ULL);
+
+    /* 5b. R53: Explicit clear during persistent EIO MUST survive a subsequent normal EIO update AND
+     *     disk recovery reload (disk old value 0x103 MUST NOT resurrect)! */
+    {
+        /* Re-seed disk with (guard=0x103, locale=0x104) */
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
+        /* Enter degraded EIO state */
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
+        assert(g_sidecar_load_degraded);
+
+        /* Step 1 (EIO): explicitly clear cxa_guard while setting locale=0x105 */
+        sidecar_offset_entry_t eio_clr = init_sc;
+        eio_clr.cxa_guard_rva = 0ULL;
+        eio_clr.locale_db_rva = 0x105ULL;
+        assert(!sync_and_persist_sidecar_merged_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_clr,
+                                                   SIDECAR_CLEAR_CXA_GUARD, &acc, &ev) && acc);
+        /* Step 2 (still EIO): normal partial update setting locale=0x106 (clear_mask=0) preserves clear intent */
+        sidecar_offset_entry_t eio_next = init_sc;
+        eio_next.cxa_guard_rva = 0ULL;
+        eio_next.locale_db_rva = 0x106ULL;
+        assert(!sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_next, &acc, &ev) && acc);
+        /* Step 3: disk recovers during a normal update -> MUST persist (guard=0, locale=0x106), NOT 0x103! */
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &eio_next, &acc, &ev) && acc);
+        assert(!g_sidecar_load_degraded);
+
+        /* Reload from disk from scratch to prove 0x103 did NOT resurrect */
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        assert(lookup_sidecar_for_main_locked(U1, 0x101ULL, 0x102ULL, &got) == SIDECAR_MATCH_VALID);
+        pthread_mutex_unlock(&g_lock);
+        assert(got.cxa_guard_rva == 0ULL && got.locale_db_rva == 0x106ULL);
+
+        /* Re-setting a non-zero value during EIO after clear cancels clear intent and persists new value */
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio) == CACHE_LOAD_FAILED);
+        assert(!sync_and_persist_sidecar_merged_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_clr,
+                                                   SIDECAR_CLEAR_CXA_GUARD, &acc, &ev) && acc);
+        sidecar_offset_entry_t eio_set = init_sc;
+        eio_set.cxa_guard_rva = 0x109ULL;
+        eio_set.locale_db_rva = 0ULL;
+        assert(!sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, r46_mock_read_eio, NULL, &eio_set, &acc, &ev) && acc);
+        assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &eio_set, &acc, &ev) && acc);
+        pthread_mutex_lock(&g_lock);
+        g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+        g_sidecar_load_degraded = false;
+        pthread_mutex_unlock(&g_lock);
+        assert(load_sidecar_at_ex(cdir, sfile, my_uid, NULL) == CACHE_LOAD_OK);
+        pthread_mutex_lock(&g_lock);
+        assert(lookup_sidecar_for_main_locked(U1, 0x101ULL, 0x102ULL, &got) == SIDECAR_MATCH_VALID);
+        pthread_mutex_unlock(&g_lock);
+        assert(got.cxa_guard_rva == 0x109ULL && got.locale_db_rva == 0x105ULL);
+    }
+
+    /* 6. Binding change MUST NEVER inherit fields from an old binding! */
+    assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &init_sc, &acc, &ev) && acc);
+    /* Update main table to new binding (0x201, 0x202) */
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < g_offset_count; i++) {
+        if (strcmp(g_offsets[i].uuid, U1) == 0) {
+            g_offsets[i].uncensor_rva = 0x201ULL;
+            g_offsets[i].cvar_ptr_rva = 0x202ULL;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    sidecar_offset_entry_t new_bind = init_sc;
+    new_bind.bound_uncensor_rva = 0x201ULL;
+    new_bind.bound_cvar_ptr_rva = 0x202ULL;
+    new_bind.cxa_guard_rva = 0ULL;
+    new_bind.locale_db_rva = 0x208ULL;
+    assert(sync_and_persist_sidecar_at_ex(cdir, sfile, my_uid, NULL, NULL, &new_bind, &acc, &ev) && acc);
+    pthread_mutex_lock(&g_lock);
+    assert(lookup_sidecar_for_main_locked(U1, 0x201ULL, 0x202ULL, &got) == SIDECAR_MATCH_VALID);
+    pthread_mutex_unlock(&g_lock);
+    assert(got.cxa_guard_rva == 0ULL && got.locale_db_rva == 0x208ULL);
+
+    /* Restore clean cache tables */
+    pthread_mutex_lock(&g_lock);
+    g_offset_count = BUILTIN_OFFSETS;
+    g_sidecar_count = BUILTIN_SIDECAR_OFFSETS;
+    g_cache_load_degraded = false;
+    g_sidecar_load_degraded = false;
+    pthread_mutex_unlock(&g_lock);
+
+    printf("  [OK] R46/R53 sidecar field-level merge: EIO recovery preserves guard, explicit clear survives EIO recovery, binding change never inherits stale fields\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 3 && strcmp(argv[1], "--wrong-start") == 0) {
         signal(SIGTERM, child_on_term);
@@ -4231,6 +5802,13 @@ int main(int argc, char **argv) {
     test_client_uid_policy();
     test_offset_cache(argv[1]);
     test_07_nul_corrupted_cache_lines(argv[1]);
+    test_sidecar_r5(argv[1]);
+    test_r46_sidecar_field_merge_recovery(argv[1]);
+    test_result_verifier_r6_r13();
+    test_r44_r47_direct_verifier();
+    test_r45_pause_scope_and_multibox_queue();
+    test_session_revocation_and_r12_attribution(argv[1]);
+    test_protocol_v2_snapshots_and_slow_reader();
     test_running_binary_identity_and_pid_reuse(argv[1]);
     test_calibration_e2e_retry_and_cache(argv[1]);
     test_04c_submit_rejection_vs_write_error(argv[1]);

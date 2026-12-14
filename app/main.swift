@@ -1,142 +1,34 @@
 import Cocoa
 import Foundation
+import SwiftUI
 
-// MARK: - Palette matching CN-WoW Patcher dark aesthetic
-private extension NSColor {
-    static let bgDark     = NSColor(srgbRed: 0x16/255.0, green: 0x17/255.0, blue: 0x1D/255.0, alpha: 1)
-    static let panelDark  = NSColor(srgbRed: 0x1E/255.0, green: 0x20/255.0, blue: 0x26/255.0, alpha: 1)
-    static let borderDark = NSColor(srgbRed: 0x2C/255.0, green: 0x30/255.0, blue: 0x3A/255.0, alpha: 1)
-    static let textLight  = NSColor(srgbRed: 0xF8/255.0, green: 0xF8/255.0, blue: 0xF8/255.0, alpha: 1)
-    static let textMuted  = NSColor(srgbRed: 0x8F/255.0, green: 0x96/255.0, blue: 0xA3/255.0, alpha: 1)
-    static let accentBlue = NSColor(srgbRed: 0x00/255.0, green: 0x74/255.0, blue: 0xE0/255.0, alpha: 1)
-    static let accentHov  = NSColor(srgbRed: 0x1F/255.0, green: 0x8A/255.0, blue: 0xF0/255.0, alpha: 1)
-    static let accentDown = NSColor(srgbRed: 0x44/255.0, green: 0xA4/255.0, blue: 0xFC/255.0, alpha: 1)
-    static let dotGreen   = NSColor(srgbRed: 0x35/255.0, green: 0xC4/255.0, blue: 0x7A/255.0, alpha: 1)
-    static let dotOrange  = NSColor(srgbRed: 0xE8/255.0, green: 0x94/255.0, blue: 0x3A/255.0, alpha: 1)
-    static let dotRed     = NSColor(srgbRed: 0xE0/255.0, green: 0x52/255.0, blue: 0x52/255.0, alpha: 1)
-    static let dotGray    = NSColor(srgbRed: 0x5C/255.0, green: 0x64/255.0, blue: 0x70/255.0, alpha: 1)
-    static let hintGold   = NSColor(srgbRed: 0xFF/255.0, green: 0xD7/255.0, blue: 0x00/255.0, alpha: 1)
-
-    static func forTone(_ tone: StatusTone) -> NSColor {
-        switch tone {
-        case .green:  return .dotGreen
-        case .orange: return .dotOrange
-        case .red:    return .dotRed
-        case .gray:   return .dotGray
-        }
-    }
-
-    static func forHintTone(_ tone: HintTone) -> NSColor {
-        switch tone {
-        case .orange: return .dotOrange
-        case .gold:   return .hintGold
-        case .muted:  return .textMuted
-        }
-    }
-}
-
-// MARK: - Custom Views
-final class StatusDotView: NSView {
-    var color: NSColor = .dotGray {
-        didSet { needsDisplay = true }
-    }
-    override func draw(_ dirtyRect: NSRect) {
-        let inset = bounds.insetBy(dx: 1, dy: 1)
-        let path = NSBezierPath(ovalIn: inset)
-        color.setFill()
-        path.fill()
-    }
-}
-
-final class PrimaryButton: NSButton {
-    private var tracking: NSTrackingArea?
-    private var isHovered = false
-    private var isPressed = false
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        isBordered = false
-        wantsLayer = true
-        layer?.cornerRadius = 8
-        font = NSFont.systemFont(ofSize: 17, weight: .semibold)
-    }
-    required init?(coder: NSCoder) { fatalError() }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let t = tracking { removeTrackingArea(t) }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
-    }
-
-    override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
-    override func mouseExited(with event: NSEvent)  { isHovered = false; isPressed = false; needsDisplay = true }
-    override func mouseDown(with event: NSEvent) {
-        isPressed = true; needsDisplay = true
-        super.mouseDown(with: event)
-        isPressed = false; needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let bg: NSColor = isPressed ? .accentDown : (isHovered ? .accentHov : .accentBlue)
-        let path = NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8)
-        bg.setFill()
-        path.fill()
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font ?? NSFont.systemFont(ofSize: 17, weight: .semibold),
-            .foregroundColor: NSColor.white
-        ]
-        let str = NSAttributedString(string: title, attributes: attrs)
-        let sz = str.size()
-        let pt = NSPoint(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2 - 1)
-        str.draw(at: pt)
-    }
-}
-
-// MARK: - Main Application Delegate
+// MARK: - Main Application Delegate (AppKit Window/Tray Shell + Locked-Dark SwiftUI Scheme C Control Center)
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuItemValidation, DaemonMaintenanceHost {
     private var mainWindow: NSWindow!
+    private var hostingView: NSHostingView<ControlCenterView>!
     private var logWindow: NSWindow?
-    private var logScrollView: NSScrollView?
-    private var logTextView: NSTextView?
     private var statusItem: NSStatusItem!
     private var statusMenuInfoItem: NSMenuItem!
+    private var statusMenuInstanceItems: [NSMenuItem] = []
     private var statusMenuBnetItem: NSMenuItem!
     private var statusMenuEnableItem: NSMenuItem!
+    private var statusMenuLaunchMinItem: NSMenuItem!
     private var statusMenuHideDockItem: NSMenuItem!
+    private var statusMenuReconnectItem: NSMenuItem!
     private var statusMenuDaemonItem: NSMenuItem!
     private var statusMenuUninstallItem: NSMenuItem!
     private var statusMenuDiskPermItem: NSMenuItem!
+    private var statusMenuRevealHelperItem: NSMenuItem!
     private var statusMenuQuitItem: NSMenuItem!
     private var appMenuQuitItem: NSMenuItem?
 
-    private let dotSIP = StatusDotView()
-    private let lblSIP = NSTextField(labelWithString: "SIP：检测中…")
-    private let dotHelper = StatusDotView()
-    private let lblHelper = NSTextField(labelWithString: "后台服务：未连接")
-
-    private let dotBnet = StatusDotView()
-    private let lblBnet = NSTextField(labelWithString: "战网：检测中…")
-
-    private let btnStart = PrimaryButton(frame: .zero)
-
-    private let dotStatus = StatusDotView()
-    private let lblStatus = NSTextField(labelWithString: "等待后台服务启动…")
-    private let lblSwitch = NSTextField(labelWithString: "反和谐")
-    private let swEnable = NSSwitch()
-
-    private let lblHint = NSTextField(labelWithString: "")
-    private let btnDiskPerm = NSButton(title: "打开权限设置", target: nil, action: nil)
-    private let btnLog = NSButton(title: "日志", target: nil, action: nil)
-    private let btnDaemon = NSButton(title: "安装后台服务", target: nil, action: nil)
-
+    private let viewModel = PatcherViewModel()
     private let client = HelperClient()
     var daemonSession = DaemonLifecycleSession()
     var isHelperSocketOpen: Bool { client.isSocketOpen }
     func isDaemonInstalled() -> Bool { DaemonManager.isLaunchDaemonInstalled }
     func appendMaintenanceLog(_ message: String) { appendLog(message) }
+
     private var latestState: HelperState {
         get { daemonSession.latestState }
         set { daemonSession.latestState = newValue }
@@ -149,19 +41,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         get { daemonSession.daemonVerifyGen }
         set { daemonSession.daemonVerifyGen = newValue }
     }
-    private var daemonHandshakeTimedOut: Bool {
-        get { daemonSession.daemonHandshakeTimedOut }
-        set { daemonSession.daemonHandshakeTimedOut = newValue }
-    }
     private var daemonOpInProgress: Bool {
         get { daemonSession.daemonOpInProgress }
         set { daemonSession.daemonOpInProgress = newValue }
     }
-    private var logLines: [String] = []
+
+    private var logEntries: [LogEntry] = []
+    private var nextLogID: UInt64 = 0
+    private var logLines: [String] { logEntries.map { $0.text } }
+
     private var cachedLocalSIP: SIPDebugStatus? = nil
     private var probingLocalSIP = false
+    private var didAutoExpandSIPGuide = false
     private var uncensorEnabled = true
+    private var toggleSession = ToggleFeedbackSession() // R38/R50: confirmation-driven toggle feedback state machine
+    private var reconnectBackoff = ReconnectBackoff()   // M06: exponential idle reconnect backoff
+    private var isLaunchingBattleNet = false            // R34: coalesces concurrent Battle.net launch attempts
     private var pollTimer: Timer?
+    private var wakeObserver: NSObjectProtocol?
+    private var mountObserver: NSObjectProtocol?
+    private var unmountObserver: NSObjectProtocol?
 
     private var bundledHelperPath: String {
         let bundled = Bundle.main.bundlePath + "/Contents/Helpers/cnwow-helper"
@@ -177,9 +76,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private var launchMinimized: Bool {
+        get { UserDefaults.standard.bool(forKey: kLaunchMinimizedKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: kLaunchMinimizedKey)
+            statusMenuLaunchMinItem?.state = newValue ? .on : .off
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.appearance = NSAppearance(named: .darkAqua)
         applyDockPolicy()
+        wireViewModelActions()
         buildMainMenu()
         buildMainWindow()
         buildStatusItem()
@@ -187,36 +95,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         client.onState = { [weak self] st in self?.applyState(st) }
         client.onLog = { [weak self] line, isHistory in self?.appendLog(line, isHistory: isHistory) }
         client.onDisconnect = { [weak self] in
-            self?.daemonSession.handleDisconnect()
-            self?.appendLog("[系统] 与后台服务断开连接")
-            self?.refreshLocalIndicators()
+            guard let self = self else { return }
+            let wasReady = (self.latestState.phase == .ready)
+            self.daemonSession.handleDisconnect()
+            self.toggleSession.handleDisconnect()
+            if wasReady {
+                self.reconnectBackoff.reset()
+            } else {
+                // M06: Handshake dropped before reaching .ready -> keep backing off instead of resetting.
+                self.reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
+            }
+            self.appendLog("[系统] 与后台服务断开连接")
+            self.refreshLocalIndicators()
         }
 
         probeLocalSIPOnce()
+        probeExternalWoWVolumesAsync()
+        refreshRegistrationStatus()
         refreshLocalIndicators()
-        // Never auto-prompt admin password on first launch; connect silently if LaunchDaemon is already running
+
         if client.connect() {
             appendLog("[系统] 正在与后台服务握手…")
+        } else {
+            reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
         }
 
         pollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             if self.client.isConnected {
-                self.client.sendCommand("PING")
+                self.client.sendPingAndCheckFreshness()
             } else if !self.client.isSocketOpen && !self.daemonOpInProgress {
+                let mono = ProcessInfo.processInfo.systemUptime
+                guard self.reconnectBackoff.shouldAttempt(monoNow: mono) else { return }
                 if self.client.connect() {
-                    self.appendLog("[系统] 已重新连接到后台服务")
+                    self.appendLog("[系统] 已重新连接到后台服务，正在握手…")
                 } else {
+                    self.reconnectBackoff.recordFailure(monoNow: mono)
                     self.daemonSession.handleReconnectAttemptFailed()
+                    self.refreshRegistrationStatus()
                     self.refreshLocalIndicators()
                 }
             }
+        }
+        pollTimer?.tolerance = 0.4
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self else { return }
+            self.reconnectBackoff.reset()
+            self.refreshRegistrationStatus()
+            self.client.markWakeFromSleep()
+        }
+        mountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didMountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.probeExternalWoWVolumesAsync()
+        }
+        unmountObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didUnmountNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.probeExternalWoWVolumesAsync()
         }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showMainWindow()
         return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard !client.isConnected && !client.isSocketOpen else { return }
+        let prevReg = viewModel.registrationStatus
+        let freshReg = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        viewModel.registrationStatus = freshReg
+        if prevReg == .requiresApproval && freshReg == .enabled && !daemonOpInProgress {
+            reconnectBackoff.reset()
+            if client.connect() {
+                appendLog("[系统] 检测到系统已批准后台服务，正在自动连接…")
+                return
+            }
+        }
+        if freshReg != prevReg {
+            refreshLocalIndicators()
+        }
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -227,20 +195,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
+    func windowDidChangeScreen(_ notification: Notification) {
+        resizeMainWindowToFit()
+    }
+
+    func windowDidChangeBackingProperties(_ notification: Notification) {
+        resizeMainWindowToFit()
+    }
+
     private func applyDockPolicy() {
         let policy: NSApplication.ActivationPolicy = hideDockIcon ? .accessory : .regular
         NSApp.setActivationPolicy(policy)
         statusMenuHideDockItem?.state = hideDockIcon ? .on : .off
     }
 
-    // MARK: - Build UI
+    private func refreshRegistrationStatus() {
+        viewModel.registrationStatus = DaemonManager.queryLegacyDaemonRegistrationStatus()
+    }
+
+    private func wireViewModelActions() {
+        viewModel.onToggleEnable = { [weak self] next in self?.applyUserToggleEnable(next) }
+        viewModel.onToggleFlip = { [weak self] in self?.onUserToggleFlip() }
+        viewModel.onOpenBattleNet = { [weak self] in self?.onOpenBattleNet() }
+        viewModel.onToggleDaemon = { [weak self] in self?.onToggleDaemon() }
+        viewModel.onOpenLoginItems = { [weak self] in self?.onOpenLoginItemsSettings() }
+        viewModel.onOpenReleasesPage = { [weak self] in self?.onOpenReleasesPage() }
+        viewModel.onOpenLogWindow = { [weak self] in self?.onOpenLogWindow() }
+        viewModel.onOpenFullDiskAccess = { [weak self] in self?.onOpenFullDiskAccess() }
+        viewModel.onRevealHelperInFinder = { [weak self] in self?.onRevealHelperInFinder() }
+        viewModel.onCopyDiagnostics = { [weak self] in self?.buildSanitizedDiagnosticsReport() ?? "" }
+        viewModel.onClearLogs = { [weak self] in
+            guard let self = self else { return }
+            self.logEntries.removeAll()
+            self.viewModel.logEntries = []
+            self.viewModel.logLines = []
+        }
+        viewModel.onLayoutSizeChanged = { [weak self] in self?.resizeMainWindowToFit() }
+    }
+
+    // MARK: - Build Standard macOS Main Menu (M02)
     private func buildMainMenu() {
         let mainMenu = NSMenu()
 
+        // 1. Application Menu
         let appItem = NSMenuItem()
         let appMenu = NSMenu(title: "CN-WoW Patcher")
+        appMenu.addItem(withTitle: "关于 CN-WoW Patcher", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        let relItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
+        relItem.target = self
+        appMenu.addItem(relItem)
+        appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "隐藏 CN-WoW Patcher", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let hideOthers = appMenu.addItem(withTitle: "隐藏其他", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
+        hideOthers.keyEquivalentModifierMask = [.command, .option]
+        appMenu.addItem(withTitle: "显示全部", action: #selector(NSApplication.unhideAllApplications(_:)), keyEquivalent: "")
         appMenu.addItem(.separator())
         let quitItem = NSMenuItem(title: "退出界面", action: #selector(onQuitApp), keyEquivalent: "q")
         quitItem.target = self
@@ -249,163 +258,139 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         appItem.submenu = appMenu
         mainMenu.addItem(appItem)
 
+        // 2. Standard Edit Menu (M02: Undo/Redo/Cut/Copy/Paste/Delete/Select All/Find)
         let editItem = NSMenuItem()
         let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "删除", action: #selector(NSText.delete(_:)), keyEquivalent: "")
         editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(.separator())
+        let findItem = NSMenuItem(title: "在日志中查找…", action: #selector(onFindInLogs), keyEquivalent: "f")
+        findItem.target = self
+        editMenu.addItem(findItem)
         editItem.submenu = editMenu
         mainMenu.addItem(editItem)
+
+        // 3. Standard Window Menu (M02: Main Panel, Log ⌘L, Minimize ⌘M, Close ⌘W)
+        let windowItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "窗口")
+        let showMainItem = NSMenuItem(title: "显示控制面板", action: #selector(showMainWindow), keyEquivalent: "")
+        showMainItem.target = self
+        windowMenu.addItem(showMainItem)
+        let logMenuItem = NSMenuItem(title: "查看运行日志与诊断…", action: #selector(onOpenLogWindow), keyEquivalent: "l")
+        logMenuItem.target = self
+        windowMenu.addItem(logMenuItem)
+        windowMenu.addItem(.separator())
+        windowMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowItem.submenu = windowMenu
+        mainMenu.addItem(windowItem)
+        NSApp.windowsMenu = windowMenu
 
         NSApp.mainMenu = mainMenu
     }
 
     private func buildMainWindow() {
-        let W: CGFloat = 576
-        let H: CGFloat = 388
         mainWindow = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: W, height: H),
-            styleMask: [.titled, .closable, .miniaturizable],
+            contentRect: NSRect(x: 0, y: 0, width: 444, height: 356),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
         mainWindow.title = "CN-WoW Patcher  \(kAppVersion)  (macOS)"
+        mainWindow.titleVisibility = .hidden
         mainWindow.titlebarAppearsTransparent = true
-        mainWindow.backgroundColor = .bgDark
+        mainWindow.isOpaque = false
+        mainWindow.backgroundColor = .clear
+        mainWindow.isMovableByWindowBackground = true
         mainWindow.isReleasedWhenClosed = false
         mainWindow.delegate = self
-        mainWindow.center()
 
-        let root = NSView(frame: NSRect(x: 0, y: 0, width: W, height: H))
-        root.wantsLayer = true
-        root.layer?.backgroundColor = NSColor.bgDark.cgColor
-        mainWindow.contentView = root
+        let visualEffect = NSVisualEffectView(frame: mainWindow.contentView!.bounds)
+        visualEffect.autoresizingMask = [.width, .height]
+        visualEffect.material = .hudWindow
+        visualEffect.blendingMode = .behindWindow
+        visualEffect.state = .active
 
-        let topLbl = NSTextField(labelWithString: "安装后台服务后开机静默待命，从战网正常启动游戏即可自动生效")
-        topLbl.font = NSFont.systemFont(ofSize: 13)
-        topLbl.textColor = .textMuted
-        topLbl.alignment = .center
-        topLbl.frame = NSRect(x: 20, y: H - 36, width: W - 40, height: 20)
-        root.addSubview(topLbl)
+        // Scheme A Deep Tinted Obsidian veil directly over NSVisualEffectView(.hudWindow):
+        // fills 100% of the native window mask across resizes while preventing gray washout on pure white backgrounds.
+        let obsidianTint = ObsidianGlassTintView(frame: visualEffect.bounds)
+        obsidianTint.autoresizingMask = [.width, .height]
+        visualEffect.addSubview(obsidianTint)
 
-        let card = NSView(frame: NSRect(x: 24, y: H - 136, width: W - 48, height: 88))
-        card.wantsLayer = true
-        card.layer?.backgroundColor = NSColor.panelDark.cgColor
-        card.layer?.cornerRadius = 10
-        card.layer?.borderColor = NSColor.borderDark.cgColor
-        card.layer?.borderWidth = 1
-        root.addSubview(card)
+        let tbH = max(28, ceil(mainWindow.frame.height - mainWindow.contentLayoutRect.height))
+        viewModel.titlebarHeight = tbH
 
-        dotSIP.frame = NSRect(x: 16, y: 56, width: 12, height: 12)
-        lblSIP.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        lblSIP.textColor = .textLight
-        lblSIP.frame = NSRect(x: 34, y: 53, width: 190, height: 18)
-        card.addSubview(dotSIP)
-        card.addSubview(lblSIP)
+        hostingView = NSHostingView(rootView: ControlCenterView(model: viewModel))
+        hostingView.safeAreaRegions = []
+        hostingView.translatesAutoresizingMaskIntoConstraints = false
+        visualEffect.addSubview(hostingView)
+        NSLayoutConstraint.activate([
+            hostingView.topAnchor.constraint(equalTo: visualEffect.topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: visualEffect.bottomAnchor),
+            hostingView.leadingAnchor.constraint(equalTo: visualEffect.leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: visualEffect.trailingAnchor)
+        ])
 
-        dotHelper.frame = NSRect(x: 236, y: 56, width: 12, height: 12)
-        lblHelper.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        lblHelper.textColor = .textLight
-        lblHelper.frame = NSRect(x: 254, y: 53, width: card.bounds.width - 266, height: 18)
-        card.addSubview(dotHelper)
-        card.addSubview(lblHelper)
-
-        let div = NSView(frame: NSRect(x: 14, y: 43, width: card.bounds.width - 28, height: 1))
-        div.wantsLayer = true
-        div.layer?.backgroundColor = NSColor.borderDark.cgColor
-        card.addSubview(div)
-
-        dotBnet.frame = NSRect(x: 16, y: 15, width: 12, height: 12)
-        lblBnet.font = NSFont.systemFont(ofSize: 13, weight: .medium)
-        lblBnet.textColor = .textLight
-        lblBnet.frame = NSRect(x: 34, y: 12, width: 190, height: 18)
-        card.addSubview(dotBnet)
-        card.addSubview(lblBnet)
-
-        let scopeLbl = NSTextField(labelWithString: "支持范围：国服正式服 / 无限服")
-        scopeLbl.font = NSFont.systemFont(ofSize: 13)
-        scopeLbl.textColor = .textMuted
-        scopeLbl.frame = NSRect(x: 236, y: 12, width: card.bounds.width - 248, height: 18)
-        card.addSubview(scopeLbl)
-
-        btnStart.title = "打开战网"
-        btnStart.frame = NSRect(x: 24, y: H - 210, width: W - 48, height: 54)
-        btnStart.target = self
-        btnStart.action = #selector(onOpenBattleNet)
-        root.addSubview(btnStart)
-
-        let statusCard = NSView(frame: NSRect(x: 24, y: H - 282, width: W - 48, height: 56))
-        statusCard.wantsLayer = true
-        statusCard.layer?.backgroundColor = NSColor.panelDark.cgColor
-        statusCard.layer?.cornerRadius = 10
-        statusCard.layer?.borderColor = NSColor.borderDark.cgColor
-        statusCard.layer?.borderWidth = 1
-        root.addSubview(statusCard)
-
-        dotStatus.frame = NSRect(x: 16, y: 22, width: 13, height: 13)
-        lblStatus.font = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
-        lblStatus.textColor = .textLight
-        lblStatus.lineBreakMode = .byTruncatingTail
-        lblStatus.frame = NSRect(x: 38, y: 18, width: statusCard.bounds.width - 148, height: 22)
-        statusCard.addSubview(dotStatus)
-        statusCard.addSubview(lblStatus)
-
-        lblSwitch.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        lblSwitch.textColor = .textMuted
-        lblSwitch.alignment = .right
-        lblSwitch.frame = NSRect(x: statusCard.bounds.width - 108, y: 19, width: 50, height: 18)
-        statusCard.addSubview(lblSwitch)
-
-        swEnable.state = .on
-        swEnable.controlSize = .small
-        swEnable.target = self
-        swEnable.action = #selector(onSwitchEnableChanged)
-        swEnable.toolTip = "一键暂停或启用反和谐（无需卸载后台服务）"
-        swEnable.frame = NSRect(x: statusCard.bounds.width - 52, y: 17, width: 38, height: 22)
-        statusCard.addSubview(swEnable)
-
-        lblHint.font = NSFont.systemFont(ofSize: 12.5)
-        lblHint.textColor = .textMuted
-        lblHint.frame = NSRect(x: 26, y: 58, width: W - 52, height: 20)
-        root.addSubview(lblHint)
-
-        btnDiskPerm.bezelStyle = .rounded
-        btnDiskPerm.controlSize = .small
-        btnDiskPerm.font = NSFont.systemFont(ofSize: 11.5)
-        btnDiskPerm.target = self
-        btnDiskPerm.action = #selector(onOpenFullDiskAccess)
-        btnDiskPerm.frame = NSRect(x: W - 122, y: 55, width: 98, height: 24)
-        btnDiskPerm.isHidden = true
-        root.addSubview(btnDiskPerm)
-
-        let footerLbl = NSTextField(labelWithString: "纯内存生效 · 不修改暴雪客户端文件")
-        footerLbl.font = NSFont.systemFont(ofSize: 12)
-        footerLbl.textColor = .textMuted
-        footerLbl.frame = NSRect(x: 26, y: 21, width: 250, height: 18)
-        root.addSubview(footerLbl)
-
-        btnDaemon.bezelStyle = .rounded
-        btnDaemon.target = self
-        btnDaemon.action = #selector(onToggleDaemon)
-        btnDaemon.frame = NSRect(x: W - 216, y: 16, width: 112, height: 28)
-        root.addSubview(btnDaemon)
-
-        btnLog.bezelStyle = .rounded
-        btnLog.target = self
-        btnLog.action = #selector(onOpenLogWindow)
-        btnLog.frame = NSRect(x: W - 96, y: 16, width: 72, height: 28)
-        root.addSubview(btnLog)
-
+        mainWindow.contentView = visualEffect
         updateDaemonButtonTitle()
-        if !hideDockIcon {
+        resizeMainWindowToFit(centerWindow: true)
+
+        // M02: Decoupled launch-window visibility (independent of Dock icon preference)
+        if AppLaunchWindowPolicy.shouldShowMainWindowOnLaunch(hideDockIcon: hideDockIcon, launchMinimized: launchMinimized) {
             NSApp.activate(ignoringOtherApps: true)
             mainWindow.makeKeyAndOrderFront(nil)
         }
     }
 
+    private func resizeMainWindowToFit(centerWindow: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let win = self.mainWindow, let host = self.hostingView else { return }
+            let visFrame = (win.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+            let screenCap = min(680, max(360, floor(visFrame.height - 80)))
+            if abs(self.viewModel.maxWindowHeight - screenCap) > 1.0 {
+                self.viewModel.maxWindowHeight = screenCap
+            }
+            host.layoutSubtreeIfNeeded()
+            let fit = host.fittingSize
+            let targetH = min(max(ceil(fit.height), 290), screenCap)
+            let targetW: CGFloat = 444
+            let targetFrame = WindowGeometry.clampedFrame(
+                currentFrame: win.frame,
+                targetContentSize: NSSize(width: targetW, height: targetH),
+                frameForContent: { win.frameRect(forContentRect: $0) },
+                visibleFrame: visFrame
+            )
+            let changed = abs(targetFrame.height - win.frame.height) > 1.0 ||
+                          abs(targetFrame.width - win.frame.width) > 1.0 ||
+                          abs(targetFrame.origin.x - win.frame.origin.x) > 1.0 ||
+                          abs(targetFrame.origin.y - win.frame.origin.y) > 1.0
+            if changed {
+                let shouldAnimate = !centerWindow && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+                win.setFrame(targetFrame, display: true, animate: shouldAnimate)
+            }
+            if centerWindow {
+                win.center()
+            }
+        }
+    }
+
+    private func menuIcon(_ symbolName: String) -> NSImage? {
+        let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)
+        img?.isTemplate = true
+        return img
+    }
+
     private func buildStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         if let btn = statusItem.button {
-            btn.image = makeTrayImage(mode: .ready)
+            btn.image = makeTrayImage(mode: .ready, accessibilityDescription: "CN-WoW Patcher")
             btn.toolTip = "CN-WoW Patcher \(kAppVersion)"
         }
         let menu = NSMenu()
@@ -416,27 +401,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
         statusMenuBnetItem = NSMenuItem(title: "打开战网", action: #selector(onOpenBattleNet), keyEquivalent: "")
         statusMenuBnetItem.target = self
+        statusMenuBnetItem.image = menuIcon("play.circle")
         menu.addItem(statusMenuBnetItem)
 
         statusMenuEnableItem = NSMenuItem(title: "启用反和谐", action: #selector(onMenuToggleEnable), keyEquivalent: "")
         statusMenuEnableItem.target = self
         statusMenuEnableItem.state = .on
+        statusMenuEnableItem.image = menuIcon("shield.checkered")
         menu.addItem(statusMenuEnableItem)
 
         menu.addItem(.separator())
-        let showItem = NSMenuItem(title: "显示主窗口", action: #selector(showMainWindow), keyEquivalent: "")
+        let showItem = NSMenuItem(title: "显示控制面板", action: #selector(showMainWindow), keyEquivalent: "")
         showItem.target = self
+        showItem.image = menuIcon("macwindow")
         menu.addItem(showItem)
 
-        let logItem = NSMenuItem(title: "查看运行日志", action: #selector(onOpenLogWindow), keyEquivalent: "l")
+        let logItem = NSMenuItem(title: "查看运行日志与诊断", action: #selector(onOpenLogWindow), keyEquivalent: "l")
         logItem.target = self
+        logItem.image = menuIcon("doc.text")
         menu.addItem(logItem)
 
         menu.addItem(.separator())
+        statusMenuLaunchMinItem = NSMenuItem(title: "启动时自动最小化到菜单栏", action: #selector(onToggleLaunchMinimized), keyEquivalent: "")
+        statusMenuLaunchMinItem.target = self
+        statusMenuLaunchMinItem.state = launchMinimized ? .on : .off
+        menu.addItem(statusMenuLaunchMinItem)
+
         statusMenuHideDockItem = NSMenuItem(title: "隐藏 Dock 图标（仅菜单栏运行）", action: #selector(onToggleHideDock), keyEquivalent: "")
         statusMenuHideDockItem.target = self
         statusMenuHideDockItem.state = hideDockIcon ? .on : .off
         menu.addItem(statusMenuHideDockItem)
+
+        let relItem = NSMenuItem(title: "打开发布页", action: #selector(onOpenReleasesPage), keyEquivalent: "")
+        relItem.target = self
+        relItem.image = menuIcon("arrow.up.right.square")
+        menu.addItem(relItem)
+
+        menu.addItem(.separator())
+        statusMenuReconnectItem = NSMenuItem(title: "重新连接后台", action: #selector(onReconnectDaemon), keyEquivalent: "")
+        statusMenuReconnectItem.target = self
+        statusMenuReconnectItem.image = menuIcon("arrow.clockwise")
+        statusMenuReconnectItem.isHidden = true
+        menu.addItem(statusMenuReconnectItem)
 
         statusMenuDaemonItem = NSMenuItem(title: "安装后台服务", action: #selector(onToggleDaemon), keyEquivalent: "")
         statusMenuDaemonItem.target = self
@@ -452,6 +458,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusMenuDiskPermItem.isHidden = true
         menu.addItem(statusMenuDiskPermItem)
 
+        statusMenuRevealHelperItem = NSMenuItem(title: "在 Finder 中定位后台文件…", action: #selector(onRevealHelperInFinder), keyEquivalent: "")
+        statusMenuRevealHelperItem.target = self
+        statusMenuRevealHelperItem.isHidden = true
+        menu.addItem(statusMenuRevealHelperItem)
+
         menu.addItem(.separator())
         statusMenuQuitItem = NSMenuItem(title: "退出界面", action: #selector(onQuitApp), keyEquivalent: "q")
         statusMenuQuitItem.target = self
@@ -461,27 +472,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         updateDaemonButtonTitle()
     }
 
-    private func makeTrayImage(mode: TrayMode) -> NSImage {
+    /// T1 refined vector linear shield + W glyph with transparent-cutout corner status dot for Dark & Light Retina menu bars.
+    /// R69: Keep the 3 visual TrayMode styles while binding accessibilityDescription to the actual state (never assume idle).
+    private func makeTrayImage(mode: TrayMode, accessibilityDescription: String? = nil) -> NSImage {
         let sz = NSSize(width: 18, height: 18)
-        let img = NSImage(size: sz)
-        img.lockFocus()
-        let rect = NSRect(x: 1, y: 1, width: 16, height: 16)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4)
-        switch mode {
-        case .active: NSColor.dotGreen.setFill()
-        case .ready:  NSColor.accentBlue.setFill()
-        case .paused: NSColor.dotGray.setFill()
+        let img = NSImage(size: sz, flipped: false) { _ in
+            let inkAlpha: CGFloat = (mode == .paused) ? 0.56 : 0.94
+            let ink = NSColor.labelColor.withAlphaComponent(inkAlpha)
+
+            // Crisp heraldic shield outline
+            let shield = NSBezierPath()
+            shield.move(to: NSPoint(x: 9.0, y: 16.6))
+            shield.line(to: NSPoint(x: 15.1, y: 14.1))
+            shield.line(to: NSPoint(x: 15.1, y: 9.0))
+            shield.curve(to: NSPoint(x: 9.0, y: 1.7), controlPoint1: NSPoint(x: 15.1, y: 5.1), controlPoint2: NSPoint(x: 12.1, y: 2.9))
+            shield.curve(to: NSPoint(x: 2.9, y: 9.0), controlPoint1: NSPoint(x: 5.9, y: 2.9), controlPoint2: NSPoint(x: 2.9, y: 5.1))
+            shield.line(to: NSPoint(x: 2.9, y: 14.1))
+            shield.close()
+
+            NSColor.labelColor.withAlphaComponent(mode == .paused ? 0.08 : 0.13).setFill()
+            shield.fill()
+            ink.setStroke()
+            shield.lineWidth = 1.35
+            shield.lineJoinStyle = .round
+            shield.stroke()
+
+            // Crisp vector W inside shield
+            let wPath = NSBezierPath()
+            wPath.move(to: NSPoint(x: 5.6, y: 11.7))
+            wPath.line(to: NSPoint(x: 6.95, y: 6.7))
+            wPath.line(to: NSPoint(x: 9.0, y: 10.2))
+            wPath.line(to: NSPoint(x: 11.05, y: 6.7))
+            wPath.line(to: NSPoint(x: 12.4, y: 11.7))
+            wPath.lineWidth = 1.45
+            wPath.lineCapStyle = .round
+            wPath.lineJoinStyle = .round
+            ink.setStroke()
+            wPath.stroke()
+
+            // Clean transparent cutout ring around corner status dot (adapts cleanly to Dark & Light macOS menu bars)
+            let dotRect = NSRect(x: 12.0, y: 1.3, width: 5.0, height: 5.0)
+            if let ctx = NSGraphicsContext.current {
+                ctx.saveGraphicsState()
+                ctx.compositingOperation = .copy
+                NSColor.clear.setFill()
+                NSBezierPath(ovalIn: dotRect.insetBy(dx: -1.0, dy: -1.0)).fill()
+                ctx.restoreGraphicsState()
+            }
+
+            let dotColor: NSColor
+            switch mode {
+            case .active: dotColor = NSColor(srgbRed: 0x35/255.0, green: 0xD4/255.0, blue: 0x7E/255.0, alpha: 1.0)
+            case .ready:  dotColor = NSColor(srgbRed: 0x38/255.0, green: 0xA3/255.0, blue: 0xFF/255.0, alpha: 1.0)
+            case .paused: dotColor = NSColor(srgbRed: 0x8E/255.0, green: 0x95/255.0, blue: 0xA2/255.0, alpha: 0.85)
+            }
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
         }
-        path.fill()
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.0, weight: .bold),
-            .foregroundColor: NSColor.white
-        ]
-        let s = NSAttributedString(string: "W", attributes: attrs)
-        let tsz = s.size()
-        s.draw(at: NSPoint(x: (sz.width - tsz.width) / 2, y: (sz.height - tsz.height) / 2))
-        img.unlockFocus()
         img.isTemplate = false
+        if let desc = accessibilityDescription, !desc.isEmpty {
+            img.accessibilityDescription = desc
+        } else {
+            switch mode {
+            case .active: img.accessibilityDescription = "CN-WoW Patcher 反和谐已生效"
+            case .ready:  img.accessibilityDescription = "CN-WoW Patcher"
+            case .paused: img.accessibilityDescription = "CN-WoW Patcher 已暂停或未连接"
+            }
+        }
         return img
     }
 
@@ -510,9 +568,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 guard let self = self else { return }
                 self.probingLocalSIP = false
                 self.cachedLocalSIP = status
+                if status == .restricted && !self.didAutoExpandSIPGuide {
+                    self.didAutoExpandSIPGuide = true
+                    self.viewModel.showSIPGuide = true
+                } else if status == .allowed {
+                    self.didAutoExpandSIPGuide = false
+                    self.viewModel.showSIPGuide = false
+                }
                 if !self.client.isSocketOpen {
                     self.refreshLocalIndicators()
                 }
+            }
+        }
+    }
+
+    private func probeExternalWoWVolumesAsync() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let vols = ExternalDrivePrecheck.detectExternalWoWVolumes()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.viewModel.externalWoWVolumes = vols
+                self.statusMenuRevealHelperItem?.isHidden = vols.isEmpty && !self.latestState.hasPermDenied
+                self.resizeMainWindowToFit()
             }
         }
     }
@@ -527,137 +604,294 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func renderDisconnectedLocalIndicators() {
+        let installed = isDaemonInstalled()
+        let regStatus = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        let ctl = daemonSession.controlsState(installed: installed)
         let ind = daemonSession.disconnectedIndicatorsState(
             cachedLocalSIP: cachedLocalSIP,
-            installed: isDaemonInstalled()
+            installed: installed,
+            registrationStatus: regStatus
         )
-        dotSIP.color = .forTone(ind.sipTone)
-        lblSIP.stringValue = ind.sipText
         if ind.needsSIPProbe {
             probeLocalSIPOnce()
         }
-
-        lblStatus.stringValue = ind.statusText
-        lblStatus.toolTip = ind.statusText
-        dotStatus.color = .forTone(ind.statusTone)
-
-        dotHelper.color = .dotOrange
-        lblHelper.stringValue = ind.helperText
-        swEnable.isEnabled = false
-        statusMenuEnableItem?.isEnabled = false
-        statusMenuQuitItem?.title = "退出界面"
-        appMenuQuitItem?.title = "退出界面"
-
         let bnet = isBattleNetRunningLocally()
-        dotBnet.color = bnet ? .dotGreen : .dotGray
-        lblBnet.stringValue = bnet ? "战网：运行中" : "战网：未运行"
+        let hint = daemonSession.disconnectedHint(
+            controls: ctl,
+            cachedLocalSIP: cachedLocalSIP,
+            registrationStatus: regStatus,
+            bnetRunning: bnet
+        )
 
-        btnDiskPerm.isHidden = true
+        toggleSession.handleDisconnect()
+        viewModel.isSocketOpen = false
+        viewModel.registrationStatus = regStatus
+        var disconnectedState = daemonSession.latestState
+        if let knownEn = daemonSession.lastConfirmedEnabled {
+            disconnectedState.enabled = knownEn
+        }
+        viewModel.state = disconnectedState
+        viewModel.lastKnownToggleEnabled = daemonSession.lastConfirmedEnabled
+        viewModel.togglePendingLabel = nil
+        viewModel.toggleFeedback = nil
+        viewModel.sipText = ind.sipText
+        viewModel.sipTone = ind.sipTone
+        viewModel.helperText = ind.helperText
+        viewModel.helperTone = .orange
+        viewModel.bnetRunning = bnet
+        viewModel.statusText = ind.statusText
+        viewModel.statusTone = ind.statusTone
+        viewModel.statusPulse = daemonOpInProgress || pendingDaemonVerify
+        viewModel.showPermActions = false
+        viewModel.instanceCards = []
+        viewModel.hintText = hint.text
+        viewModel.hintTone = hint.tone
+
+        if let lastSt = daemonSession.lastKnownConnectedState {
+            viewModel.lastKnownCards = PatcherViewModel.buildHistoricalCards(from: lastSt)
+            viewModel.lastKnownCapTruncated = lastSt.capTruncated
+            if let ts = daemonSession.lastKnownSnapshotAt {
+                let fmt = DateFormatter()
+                fmt.locale = Locale(identifier: "en_US_POSIX")
+                fmt.dateFormat = "HH:mm"
+                viewModel.lastKnownUpdatedTime = fmt.string(from: ts)
+            } else {
+                viewModel.lastKnownUpdatedTime = nil
+            }
+        } else {
+            viewModel.lastKnownCards = []
+            viewModel.lastKnownUpdatedTime = nil
+            viewModel.lastKnownCapTruncated = false
+        }
+
+        statusMenuEnableItem?.isEnabled = false
+        statusMenuEnableItem?.state = (daemonSession.lastConfirmedEnabled ?? daemonSession.latestState.enabled) ? .on : .off
+        statusMenuBnetItem?.title = bnet ? "切换到战网" : "打开战网"
+        let quitTitle = installed ? "退出界面（后台可能仍在运行）" : "退出界面"
+        statusMenuQuitItem?.title = quitTitle
+        appMenuQuitItem?.title = quitTitle
         statusMenuDiskPermItem?.isHidden = true
-        lblHint.frame = NSRect(x: 26, y: 58, width: (mainWindow.contentView?.bounds.width ?? 480) - 52, height: 20)
-        lblHint.stringValue = bnet
-            ? "安装后台服务后，从战网启动游戏即可自动生效"
-            : "安装后台服务后点击上方「打开战网」，从战网正常进入游戏"
-        lblHint.textColor = bnet ? .hintGold : .textMuted
-        statusItem.button?.image = makeTrayImage(mode: .paused)
+        statusMenuRevealHelperItem?.isHidden = viewModel.externalWoWVolumes.isEmpty
+        let discTrayDesc: String
+        if daemonSession.daemonOpInProgress {
+            discTrayDesc = "CN-WoW Patcher 后台维护中"
+        } else if daemonSession.pendingDaemonVerify {
+            discTrayDesc = "CN-WoW Patcher 后台校验中"
+        } else if installed && regStatus == .requiresApproval {
+            discTrayDesc = "CN-WoW Patcher 等待系统批准"
+        } else {
+            discTrayDesc = "CN-WoW Patcher 后台未连接"
+        }
+        statusItem.button?.image = makeTrayImage(mode: .paused, accessibilityDescription: discTrayDesc)
         statusMenuInfoItem.title = ind.menuInfoTitle
+        updateTrayInstanceItems(HelperState())
+        resizeMainWindowToFit()
+    }
+
+    private func updateTrayInstanceItems(_ st: HelperState) {
+        guard let menu = statusItem?.menu, let infoItem = statusMenuInfoItem else { return }
+        for item in statusMenuInstanceItems {
+            menu.removeItem(item)
+        }
+        statusMenuInstanceItems.removeAll()
+        guard st.phase == .ready else { return }
+        var lines: [String] = []
+        if st.hasInstanceSnapshots && !st.instances.isEmpty && st.negotiationState != .negotiatingV2 {
+            lines = StatusFormatter.formatInstanceLines(st)
+        } else if st.isLegacySummaryOnly && st.gameRunning {
+            lines = ["仅有总体状态（当前为旧版后台，更新后可查看逐窗口状态）"]
+        }
+        guard !lines.isEmpty else { return }
+        let baseIdx = menu.index(of: infoItem)
+        guard baseIdx >= 0 else { return }
+        for (offset, text) in lines.enumerated() {
+            let item = NSMenuItem(title: "  · \(text)", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.insertItem(item, at: baseIdx + 1 + offset)
+            statusMenuInstanceItems.append(item)
+        }
     }
 
     private func applyState(_ st: HelperState) {
-        latestState = st
-        swEnable.isEnabled = st.isConnected
-        statusMenuEnableItem?.isEnabled = st.isConnected
-        let quitTitle = st.isConnected ? "关闭界面（后台继续运行）" : "退出界面"
+        if st.phase == .disconnected {
+            daemonSession.handleDisconnect()
+            toggleSession.handleDisconnect()
+            refreshLocalIndicators()
+            return
+        }
+        let installed = isDaemonInstalled()
+        let canControl = st.isControlsEnabled
+        statusMenuEnableItem?.isEnabled = canControl
+        let quitTitle = st.isConnected ? "退出界面（后台继续运行）" : (installed ? "退出界面（后台可能仍在运行）" : "退出界面")
         statusMenuQuitItem?.title = quitTitle
         appMenuQuitItem?.title = quitTitle
 
         if st.phase == .handshaking {
+            latestState = st
+            let tfPlan = toggleSession.applyAuthoritativeState(st)
             let disp = StatusFormatter.format(st)
-            dotHelper.color = .dotOrange
-            lblHelper.stringValue = "后台服务：握手中…"
-            dotStatus.color = .forTone(disp.tone)
-            lblStatus.stringValue = disp.text
-            lblStatus.toolTip = disp.text
-            statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
+            let hint = StatusFormatter.bottomHint(st)
+            viewModel.isSocketOpen = true
+            var hsDisplay = st
+            if let knownEn = daemonSession.lastConfirmedEnabled {
+                hsDisplay.enabled = knownEn
+            }
+            viewModel.state = hsDisplay
+            viewModel.lastKnownToggleEnabled = daemonSession.lastConfirmedEnabled
+            viewModel.togglePendingLabel = toggleSession.pendingShortLabel
+            viewModel.toggleFeedback = tfPlan.bannerText
+            viewModel.helperText = "后台服务：握手中…"
+            viewModel.helperTone = .orange
+            viewModel.statusText = disp.text
+            viewModel.statusTone = disp.tone
+            viewModel.statusPulse = true
+            viewModel.instanceCards = []
+            viewModel.hintText = hint.text
+            viewModel.hintTone = hint.tone
+            statusItem.button?.image = makeTrayImage(
+                mode: disp.trayMode,
+                accessibilityDescription: StatusFormatter.trayAccessibilityDescription(for: st, display: disp)
+            )
             statusMenuInfoItem.title = disp.menuTitle
+            updateTrayInstanceItems(st)
             updateDaemonButtonTitle()
+            resizeMainWindowToFit()
             return
         }
 
         if st.phase == .ready {
+            reconnectBackoff.reset()
             cachedLocalSIP = st.sipStatus
+            if st.sipStatus == .allowed {
+                didAutoExpandSIPGuide = false
+                if viewModel.showSIPGuide {
+                    viewModel.showSIPGuide = false
+                }
+            } else if st.sipStatus == .restricted && !didAutoExpandSIPGuide {
+                didAutoExpandSIPGuide = true
+                viewModel.showSIPGuide = true
+            }
             let readyPlan = daemonSession.applyReadyState(st)
+            viewModel.lastKnownToggleEnabled = daemonSession.lastConfirmedEnabled ?? st.enabled
+            viewModel.lastKnownCapTruncated = daemonSession.lastKnownConnectedState?.capTruncated ?? false
             for msg in readyPlan.logs { appendLog(msg) }
             if readyPlan.shouldOpenBattleNet {
                 client.sendCommand("WAKE")
-                launchBattleNetNow()
+                launchBattleNetNow(isManualTrigger: false)
             }
         }
 
+        let tfPlan = toggleSession.applyAuthoritativeState(st)
+        for cmd in tfPlan.outgoingCommands {
+            client.sendCommand(cmd)
+        }
+        viewModel.togglePendingLabel = toggleSession.pendingShortLabel
+        if let pendingSeq = tfPlan.schedulePendingTimeoutSeq {
+            // R50: Immediately clear stale feedback before scheduling the new 150ms delayed pending banner.
+            viewModel.toggleFeedback = nil
+            scheduleTogglePendingBannerIfStillWaiting(expectedSeq: pendingSeq)
+            scheduleTogglePendingTimeout(expectedSeq: pendingSeq)
+        } else if toggleSession.pendingShortLabel == nil {
+            viewModel.toggleFeedback = tfPlan.bannerText
+        }
+        if let dismissSeq = tfPlan.scheduleAutoDismissSeq {
+            scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 5.5)
+        }
+
         uncensorEnabled = st.enabled
-        swEnable.state = st.enabled ? .on : .off
         statusMenuEnableItem?.state = st.enabled ? .on : .off
-        lblSwitch.stringValue = st.enabled ? "反和谐" : "已暂停"
-        lblSwitch.textColor = st.enabled ? .dotGreen : .dotOrange
+        // R42: Use local Battle.net detection until the helper has completed an authoritative process scan.
+        let effectiveBnetRunning = st.hasAuthoritativeHelperBattleNet ? st.bnetRunning : isBattleNetRunningLocally()
+        statusMenuBnetItem?.title = effectiveBnetRunning ? "切换到战网" : "打开战网"
 
+        let sipText: String
+        let sipTone: StatusTone
         switch st.sipStatus {
-        case .allowed:
-            dotSIP.color = .dotGreen
-            lblSIP.stringValue = "SIP 调试：已放行"
-        case .restricted:
-            dotSIP.color = .dotRed
-            lblSIP.stringValue = "SIP 调试：未放行"
-        case .unknown:
-            dotSIP.color = .dotOrange
-            lblSIP.stringValue = "SIP 状态：检测失败"
+        case .allowed:    sipText = "SIP 调试：已放行"; sipTone = .green
+        case .restricted: sipText = "SIP 调试：未放行"; sipTone = .red
+        case .unknown:    sipText = "SIP 状态：检测失败"; sipTone = .orange
         }
 
-        dotHelper.color = st.isConnected ? (st.isDaemonOutdated ? .dotOrange : .dotGreen) : .dotOrange
-        if !st.isConnected {
-            lblHelper.stringValue = "后台服务：未连接"
-        } else if st.isDaemonOutdated {
-            let verLabel = st.helperVersion.isEmpty ? "旧版" : st.helperVersion
-            lblHelper.stringValue = st.daemonMode ? "后台服务待更新 (\(verLabel))" : "检测到旧按需服务，请安装常驻"
-        } else {
-            lblHelper.stringValue = StatusFormatter.daemonLabel(st)
-        }
+        let cards = PatcherViewModel.buildInstanceCards(from: st)
 
-        dotBnet.color = st.bnetRunning ? .dotGreen : .dotGray
-        lblBnet.stringValue = st.bnetRunning ? "战网：运行中" : "战网：未运行"
-        let contentW = mainWindow.contentView?.bounds.width ?? 480
-        let showPermGuide = st.hasPermDenied
-        btnDiskPerm.isHidden = !showPermGuide
-        statusMenuDiskPermItem?.isHidden = !showPermGuide
-        lblHint.frame = NSRect(x: 26, y: 58, width: showPermGuide ? (contentW - 156) : (contentW - 52), height: 20)
-        let hint = StatusFormatter.bottomHint(st)
-        lblHint.stringValue = hint.text
-        lblHint.textColor = .forHintTone(hint.tone)
+        viewModel.isSocketOpen = true
+        viewModel.state = st
+        viewModel.sipText = sipText
+        viewModel.sipTone = sipTone
+        viewModel.bnetRunning = effectiveBnetRunning
+        viewModel.showPermActions = st.hasPermDenied
+        viewModel.instanceCards = cards
 
-        let disp = StatusFormatter.format(st)
-        lblStatus.stringValue = disp.text
-        lblStatus.toolTip = disp.text
-        dotStatus.color = .forTone(disp.tone)
-        statusItem.button?.image = makeTrayImage(mode: disp.trayMode)
-        statusMenuInfoItem.title = disp.menuTitle
+        statusMenuDiskPermItem?.isHidden = !st.hasPermDenied
+        statusMenuRevealHelperItem?.isHidden = !st.hasPermDenied && viewModel.externalWoWVolumes.isEmpty
+        updateTrayInstanceItems(st)
+        // Single-commit connected UI update (helperText, statusText, hintText, menuTitle & tray icon) via resolveConnectedDisplay.
         updateDaemonButtonTitle()
+        resizeMainWindowToFit()
     }
 
     // MARK: - LaunchDaemon Lifecycle Actions
     func applyDaemonControls(_ ctl: DaemonControlsState) {
-        btnDaemon.title = ctl.buttonTitle
-        btnDaemon.isEnabled = ctl.buttonEnabled
+        let installed = isDaemonInstalled()
+        viewModel.controls = ctl
+        let canReconnect = daemonSession.canExecuteManualReconnect(installed: installed)
         statusMenuDaemonItem?.title = ctl.menuDaemonTitle
         statusMenuDaemonItem?.isEnabled = ctl.menuDaemonEnabled
         statusMenuUninstallItem?.isHidden = ctl.menuUninstallHidden
         statusMenuUninstallItem?.isEnabled = ctl.menuUninstallEnabled
+        statusMenuReconnectItem?.isHidden = !canReconnect
+        statusMenuReconnectItem?.isEnabled = canReconnect
+
+        guard daemonSession.latestState.isConnected else { return }
+
+        // R68 + R69 + R70: Resolve the complete connected presentation once via the shared pure model
+        // and commit through PatcherViewModel.applyConnectedDisplay (single commit, zero duplicate icon writes).
+        let ui = daemonSession.resolveConnectedDisplay(controls: ctl)
+        viewModel.applyConnectedDisplay(ui)
+        statusMenuInfoItem.title = ui.menuTitle
+        statusItem.button?.image = makeTrayImage(
+            mode: ui.trayMode,
+            accessibilityDescription: ui.trayAccessibilityDescription
+        )
+    }
+
+    @objc private func onReconnectDaemon() {
+        let installed = isDaemonInstalled()
+        guard daemonSession.canExecuteManualReconnect(installed: installed) else { return }
+        reconnectBackoff.reset()
+        appendLog("[系统] 正在重新连接后台服务…")
+        client.disconnect()
+        daemonSession.handleDisconnect()
+        toggleSession.handleDisconnect()
+        refreshRegistrationStatus()
+        refreshLocalIndicators()
+        if client.connect() {
+            appendLog("[系统] 已发起重新连接，等待后台握手与首份状态…")
+        } else {
+            reconnectBackoff.recordFailure(monoNow: ProcessInfo.processInfo.systemUptime)
+            daemonSession.handleReconnectAttemptFailed()
+            refreshRegistrationStatus()
+            let installedAfter = isDaemonInstalled()
+            appendLog(DaemonLifecycleSession.reconnectFailureWarningLog(
+                installed: installedAfter,
+                registrationStatus: viewModel.registrationStatus
+            ))
+            refreshLocalIndicators()
+        }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === statusMenuReconnectItem {
+            let canReconnect = daemonSession.canExecuteManualReconnect(installed: isDaemonInstalled())
+            menuItem.isHidden = !canReconnect
+            return canReconnect
+        }
         return validateTrayMenuItem(
             menuItem,
             enableItem: statusMenuEnableItem,
             daemonItem: statusMenuDaemonItem,
-            uninstallItem: statusMenuUninstallItem
+            uninstallItem: statusMenuUninstallItem,
+            reconnectItem: nil
         )
     }
 
@@ -665,20 +899,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         applyDaemonControls(daemonSession.controlsState(installed: DaemonManager.isLaunchDaemonInstalled))
     }
 
+    @objc private func onOpenLoginItemsSettings() {
+        DaemonManager.openLoginItemsSettings()
+        appendLog("[提示] 已请求打开「系统设置 → 通用 → 登录项」，请确认允许 \(kLaunchDaemonLabel) 在后台运行（如未自动跳转请手动前往系统设置）")
+    }
+
     @objc private func onOpenFullDiskAccess() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-            NSWorkspace.shared.open(url)
-            appendLog("[提示] 已打开「完全磁盘访问权限」，请勾选 \(kLaunchDaemonLabel)（如未出现，点 + 并按 Cmd+Shift+G 添加 \(kPrivilegedHelperPath)）")
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"),
+           NSWorkspace.shared.open(url) {
+            appendLog("[提示] 已打开「完全磁盘访问权限」，请勾选 \(kLaunchDaemonLabel)（也可点击「在 Finder 定位后台」直接拖入）")
+        } else {
+            appendLog("[提示] 未能自动跳转到系统设置，请手动打开「系统设置 → 隐私与安全性 → 完全磁盘访问权限」并添加 \(kPrivilegedHelperPath)")
         }
     }
 
-    @objc private func onUninstallDaemonOnly() {
+    @objc private func onRevealHelperInFinder() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: kPrivilegedHelperPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: kPrivilegedHelperPath)])
+            appendLog("[提示] 已在 Finder 中定位 \(kPrivilegedHelperPath)，可直接拖入「完全磁盘访问权限」列表")
+        } else if NSWorkspace.shared.open(URL(fileURLWithPath: kPrivilegedHelperDir)) {
+            appendLog("[提示] 后台程序尚未安装，已打开 \(kPrivilegedHelperDir)")
+        } else {
+            appendLog("[提示] 未找到 \(kPrivilegedHelperPath)，请先安装后台服务")
+        }
+    }
+
+    /// M03: Explicit pre-uninstall impact explanation before entering macOS admin authorization.
+    private func confirmAndUninstallDaemon() {
+        guard daemonSession.canStartUninstall else {
+            let reason = daemonSession.isProtectedNonReplaceableConnected
+                ? "[提示] 当前后台服务版本较新、无法识别或协议不兼容，已只读保护，请核对并使用配套版本"
+                : "[提示] 后台服务维护、握手校验或状态同步正在进行中，请稍候…"
+            appendLog(reason)
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "确定卸载后台服务？"
+        alert.informativeText = "卸载后会停止常驻后台守护并移除系统服务配置，后续新启动的游戏将不再自动生效。\n\n您的游戏客户端文件、版本偏移缓存和界面偏好不会被删除；如需再次使用，随时可重新安装。"
+        alert.addButton(withTitle: "卸载后台服务")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else {
+            appendLog("[系统] 已取消卸载后台服务")
+            return
+        }
         performUninstallDaemon()
+    }
+
+    @objc private func onUninstallDaemonOnly() {
+        confirmAndUninstallDaemon()
     }
 
     private func performUninstallDaemon() {
         guard daemonSession.beginUninstall() else {
-            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
+            let reason = daemonSession.isProtectedNonReplaceableConnected
+                ? "[提示] 当前后台服务版本较新、无法识别或协议不兼容，已只读保护，请核对并使用配套版本"
+                : "[提示] 后台服务维护、握手校验或状态同步正在进行中，请稍候…"
+            appendLog(reason)
             return
         }
         updateDaemonButtonTitle()
@@ -690,8 +969,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             let plan = self.daemonSession.applyUninstallCompletion(ok: ok, stderr: err)
             if plan.shouldDisconnectAndClearState {
                 self.client.disconnect()
+                self.toggleSession.handleDisconnect()
                 self.latestState = HelperState()
             }
+            self.reconnectBackoff.reset()
+            self.refreshRegistrationStatus()
             for msg in plan.logs { self.appendLog(msg) }
             self.updateDaemonButtonTitle()
             self.refreshLocalIndicators()
@@ -700,7 +982,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func installOrUpdateDaemon(openBattleNetOnReady: Bool = false) {
         guard daemonSession.beginInstall(openBattleNetOnReady: openBattleNetOnReady) else {
-            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
+            let reason = daemonSession.isProtectedNonReplaceableConnected
+                ? "[提示] 当前后台服务版本较新、无法识别或协议不兼容，已只读保护，请核对并使用配套版本"
+                : "[提示] 后台服务维护、握手校验或状态同步正在进行中，请稍候…"
+            appendLog(reason)
             return
         }
         updateDaemonButtonTitle()
@@ -711,13 +996,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             guard let self = self else { return }
             let plan = self.daemonSession.applyInstallCompletion(ok: ok, stderr: err)
             if plan.shouldVerifyHandshake {
-                // Always disconnect & advance HelperClient generation even if EOF already closed fd,
-                // invalidating any stale main-queue READY/STATE/disconnect callbacks from the old socket.
                 self.client.disconnect()
+                self.toggleSession.handleDisconnect()
                 self.daemonSession.latestState = HelperState()
             } else if case .incompleteRecovery = plan.outcome {
                 self.client.disconnect()
+                self.toggleSession.handleDisconnect()
             }
+            self.reconnectBackoff.reset()
+            self.refreshRegistrationStatus()
             for msg in plan.logs { self.appendLog(msg) }
             self.updateDaemonButtonTitle()
             self.refreshLocalIndicators()
@@ -749,85 +1036,171 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         switch daemonSession.controlsState(installed: installed).primaryAction {
         case .busy:
-            appendLog("[提示] 后台服务维护或握手校验正在进行中，请稍候…")
+            appendLog("[提示] 后台服务维护、握手校验或状态同步正在进行中，请稍候…")
+        case .newerDaemon:
+            appendLog("[提示] 当前后台服务版本较新、无法识别或协议不兼容，请核对并使用配套版本维护")
         case .uninstall:
-            performUninstallDaemon()
+            confirmAndUninstallDaemon()
         case .install, .update, .reinstall:
             installOrUpdateDaemon()
         }
     }
 
     // MARK: - User Actions
-    @objc private func onSwitchEnableChanged() {
-        guard latestState.isConnected else {
-            swEnable.state = uncensorEnabled ? .on : .off
-            return
+    private func scheduleToggleAutoDismiss(expectedSeq: UInt64, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self = self else { return }
+            if self.toggleSession.handleAutoDismiss(expectedSeq: expectedSeq) {
+                self.viewModel.toggleFeedback = self.toggleSession.bannerText
+                self.resizeMainWindowToFit()
+            }
         }
-        let en = (swEnable.state == .on)
-        uncensorEnabled = en
-        client.sendCommand("ENABLED\t\(en ? 1 : 0)")
+    }
+
+    private func scheduleTogglePendingBannerIfStillWaiting(expectedSeq: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let self = self, self.toggleSession.isPending(seq: expectedSeq) else { return }
+            self.viewModel.toggleFeedback = self.toggleSession.bannerText
+        }
+    }
+
+    private func scheduleTogglePendingTimeout(expectedSeq: UInt64) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
+            guard let self = self else { return }
+            if let tmoPlan = self.toggleSession.handlePendingTimeout(expectedSeq: expectedSeq, currentState: self.latestState) {
+                self.viewModel.togglePendingLabel = self.toggleSession.pendingShortLabel
+                self.viewModel.toggleFeedback = tmoPlan.bannerText
+                if let dismissSeq = tmoPlan.scheduleAutoDismissSeq {
+                    self.scheduleToggleAutoDismiss(expectedSeq: dismissSeq, delay: 3.5)
+                }
+            }
+        }
+    }
+
+    private func applyUserToggleEnable(_ next: Bool) {
+        guard let plan = toggleSession.beginToggle(target: next, currentState: latestState) else { return }
+        // R38 & R50: Never optimistically flip daemon-confirmed switch, AND immediately clear any stale prior banner
+        // before scheduling the 150ms delayed pending banner so reverse clicks never show contradictory text!
+        for cmd in plan.commands {
+            client.sendCommand(cmd)
+        }
+        viewModel.toggleFeedback = nil
+        viewModel.togglePendingLabel = toggleSession.pendingShortLabel
+        scheduleTogglePendingBannerIfStillWaiting(expectedSeq: plan.pendingSeq)
+        scheduleTogglePendingTimeout(expectedSeq: plan.pendingSeq)
+    }
+
+    private func onUserToggleFlip() {
+        let next = toggleSession.nextToggleTarget(confirmedEnabled: latestState.enabled)
+        applyUserToggleEnable(next)
     }
 
     @objc private func onMenuToggleEnable() {
-        guard latestState.isConnected else { return }
-        let next = !uncensorEnabled
-        uncensorEnabled = next
-        swEnable.state = next ? .on : .off
-        client.sendCommand("ENABLED\t\(next ? 1 : 0)")
+        onUserToggleFlip()
     }
 
-    @objc private func onToggleHideDock() {
-        hideDockIcon = !hideDockIcon
-        if hideDockIcon {
-            appendLog("[界面] 已切换为「仅菜单栏运行」，随时可点击顶部 W 图标呼出窗口")
+    @objc private func onOpenReleasesPage() {
+        if let url = URL(string: ReleaseLinks.releasesPageURL), NSWorkspace.shared.open(url) {
+            appendLog("[系统] 已在浏览器打开发布页：\(ReleaseLinks.releasesPageURL)")
         } else {
-            appendLog("[界面] 已恢复 Dock 图标显示")
-            showMainWindow()
+            appendLog("[提示] 未能自动打开浏览器，请手动访问：\(ReleaseLinks.releasesPageURL)")
         }
     }
 
     @objc private func onOpenBattleNet() {
-        if !client.isConnected {
-            NSApp.activate(ignoringOtherApps: true)
-            if daemonOpInProgress || pendingDaemonVerify {
-                let alert = NSAlert()
-                alert.messageText = "后台服务正在部署中"
-                alert.informativeText = "后台服务维护操作尚未完成，请等待片刻亮绿灯后再进游戏；也可以先打开战网。"
-                alert.addButton(withTitle: "好，稍候再开")
-                alert.addButton(withTitle: "仍打开战网")
-                if alert.runModal() != .alertSecondButtonReturn {
-                    return
-                }
-                launchBattleNetNow()
-                return
+        let regStatus = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        viewModel.registrationStatus = regStatus
+        let plan = daemonSession.battleNetLaunchRecoveryPlan(
+            installed: isDaemonInstalled(),
+            isSocketOpen: client.isSocketOpen,
+            registrationStatus: regStatus
+        )
+        if plan.kind == .proceedDirect {
+            if latestState.isControlsEnabled {
+                client.sendCommand("WAKE")
             }
-            let actionTitle = DaemonManager.isLaunchDaemonInstalled ? "重装后台服务" : "安装后台服务"
-            let alert = NSAlert()
-            alert.messageText = "后台服务尚未运行"
-            alert.informativeText = "当前后台反和谐服务未运行，直接进入游戏将不会生效。建议先点击「\(actionTitle)」（仅需输入一次密码，后续开机自动生效），也可以先打开战网更新客户端。"
-            alert.addButton(withTitle: actionTitle)
-            alert.addButton(withTitle: "仍打开战网")
-            alert.addButton(withTitle: "取消")
-            let resp = alert.runModal()
-            if resp == .alertFirstButtonReturn {
-                installOrUpdateDaemon(openBattleNetOnReady: true)
-                return
-            } else if resp != .alertSecondButtonReturn {
-                return
-            }
-        } else {
-            client.sendCommand("WAKE")
+            launchBattleNetNow(isManualTrigger: true)
+            return
         }
 
-        launchBattleNetNow()
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = plan.alertTitle
+        alert.informativeText = plan.alertBody
+        alert.addButton(withTitle: plan.primaryButtonTitle)
+        if let secondary = plan.secondaryButtonTitle {
+            alert.addButton(withTitle: secondary)
+        }
+        if plan.hasCancelButton {
+            alert.addButton(withTitle: "取消")
+        }
+
+        let resp = alert.runModal()
+        if resp == .alertSecondButtonReturn, plan.secondaryButtonTitle != nil {
+            launchBattleNetNow(isManualTrigger: true)
+            return
+        }
+        guard resp == .alertFirstButtonReturn else { return }
+
+        // Re-validate state after modal returns so stale recovery intents cancel cleanly (R54).
+        let freshReg = DaemonManager.queryLegacyDaemonRegistrationStatus()
+        viewModel.registrationStatus = freshReg
+        let freshPlan = daemonSession.battleNetLaunchRecoveryPlan(
+            installed: isDaemonInstalled(),
+            isSocketOpen: client.isSocketOpen,
+            registrationStatus: freshReg
+        )
+        switch plan.kind {
+        case .waitDeploying, .waitHandshaking, .waitInitialScan, .proceedDirect:
+            return
+        case .openLoginItemsApproval:
+            guard freshPlan.kind == .openLoginItemsApproval else {
+                appendLog("[提示] 后台批准状态已变化，请核对后再操作")
+                refreshLocalIndicators()
+                return
+            }
+            onOpenLoginItemsSettings()
+        case .reconnectApprovedDaemon:
+            guard freshPlan.kind == .reconnectApprovedDaemon else {
+                appendLog("[提示] 后台状态已变化，请核对后再操作")
+                refreshLocalIndicators()
+                return
+            }
+            onReconnectDaemon()
+        case .syncTimedOutRepair, .installOrReinstallDaemon:
+            guard freshPlan.kind == plan.kind else {
+                appendLog("[提示] 弹窗期间连接或批准状态已变化，已取消自动安装（请以当前界面状态为准）")
+                refreshLocalIndicators()
+                return
+            }
+            let latestAction = daemonSession.controlsState(installed: isDaemonInstalled()).primaryAction
+            guard latestAction == .install || latestAction == .update || latestAction == .reinstall else {
+                appendLog("[提示] 弹窗期间后台状态已变化，已取消自动安装（请以当前界面状态为准）")
+                updateDaemonButtonTitle()
+                return
+            }
+            installOrUpdateDaemon(openBattleNetOnReady: true)
+        }
     }
 
-    private func launchBattleNetNow() {
+    private func launchBattleNetNow(isManualTrigger: Bool) {
+        guard !isLaunchingBattleNet else {
+            if !isManualTrigger {
+                appendLog("[战网] 已有战网启动请求进行中，已合并本次安装后的自动打开（若启动失败可点击「打开战网」手动重试）")
+            }
+            return
+        }
+        isLaunchingBattleNet = true
+        let capturedTxId = daemonSession.installTxId
         BattleNetLauncher.openBattleNet { [weak self] wasRunning, pid, error in
             guard let self = self else { return }
+            self.isLaunchingBattleNet = false
             if let error = error {
                 self.appendLog("[错误] 打开战网失败: \(error)")
             } else if let pid = pid {
+                if isManualTrigger {
+                    self.daemonSession.recordManualBattleNetLaunch(succeeded: true, capturedTxId: capturedTxId)
+                }
                 let action = wasRunning ? "已切换到战网客户端" : "已启动战网客户端"
                 self.appendLog("[战网] \(action) (PID \(pid))")
             } else {
@@ -844,91 +1217,113 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func showMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         mainWindow.makeKeyAndOrderFront(nil)
+        resizeMainWindowToFit()
     }
 
-    // MARK: - Log Window
+    @objc private func onToggleLaunchMinimized() {
+        launchMinimized.toggle()
+        appendLog(launchMinimized
+            ? "[界面] 已设为启动时自动最小化到菜单栏"
+            : "[界面] 已设为启动时显示控制面板")
+    }
+
+    @objc private func onToggleHideDock() {
+        hideDockIcon.toggle()
+        appendLog(hideDockIcon
+            ? "[界面] 已隐藏 Dock 图标（随时可从菜单栏图标打开主窗口）"
+            : "[界面] 已恢复 Dock 图标显示")
+        if !hideDockIcon {
+            showMainWindow()
+        }
+    }
+
+    // MARK: - Log & Anonymized Diagnostics Window
+    private func buildSanitizedDiagnosticsReport() -> String {
+        let osVer = ProcessInfo.processInfo.operatingSystemVersion
+        let osStr = "\(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+        let installed = isDaemonInstalled()
+        let ctl = daemonSession.controlsState(installed: installed)
+        let repairTitle: String?
+        switch ctl.primaryAction {
+        case .install, .update, .reinstall:
+            repairTitle = ctl.buttonTitle
+        default:
+            repairTitle = nil
+        }
+        return DiagnosticsBuilder.buildReport(
+            state: latestState,
+            cachedLocalSIP: cachedLocalSIP,
+            daemonInstalled: installed,
+            macOSVersion: osStr,
+            externalWoWDetected: !viewModel.externalWoWVolumes.isEmpty,
+            recentLogs: logLines,
+            localBattleNetRunning: isBattleNetRunningLocally(),
+            lastSeenHelperVersion: daemonSession.lastSeenHelperVersion,
+            lastSeenHelperBuildState: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenHelperBuildState : nil,
+            lastSeenVersionRelation: daemonSession.hasSeenReadyDaemon ? daemonSession.lastSeenVersionRelation : nil,
+            registrationStatus: DaemonManager.queryLegacyDaemonRegistrationStatus(),
+            isMaintenanceOperating: daemonSession.daemonOpInProgress,
+            isMaintenanceVerifying: daemonSession.pendingDaemonVerify,
+            isNegotiationSyncTimedOut: daemonSession.isNegotiationSyncTimedOut,
+            repairActionTitle: repairTitle,
+            lastConfirmedWorkerSeq: daemonSession.lastKnownConnectedState?.workerTickSeq,
+            lastConfirmedAt: daemonSession.lastKnownSnapshotAt
+        )
+    }
+
     @objc private func onOpenLogWindow() {
+        openLogWindow(requireSearchBarVisible: false)
+    }
+
+    private func openLogWindow(requireSearchBarVisible: Bool) {
         if logWindow == nil {
             let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 660, height: 390),
+                contentRect: NSRect(x: 0, y: 0, width: 620, height: 390),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
-            win.title = "CN-WoW Patcher · 运行日志"
-            win.backgroundColor = .panelDark
+            win.title = "CN-WoW Patcher · 运行日志与脱敏诊断"
+            win.backgroundColor = NSColor(red: 0x10/255.0, green: 0x12/255.0, blue: 0x18/255.0, alpha: 1.0)
             win.isReleasedWhenClosed = false
-
-            let scroll = NSScrollView(frame: win.contentView!.bounds)
-            scroll.autoresizingMask = [.width, .height]
-            scroll.hasVerticalScroller = true
-            scroll.drawsBackground = true
-            scroll.backgroundColor = .panelDark
-
-            let tv = NSTextView(frame: scroll.bounds)
-            tv.isEditable = false
-            tv.isSelectable = true
-            tv.backgroundColor = .panelDark
-            tv.textColor = .textLight
-            tv.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-            tv.autoresizingMask = [.width]
-            scroll.documentView = tv
-
-            win.contentView?.addSubview(scroll)
+            win.contentView = NSHostingView(rootView: LogWindowView(model: viewModel))
             logWindow = win
-            logScrollView = scroll
-            logTextView = tv
-            refreshLogTextView(forceScrollToBottom: true)
         }
         if let lw = logWindow {
-            var pt = mainWindow.frame.origin
-            pt.x += mainWindow.frame.width + 12
-            if let vis = (mainWindow.screen ?? NSScreen.main)?.visibleFrame {
-                if pt.x + lw.frame.width > vis.maxX {
-                    pt.x = mainWindow.frame.minX - lw.frame.width - 12
-                }
-                let maxX = max(vis.minX, vis.maxX - lw.frame.width)
-                let maxY = max(vis.minY, vis.maxY - lw.frame.height)
-                pt.x = min(max(pt.x, vis.minX), maxX)
-                pt.y = min(max(pt.y, vis.minY), maxY)
+            // M07: Preserve user's placement when the log window is already visible and reachable on any screen;
+            // reposition beside the main panel only on first open, reopen from hidden, off-screen recovery, or ⌘F when the search bar itself lies off-screen.
+            if let pt = PatcherViewModel.resolvedLogWindowOrigin(
+                currentOrigin: lw.frame.origin,
+                logSize: lw.frame.size,
+                isVisible: lw.isVisible,
+                mainFrame: mainWindow.frame,
+                hostVisibleFrame: (mainWindow.screen ?? NSScreen.main)?.visibleFrame,
+                allVisibleFrames: NSScreen.screens.map(\.visibleFrame),
+                requireSearchBarVisible: requireSearchBarVisible
+            ) {
+                lw.setFrameOrigin(pt)
             }
-            lw.setFrameOrigin(pt)
             NSApp.activate(ignoringOtherApps: true)
             lw.makeKeyAndOrderFront(nil)
         }
     }
 
-    private func appendLog(_ line: String, isHistory: Bool = false) {
-        if isHistory && logLines.contains(line) { return }
-        logLines.append(line)
-        if logLines.count > 200 { logLines.removeFirst(logLines.count - 200) }
-        refreshLogTextView(forceScrollToBottom: false)
+    @objc private func onFindInLogs() {
+        openLogWindow(requireSearchBarVisible: true)
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: .cnwowFocusLogSearch, object: nil)
+        }
     }
 
-    private func refreshLogTextView(forceScrollToBottom: Bool) {
-        guard let tv = logTextView else { return }
-        let scroll = logScrollView
-        let wasAtBottom: Bool
-        let prevOrigin = scroll?.contentView.bounds.origin ?? .zero
-        if forceScrollToBottom {
-            wasAtBottom = true
-        } else if let sv = scroll {
-            let visibleMaxY = sv.documentVisibleRect.maxY
-            let contentMaxY = tv.bounds.maxY
-            wasAtBottom = (contentMaxY <= sv.contentSize.height) || (visibleMaxY >= contentMaxY - 24)
-        } else {
-            wasAtBottom = true
+    private func appendLog(_ line: String, isHistory: Bool = false) {
+        if isHistory && logEntries.contains(where: { $0.text == line }) { return }
+        nextLogID &+= 1
+        logEntries.append(LogEntry(id: nextLogID, text: line))
+        if logEntries.count > 200 {
+            logEntries.removeFirst(logEntries.count - 200)
         }
-        tv.string = logLines.joined(separator: "\n")
-        if wasAtBottom {
-            tv.scrollToEndOfDocument(nil)
-        } else if let sv = scroll {
-            tv.layoutManager?.ensureLayout(for: tv.textContainer!)
-            let maxY = max(0, tv.bounds.height - sv.contentSize.height)
-            let clamped = NSPoint(x: prevOrigin.x, y: min(prevOrigin.y, maxY))
-            sv.contentView.scroll(to: clamped)
-            sv.reflectScrolledClipView(sv.contentView)
-        }
+        viewModel.logEntries = logEntries
+        viewModel.logLines = logLines
     }
 
     @objc private func onQuitApp() {
