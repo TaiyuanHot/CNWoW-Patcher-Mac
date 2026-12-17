@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'LICENSE'
+
+jobs:
+  test-and-build-macos-arm64:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run full test suite (C Release + ASan/UBSan + TSan + Swift + Shell)
+        run: |
+          make test
+
+      - name: Build & verify CN-WoW Patcher.app (codesign + minos=14.0)
+        run: |
+          make app

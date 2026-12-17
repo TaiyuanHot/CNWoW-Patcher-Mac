@@ -18,19 +18,70 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Run test suite before release build
+        run: |
+          make test
+
       - name: Build CN-WoW Patcher.app (Apple Silicon arm64)
         run: |
           make app
 
+      - name: Verify version consistency across tag, bundle, GUI & helper
+        run: |
+          APP_PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "build/CN-WoW Patcher.app/Contents/Info.plist")
+          APP_PLIST_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "build/CN-WoW Patcher.app/Contents/Info.plist")
+          HLP_PLIST_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "build/helper-Info.plist")
+          GUI_APP_VER=$(sed -n 's/^let kAppVersion[[:space:]]*=[[:space:]]*"v\([^"]*\)".*/\1/p' app/StatusFormatter.swift)
+          GUI_HLP_VER=$(sed -n 's/^let kExpectedHelperVer[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' app/StatusFormatter.swift)
+          GUI_HLP_BUILD=$(sed -n 's/^let kExpectedHelperBuild[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' app/StatusFormatter.swift)
+          C_HLP_VER=$(sed -n 's/^#define HELPER_VER[[:space:]]*"\([^"]*\)".*/\1/p' helper/cnwow_helper.c)
+          C_HLP_BUILD=$(sed -n 's/^#define HELPER_BUILD[[:space:]]*\([0-9][0-9]*\).*/\1/p' helper/cnwow_helper.c)
+          echo "Versions: app_plist=${APP_PLIST_VER} helper_plist=${HLP_PLIST_VER} gui_app=${GUI_APP_VER} gui_helper=${GUI_HLP_VER} c_helper=${C_HLP_VER}"
+          echo "Builds: app_plist=${APP_PLIST_BUILD} gui_helper=${GUI_HLP_BUILD} c_helper=${C_HLP_BUILD}"
+          if [ -z "$APP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$HLP_PLIST_VER" ] || [ "$APP_PLIST_VER" != "$GUI_APP_VER" ] || [ "$APP_PLIST_VER" != "$GUI_HLP_VER" ] || [ "$APP_PLIST_VER" != "$C_HLP_VER" ]; then
+            echo "ERROR: Version mismatch between build artifacts and source constants!" >&2
+            exit 1
+          fi
+          if [ -z "$APP_PLIST_BUILD" ] || [ "$APP_PLIST_BUILD" != "$GUI_HLP_BUILD" ] || [ "$APP_PLIST_BUILD" != "$C_HLP_BUILD" ]; then
+            echo "ERROR: Build number mismatch between build artifacts and source constants!" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$APP_PLIST_VER" != "$TAG_VER" ]; then
+              echo "ERROR: Git tag v${TAG_VER} does not match built version ${APP_PLIST_VER}!" >&2
+              exit 1
+            fi
+          fi
+          echo "[OK] All version and build strings match: ${APP_PLIST_VER} (build ${APP_PLIST_BUILD})"
+
+      - name: Build DMG installer (Apple Silicon arm64)
+        id: dmg
+        run: |
+          RAW_TAG="${GITHUB_REF_NAME:-dev}"
+          SAFE_TAG="$(printf '%s' "$RAW_TAG" | LC_ALL=C sed -e 's/[^A-Za-z0-9._-]/-/g' -e 's/^-*//' -e 's/-*$//')"
+          [ -n "$SAFE_TAG" ] || SAFE_TAG="dev"
+          DMG_NAME="CN-WoW-Patcher-Mac-${SAFE_TAG}-arm64.dmg"
+          DMG_PATH="build/${DMG_NAME}"
+          ./scripts/build_dmg.sh "${DMG_PATH}"
+          DMG_SHA=$(shasum -a 256 "${DMG_PATH}" | awk '{print $1}')
+          echo "dmg_name=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "dmg_path=${DMG_PATH}" >> "$GITHUB_OUTPUT"
+          echo "dmg_sha=${DMG_SHA}" >> "$GITHUB_OUTPUT"
+
       - name: Package & Checksums
         id: pkg
         run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          ZIP_NAME="CN-WoW-Patcher-Mac-${TAG}-arm64.zip"
-          ditto -c -k --sequesterRsrc --keepParent "build/CN-WoW Patcher.app" "build/${ZIP_NAME}"
-          ZIP_SHA=$(shasum -a 256 "build/${ZIP_NAME}" | awk '{print $1}')
+          RAW_TAG="${GITHUB_REF_NAME:-dev}"
+          SAFE_TAG="$(printf '%s' "$RAW_TAG" | LC_ALL=C sed -e 's/[^A-Za-z0-9._-]/-/g' -e 's/^-*//' -e 's/-*$//')"
+          [ -n "$SAFE_TAG" ] || SAFE_TAG="dev"
+          ZIP_NAME="CN-WoW-Patcher-Mac-${SAFE_TAG}-arm64.zip"
+          ZIP_PATH="build/${ZIP_NAME}"
+          ditto -c -k --sequesterRsrc --keepParent "build/CN-WoW Patcher.app" "${ZIP_PATH}"
+          ZIP_SHA=$(shasum -a 256 "${ZIP_PATH}" | awk '{print $1}')
           HELPER_SHA=$(shasum -a 256 "build/CN-WoW Patcher.app/Contents/Helpers/cnwow-helper" | awk '{print $1}')
           echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
+          echo "zip_path=${ZIP_PATH}" >> "$GITHUB_OUTPUT"
           echo "zip_sha=${ZIP_SHA}" >> "$GITHUB_OUTPUT"
           echo "helper_sha=${HELPER_SHA}" >> "$GITHUB_OUTPUT"
 
@@ -38,20 +89,27 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: CN-WoW-Patcher-Mac-arm64
-          path: build/CN-WoW-Patcher-Mac-*-arm64.zip
+          path: |
+            ${{ steps.dmg.outputs.dmg_path }}
+            ${{ steps.pkg.outputs.zip_path }}
+          if-no-files-found: error
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: CN-WoW Patcher (macOS) ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           body: |
             ### Apple Silicon (M1 / M2 / M3 / M4 / M5 及后续全系) 原生版本
 
+            - **DMG SHA256**: `${{ steps.dmg.outputs.dmg_sha }}`
             - **ZIP SHA256**: `${{ steps.pkg.outputs.zip_sha }}`
             - **cnwow-helper SHA256**: `${{ steps.pkg.outputs.helper_sha }}`
 
-            > 首次下载解压后，请先按 README 说明在恢复模式放开 SIP 调试限制（`csrutil enable --without debug`），若提示“已损坏/无法验证开发者”请对 `.app` 执行 `xattr -cr` 后再打开。
-          generate_release_notes: true
+            > 首次下载解压并拖入「应用程序」文件夹后，请先按 README 说明在恢复模式放开 SIP 调试限制（`csrutil enable --without debug`）；若提示“已损坏/无法验证开发者”，请执行 `xattr -cr "/Applications/CN-WoW Patcher.app"` 与 `codesign --force --sign - "/Applications/CN-WoW Patcher.app"`（**切勿添加 `--deep`**）后再打开。
+          generate_release_notes: ${{ !contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
           files: |
-            build/CN-WoW-Patcher-Mac-*-arm64.zip
+            ${{ steps.dmg.outputs.dmg_path }}
+            ${{ steps.pkg.outputs.zip_path }}
