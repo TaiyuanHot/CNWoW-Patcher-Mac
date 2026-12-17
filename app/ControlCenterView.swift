@@ -208,6 +208,7 @@ final class PatcherViewModel: ObservableObject {
             switch inst.flavor {
             case "forever": flavorLabel = "无限服"
             case "retail":  flavorLabel = "正式服"
+            case "classic": flavorLabel = "怀旧服"
             default:        flavorLabel = "未知端"
             }
             let launchStr = StatusFormatter.formatShortClockTime(

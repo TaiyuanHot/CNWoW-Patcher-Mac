@@ -37,13 +37,19 @@ static bool ends_with(const char *str, const char *suffix) {
 
 static const char *find_last_wow_app_marker(const char *path, bool require_trailing_slash) {
     if (!path) return NULL;
-    const char *needle = "/World of Warcraft.app";
-    size_t nlen = strlen(needle);
+    /* Retail / Forever ship "World of Warcraft.app"; MoP Classic (_classic_, 5.5.x) ships
+     * "World of Warcraft Classic.app". Return the LAST bundle marker of either name. */
+    static const char *const needles[] = { "/World of Warcraft.app", "/World of Warcraft Classic.app" };
     const char *app_marker = NULL;
-    for (const char *p = path; (p = strstr(p, needle)) != NULL; p++) {
-        char after = p[nlen];
-        if (after == '/' || (!require_trailing_slash && after == '\0')) {
-            app_marker = p;
+    for (size_t k = 0; k < sizeof(needles) / sizeof(needles[0]); k++) {
+        const char *needle = needles[k];
+        size_t nlen = strlen(needle);
+        for (const char *p = path; (p = strstr(p, needle)) != NULL; p++) {
+            char after = p[nlen];
+            if ((after == '/' || (!require_trailing_slash && after == '\0')) &&
+                (!app_marker || p > app_marker)) {
+                app_marker = p;
+            }
         }
     }
     return app_marker;
@@ -313,6 +319,8 @@ static inline void collect_one_proc_candidate(
     bool include_path_unknown
 ) {
     static const char wow_suffix[]  = "/World of Warcraft.app/Contents/MacOS/World of Warcraft";
+    /* MoP Classic (_classic_, 5.5.x) */
+    static const char wowc_suffix[] = "/World of Warcraft Classic.app/Contents/MacOS/World of Warcraft Classic";
     static const char bnet_suffix[] = "/Battle.net.app/Contents/MacOS/Battle.net";
 
     if (pid <= 0 || !comm) return;
@@ -340,7 +348,8 @@ static inline void collect_one_proc_candidate(
     size_t term = ((size_t)plen < sizeof(pathbuf)) ? (size_t)plen : (sizeof(pathbuf) - 1u);
     pathbuf[term] = '\0';
 
-    if (maybe_wow && out && found_io && *found_io < max_count && ends_with(pathbuf, wow_suffix)) {
+    if (maybe_wow && out && found_io && *found_io < max_count &&
+        (ends_with(pathbuf, wow_suffix) || ends_with(pathbuf, wowc_suffix))) {
         cnwow_proc_t *dst = &out[(*found_io)++];
         dst->pid = pid;
         dst->uid = proc_uid;

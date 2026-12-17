@@ -502,6 +502,7 @@ enum StatusFormatter {
         switch inst.flavor {
         case "forever": flavorLabel = "无限服"
         case "retail":  flavorLabel = "正式服"
+        case "classic": flavorLabel = "怀旧服"
         default:        flavorLabel = "未知客户端"
         }
         let launchStr = formatShortClockTime(epochSeconds: inst.launchEpoch, includeSeconds: includeSeconds, timeZone: timeZone)
@@ -677,7 +678,7 @@ enum StatusFormatter {
                 let menuTitle = (tray == .active) ? "已生效 · 反和谐运行中" : "CN-WoW Patcher · \(text)"
                 return DisplayStatus(text: text, tone: tone, trayMode: tray, menuTitle: menuTitle)
             }
-            if only.state == "active" && only.flavor == "forever" {
+            if only.state == "active" && (only.flavor == "forever" || only.flavor == "classic") {
                 let text = "已生效 · 反和谐已验证 (overrideArchive = 0)\(truncSuffix)"
                 let tone: StatusTone = st.capTruncated ? .orange : .green
                 let tray: TrayMode = st.capTruncated ? .ready : .active
@@ -693,11 +694,13 @@ enum StatusFormatter {
         // Multi-instance (same-flavor or cross-flavor)
         var foreverInsts: [HelperInstanceState] = []
         var retailInsts: [HelperInstanceState] = []
+        var classicInsts: [HelperInstanceState] = []
         var otherInsts: [HelperInstanceState] = []
         for inst in st.instances {
             switch inst.flavor {
             case "forever": foreverInsts.append(inst)
             case "retail":  retailInsts.append(inst)
+            case "classic": classicInsts.append(inst)
             default:        otherInsts.append(inst)
             }
         }
@@ -720,10 +723,12 @@ enum StatusFormatter {
             return showCount ? "\(name) \(group.count) 个窗口：\(breakdown)" : "\(name)：\(breakdown)"
         }
 
-        let singleFlavorOnly = ((foreverInsts.isEmpty ? 0 : 1) + (retailInsts.isEmpty ? 0 : 1) + (otherInsts.isEmpty ? 0 : 1)) == 1
+        let singleFlavorOnly = ((foreverInsts.isEmpty ? 0 : 1) + (retailInsts.isEmpty ? 0 : 1) +
+                                (classicInsts.isEmpty ? 0 : 1) + (otherInsts.isEmpty ? 0 : 1)) == 1
         var segs: [String] = []
         if !foreverInsts.isEmpty { segs.append(summarizeGroup(foreverInsts, name: "无限服", showCount: singleFlavorOnly)) }
         if !retailInsts.isEmpty  { segs.append(summarizeGroup(retailInsts, name: "正式服", showCount: singleFlavorOnly)) }
+        if !classicInsts.isEmpty { segs.append(summarizeGroup(classicInsts, name: "怀旧服", showCount: singleFlavorOnly)) }
         if !otherInsts.isEmpty   { segs.append(summarizeGroup(otherInsts, name: "未知端", showCount: singleFlavorOnly)) }
         let text = segs.joined(separator: " · ") + truncSuffix
 

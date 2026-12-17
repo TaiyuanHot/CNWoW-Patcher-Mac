@@ -128,7 +128,10 @@ void emit_log(const char *fmt, ...) {
 
 
 bool is_supported_flavor(cnwow_flavor_t flavor) {
-    return (flavor == CNWOW_FLAVOR_RETAIL || flavor == CNWOW_FLAVOR_FOREVER);
+    /* MoP Classic (_classic_) uses the same overrideArchive CVarBool pin as Forever.
+     * Classic Era / Titan / Anniversary remain unsupported. */
+    return (flavor == CNWOW_FLAVOR_RETAIL || flavor == CNWOW_FLAVOR_FOREVER ||
+            flavor == CNWOW_FLAVOR_CLASSIC);
 }
 
 static void accumulate_proc_state(state_bucket_t *b, const tracked_proc_t *p) {
@@ -275,6 +278,7 @@ static const char *proc_single_state_token(const tracked_proc_t *p) {
 static const char *flavor_wire_token(cnwow_flavor_t f) {
     if (f == CNWOW_FLAVOR_FOREVER) return "forever";
     if (f == CNWOW_FLAVOR_RETAIL)  return "retail";
+    if (f == CNWOW_FLAVOR_CLASSIC) return "classic";
     return "unknown";
 }
 

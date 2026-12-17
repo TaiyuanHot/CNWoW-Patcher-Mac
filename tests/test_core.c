@@ -1031,6 +1031,14 @@ int main(int argc, char **argv) {
             printf("  FAIL Test 2 direct-parent / case-insensitive flavor check failed\n");
             fails++;
         }
+
+        /* MoP Classic 5.5.x ships "World of Warcraft Classic.app" */
+        if (cnwow_flavor_from_path("/Applications/World of Warcraft/_classic_/World of Warcraft Classic.app/Contents/MacOS/World of Warcraft Classic") != CNWOW_FLAVOR_CLASSIC ||
+            cnwow_flavor_from_path("/Volumes/_classic_/WoW/_retail_/World of Warcraft Classic.app/Contents/MacOS/World of Warcraft Classic") != CNWOW_FLAVOR_RETAIL ||
+            cnwow_flavor_from_path("/Volumes/_retail_/World of Warcraft.app/x/_classic_/World of Warcraft Classic.app/Contents/MacOS/World of Warcraft Classic") != CNWOW_FLAVOR_CLASSIC) {
+            printf("  FAIL Test 2 MoP Classic bundle flavor check failed\n");
+            fails++;
+        }
     }
 
     /* ---- Test 3: cnwow_scan_processes reused buffer + non-negative return ---- */

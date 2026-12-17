@@ -241,20 +241,20 @@ static void test_state_matrix(void) {
         assert(strcmp(got_perm, "1") == 0);
     }
 
-    /* Flavor allowlist: ONLY Retail & Forever are supported */
+    /* Flavor allowlist: Retail, Forever & MoP Classic (_classic_) are supported */
     assert(is_supported_flavor(CNWOW_FLAVOR_RETAIL));
     assert(is_supported_flavor(CNWOW_FLAVOR_FOREVER));
-    assert(!is_supported_flavor(CNWOW_FLAVOR_CLASSIC));
+    assert(is_supported_flavor(CNWOW_FLAVOR_CLASSIC));
     assert(!is_supported_flavor(CNWOW_FLAVOR_CLASSIC_ERA));
     assert(!is_supported_flavor(CNWOW_FLAVOR_CLASSIC_TITAN));
     assert(!is_supported_flavor(CNWOW_FLAVOR_ANNIVERSARY));
     assert(!is_supported_flavor(CNWOW_FLAVOR_OTHER));
     assert(!is_supported_flavor(CNWOW_FLAVOR_UNKNOWN));
 
-    /* Unsupported flavor (e.g., Classic) MUST NOT pollute game/procs/uncensor/fstate/rstate */
+    /* Unsupported flavor (e.g., Classic Era) MUST NOT pollute game/procs/uncensor/fstate/rstate */
     memset(g_procs, 0, sizeof(g_procs));
     g_proc_count = 1;
-    g_procs[0].flavor = CNWOW_FLAVOR_CLASSIC;
+    g_procs[0].flavor = CNWOW_FLAVOR_CLASSIC_ERA;
     g_procs[0].unsupported_flavor_skipped = true;
     assert_states("idle", "idle", "idle", "0", "classic unsupported skipped alone");
     {
@@ -4767,7 +4767,7 @@ static void test_protocol_v2_snapshots_and_slow_reader(void) {
 
     /* Unsupported flavor MUST be filtered out identically to build_state_line_locked */
     g_procs[0].pid = 77770;
-    g_procs[0].flavor = CNWOW_FLAVOR_CLASSIC;
+    g_procs[0].flavor = CNWOW_FLAVOR_CLASSIC_ERA;
     g_procs[0].unsupported_flavor_skipped = true;
 
     /* Forever A: verified active */

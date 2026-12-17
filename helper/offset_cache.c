@@ -780,6 +780,7 @@ cache_load_status_t load_offsets_at_ex(
     (void)add_offset_locked("5289A0CD-ACD6-3AF0-82C4-2528928A1C50", 0x632EBD8ULL, 0x632EB20ULL, NULL); /* WoW Forever 1.60.1.71346 */
     (void)add_offset_locked("6EB15B05-7B92-3E76-8213-395F6D31C1EC", 0x63716B8ULL, 0x6371600ULL, NULL); /* WoW Retail  12.1.7.71401 */
     (void)add_offset_locked("2457A31A-0036-32BA-AB04-B7F5F5FB60D1", 0x63616B8ULL, 0x6361600ULL, NULL); /* WoW Retail  12.1.7.71423 */
+    (void)add_offset_locked("863CD6B9-BFFF-3B08-B3AC-7621CD2620C8", 0x57DF1B8ULL, 0x57DF100ULL, NULL); /* WoW Classic MoP 5.5.4.71317 (runtime refdump, verified in game) */
 
     if (st == CACHE_LOAD_OK) {
         for (int i = 0; i < nstaged; i++) {

@@ -324,10 +324,13 @@ enum ExternalDrivePrecheck {
         let subpaths = [
             "World of Warcraft/_retail_",
             "World of Warcraft/_forever_",
+            "World of Warcraft/_classic_",
             "Applications/World of Warcraft/_retail_",
             "Applications/World of Warcraft/_forever_",
+            "Applications/World of Warcraft/_classic_",
             "Games/World of Warcraft/_retail_",
-            "Games/World of Warcraft/_forever_"
+            "Games/World of Warcraft/_forever_",
+            "Games/World of Warcraft/_classic_"
         ]
         for entry in entries.sorted() {
             if entry.hasPrefix(".") { continue }

@@ -26,7 +26,7 @@
 #define MAX_CLIENTS                8
 #define MAX_PROCS                  16
 #define MAX_OFFSETS                64
-#define BUILTIN_OFFSETS            4
+#define BUILTIN_OFFSETS            5
 #define LOG_RING_CAP               50
 #define LOG_ENTRY_CAP              560
 #define CLIENT_INBUF_CAP           1024
